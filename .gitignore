@@ -1,0 +1,24 @@
+# Binaries & build outputs
+backend/treesync
+backend/treesync.exe
+backend/bin/
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Local / private deployment configs & secrets
+ferry.yaml
+deploy/pilot/
+*.env
+
+# Local SQLite demo data
+demo-data/
+*.db
+*.db-shm
+*.db-wal
+
+# IDE & OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

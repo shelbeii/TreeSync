@@ -1,0 +1,163 @@
+node_id: "branch-west"
+listen_addr: "0.0.0.0:18080"
+cluster_secret: "treesync-e2e-hmac-secret-2026"
+enforce_firewall: true
+sync_interval_ms: 500
+
+nodes:
+  - id: "group-hq"
+    name: "集团总部 (Group HQ)"
+    role: "group"
+    parent_id: ""
+    endpoint: "http://172.29.0.10:18080"
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(172.29.0.20:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      capture_mode: "trigger_outbox"
+
+  - id: "branch-east"
+    name: "华东分公司 (Branch East)"
+    role: "branch"
+    parent_id: "group-hq"
+    endpoint: "http://172.29.1.20:18080"
+    transport_mode: "ssh_bastion"
+    bastion:
+      enabled: true
+      host: "172.29.1.11"
+      port: 2222
+      username: "jumpuser"
+      password: "jump-pass-2026"
+    allow_direct_failover: false
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(172.29.1.21:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      capture_mode: "trigger_outbox"
+
+  - id: "branch-west"
+    name: "华西分公司 (Branch West)"
+    role: "branch"
+    parent_id: "group-hq"
+    endpoint: "http://172.29.2.20:18080"
+    transport_mode: "reverse_ws_tunnel"
+    allow_direct_failover: false
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(172.29.2.21:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      capture_mode: "trigger_outbox"
+
+  - id: "station-e1"
+    name: "上海一号站 (Station E1)"
+    role: "station"
+    parent_id: "branch-east"
+    endpoint: "http://172.29.1.30:18080"
+    transport_mode: "direct_push_pull"
+    allow_direct_failover: true
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(172.29.1.31:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      capture_mode: "trigger_outbox"
+
+  - id: "station-e2"
+    name: "杭州二号站 (Station E2)"
+    role: "station"
+    parent_id: "branch-east"
+    endpoint: "http://172.29.1.40:18080"
+    transport_mode: "direct_push_pull"
+    allow_direct_failover: true
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(172.29.1.41:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      capture_mode: "trigger_outbox"
+
+  - id: "station-w1"
+    name: "成都一号站 (Station W1)"
+    role: "station"
+    parent_id: "branch-west"
+    endpoint: "http://172.29.2.30:18080"
+    transport_mode: "direct_push_pull"
+    allow_direct_failover: true
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(172.29.2.31:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      capture_mode: "trigger_outbox"
+
+rules:
+  - id: "rule-work-orders"
+    name: "工单双向选择同步"
+    table_name: "biz_work_orders"
+    enabled: true
+    primary_key: "order_id"
+    scope_type: "SUBTREE_ROUTED"
+    owner_column: "station_id"
+    cascade_to_descendants: false
+    direction: "BIDIRECTIONAL"
+    exclude_columns: ["local_cache_tag"]
+    row_filters:
+      - column: "status"
+        op: "!="
+        value: "LOCAL_DRAFT"
+    conflict_strategy: "FIELD_MERGE"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "rule-device-telemetry"
+    name: "设备状态台账（现场优先）"
+    table_name: "biz_device_telemetry"
+    enabled: true
+    primary_key: "device_id"
+    scope_type: "SUBTREE_ROUTED"
+    owner_column: "station_id"
+    cascade_to_descendants: false
+    direction: "BIDIRECTIONAL"
+    conflict_strategy: "LOWER_LEVEL_WINS"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "rule-pricing-policy"
+    name: "价格策略分级下发（级联子树 + 上级优先）"
+    table_name: "biz_pricing_policy"
+    enabled: true
+    primary_key: "policy_id"
+    scope_type: "SUBTREE_ROUTED"
+    owner_column: "org_id"
+    cascade_to_descendants: true
+    direction: "BIDIRECTIONAL"
+    conflict_strategy: "HIGHER_LEVEL_WINS"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "rule-sys-dict"
+    name: "系统数据字典（全局广播）"
+    table_name: "sys_dict"
+    enabled: true
+    primary_key: "dict_key"
+    scope_type: "BROADCAST"
+    direction: "BIDIRECTIONAL"
+    conflict_strategy: "HIGHER_LEVEL_WINS"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "rule-finance-audit"
+    name: "财务核销单（高敏人工仲裁）"
+    table_name: "biz_finance_audit"
+    enabled: true
+    primary_key: "audit_id"
+    scope_type: "SUBTREE_ROUTED"
+    owner_column: "station_id"
+    cascade_to_descendants: false
+    direction: "BIDIRECTIONAL"
+    conflict_strategy: "MANUAL_REVIEW"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "rule-local-logs"
+    name: "本地日志（禁用同步）"
+    table_name: "local_audit_logs"
+    enabled: false
+    primary_key: "log_id"
+    scope_type: "SUBTREE_ROUTED"
+    owner_column: "node_id"
+    direction: "UP_ONLY"
+    conflict_strategy: "HLC_LWW"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"

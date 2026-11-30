@@ -1,0 +1,79 @@
+# 站级节点（Level 2）生产配置文件模板 — 无需访问集团，仅与分公司直连，支持集团故障接管
+node_id: "station-e1"
+listen_addr: ":18080"
+cluster_secret: "replace-with-strong-cluster-hmac-secret"
+enforce_firewall: true
+sync_interval_ms: 1500
+
+nodes:
+  - id: "group-hq"
+    name: "集团总部 (Group HQ)"
+    role: "group"
+    parent_id: ""
+    endpoint: "http://treesync-group:18080"
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(mysql-group:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      capture_mode: "trigger_outbox"
+
+  - id: "branch-east"
+    name: "华东分公司 (Branch East)"
+    role: "branch"
+    parent_id: "group-hq"
+    endpoint: "http://treesync-branch-east:18080"
+    transport_mode: "reverse_ws_tunnel"
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(mysql-branch-east:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      capture_mode: "trigger_outbox"
+
+  - id: "station-e1"
+    name: "上海一号站 (Station E1)"
+    role: "station"
+    parent_id: "branch-east"
+    endpoint: "http://treesync-station-e1:18080"
+    transport_mode: "direct_push_pull"
+    allow_direct_failover: true
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(mysql-station-e1:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      capture_mode: "trigger_outbox"
+
+rules:
+  - id: "rule-work-orders"
+    name: "工单双向选择同步"
+    table_name: "biz_work_orders"
+    enabled: true
+    primary_key: "order_id"
+    scope_type: "SUBTREE_ROUTED"
+    owner_column: "station_id"
+    direction: "BIDIRECTIONAL"
+    exclude_columns: ["local_cache_tag"]
+    row_filters:
+      - column: "status"
+        op: "!="
+        value: "LOCAL_DRAFT"
+    conflict_strategy: "FIELD_MERGE"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+  - id: "rule-sys-dict"
+    name: "全局数据字典"
+    table_name: "sys_dict"
+    enabled: true
+    primary_key: "dict_key"
+    scope_type: "BROADCAST"
+    direction: "BIDIRECTIONAL"
+    conflict_strategy: "HIGHER_LEVEL_WINS"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+  - id: "rule-finance-audit"
+    name: "财务核销单（人工仲裁）"
+    table_name: "biz_finance_audit"
+    enabled: true
+    primary_key: "audit_id"
+    scope_type: "SUBTREE_ROUTED"
+    owner_column: "station_id"
+    direction: "BIDIRECTIONAL"
+    conflict_strategy: "MANUAL_REVIEW"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"

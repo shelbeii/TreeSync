@@ -1,0 +1,301 @@
+# ==============================================================================
+# TreeSync Real Multi-Tier Docker Desktop E2E Stack
+# - 6 Independent MySQL 8.4 Databases (+ 7th DB for dynamic L3 Sub-Station)
+# - 6 Real TreeSync Agents (+ 1 on-demand L3 Agent under profile "l3")
+# - 1 Real SSH Bastion Jump-Host Container (RFC 4254 direct-tcpip)
+# - 3 Isolated Linux Docker Subnets enforcing the EXACT asymmetric firewall:
+#     * net_group_internal (172.29.0.0/24): group-hq Data Plane (172.29.0.10:18080) + mysql-group + ssh-bastion
+#     * net_east_edge      (172.29.1.0/24): group-hq (outbound only), ssh-bastion, branch-east, station-e1/e2, sub-e1a
+#     * net_west_edge      (172.29.2.0/24): group-hq (outbound only), branch-west, station-w1
+#   Result at REAL Linux TCP/IP level:
+#     - Group -> Branch/Station : DIRECT TCP REACHABLE
+#     - Branch <-> Station      : DIRECT TCP REACHABLE
+#     - Station -> Group        : KERNEL BLOCKED (No route to 172.29.0.10)
+#     - Branch-East -> Group    : KERNEL BLOCKED DIRECTLY; ONLY VIA ssh-bastion (172.29.1.11:2222)
+#     - Branch-West <-> Group   : NO BASTION! Group dials Reverse WS Tunnel + Parent Pull/Push!
+# ==============================================================================
+
+networks:
+  net_group_internal:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+  net_east_edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.1.0/24
+  net_west_edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.2.0/24
+
+x-mysql-common: &mysql-common
+  image: mysql:8.4
+  environment:
+    MYSQL_ROOT_PASSWORD: rootpass
+    MYSQL_DATABASE: treesync_biz
+    MYSQL_USER: treesync
+    MYSQL_PASSWORD: treesync123
+  command:
+    - --log-bin=mysql-bin
+    - --binlog-format=ROW
+    - --log-bin-trust-function-creators=1
+    - --innodb-buffer-pool-size=32M
+    - --performance-schema=OFF
+    - --max-connections=60
+  healthcheck:
+    test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -utreesync -ptreesync123 --silent"]
+    interval: 3s
+    timeout: 3s
+    retries: 30
+    start_period: 10s
+
+services:
+  # ==================== 6 INDEPENDENT MYSQL 8.4 DATABASES ====================
+  mysql-group:
+    <<: *mysql-common
+    container_name: ts-e2e-mysql-group
+    command:
+      - --server-id=1
+      - --auto-increment-increment=100
+      - --auto-increment-offset=1
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=32M
+      - --performance-schema=OFF
+      - --max-connections=60
+    volumes:
+      - ./sql/init-e2e.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "127.0.0.1:33100:3306"
+    networks:
+      net_group_internal:
+        ipv4_address: 172.29.0.20
+
+  mysql-branch-east:
+    <<: *mysql-common
+    container_name: ts-e2e-mysql-branch-east
+    command:
+      - --server-id=2
+      - --auto-increment-increment=100
+      - --auto-increment-offset=2
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=32M
+      - --performance-schema=OFF
+      - --max-connections=60
+    volumes:
+      - ./sql/init-e2e.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "127.0.0.1:33101:3306"
+    networks:
+      net_east_edge:
+        ipv4_address: 172.29.1.21
+
+  mysql-branch-west:
+    <<: *mysql-common
+    container_name: ts-e2e-mysql-branch-west
+    command:
+      - --server-id=3
+      - --auto-increment-increment=100
+      - --auto-increment-offset=3
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=32M
+      - --performance-schema=OFF
+      - --max-connections=60
+    volumes:
+      - ./sql/init-e2e.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "127.0.0.1:33102:3306"
+    networks:
+      net_west_edge:
+        ipv4_address: 172.29.2.21
+
+  mysql-station-e1:
+    <<: *mysql-common
+    container_name: ts-e2e-mysql-station-e1
+    command:
+      - --server-id=4
+      - --auto-increment-increment=100
+      - --auto-increment-offset=4
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=32M
+      - --performance-schema=OFF
+      - --max-connections=60
+    volumes:
+      - ./sql/init-e2e.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./sql/init-e2e-l3.sql:/docker-entrypoint-initdb.d/02-init-l3.sql:ro
+    ports:
+      - "127.0.0.1:33103:3306"
+    networks:
+      net_east_edge:
+        ipv4_address: 172.29.1.31
+
+  mysql-station-e2:
+    <<: *mysql-common
+    container_name: ts-e2e-mysql-station-e2
+    command:
+      - --server-id=5
+      - --auto-increment-increment=100
+      - --auto-increment-offset=5
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=32M
+      - --performance-schema=OFF
+      - --max-connections=60
+    volumes:
+      - ./sql/init-e2e.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "127.0.0.1:33104:3306"
+    networks:
+      net_east_edge:
+        ipv4_address: 172.29.1.41
+
+  mysql-station-w1:
+    <<: *mysql-common
+    container_name: ts-e2e-mysql-station-w1
+    command:
+      - --server-id=6
+      - --auto-increment-increment=100
+      - --auto-increment-offset=6
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=32M
+      - --performance-schema=OFF
+      - --max-connections=60
+    volumes:
+      - ./sql/init-e2e.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "127.0.0.1:33105:3306"
+    networks:
+      net_west_edge:
+        ipv4_address: 172.29.2.31
+
+  # ==================== REAL SSH BASTION JUMP HOST ====================
+  ssh-bastion:
+    image: treesync-e2e:local
+    build:
+      context: ../..
+      dockerfile: deploy/e2e/Dockerfile.fast
+    container_name: ts-e2e-ssh-bastion
+    command: ["bastion", "--listen", ":2222", "--user", "jumpuser", "--pass", "jump-pass-2026"]
+    networks:
+      net_group_internal:
+        ipv4_address: 172.29.0.11
+      net_east_edge:
+        ipv4_address: 172.29.1.11
+
+  # ==================== 6 REAL TREESYNC NODE AGENTS ====================
+  treesync-group:
+    image: treesync-e2e:local
+    container_name: ts-e2e-group
+    depends_on:
+      mysql-group:
+        condition: service_healthy
+      ssh-bastion:
+        condition: service_started
+    volumes:
+      - ./configs/group-hq.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    ports:
+      - "127.0.0.1:18088:8080"
+    networks:
+      net_group_internal:
+        ipv4_address: 172.29.0.10
+      net_east_edge:
+        ipv4_address: 172.29.1.10
+      net_west_edge:
+        ipv4_address: 172.29.2.10
+
+  treesync-branch-east:
+    image: treesync-e2e:local
+    container_name: ts-e2e-branch-east
+    depends_on:
+      mysql-branch-east:
+        condition: service_healthy
+      ssh-bastion:
+        condition: service_started
+    volumes:
+      - ./configs/branch-east.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_east_edge:
+        ipv4_address: 172.29.1.20
+
+  treesync-branch-west:
+    image: treesync-e2e:local
+    container_name: ts-e2e-branch-west
+    depends_on:
+      mysql-branch-west:
+        condition: service_healthy
+    volumes:
+      - ./configs/branch-west.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_west_edge:
+        ipv4_address: 172.29.2.20
+
+  treesync-station-e1:
+    image: treesync-e2e:local
+    container_name: ts-e2e-station-e1
+    depends_on:
+      mysql-station-e1:
+        condition: service_healthy
+    volumes:
+      - ./configs/station-e1.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_east_edge:
+        ipv4_address: 172.29.1.30
+
+  treesync-station-e2:
+    image: treesync-e2e:local
+    container_name: ts-e2e-station-e2
+    depends_on:
+      mysql-station-e2:
+        condition: service_healthy
+    volumes:
+      - ./configs/station-e2.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_east_edge:
+        ipv4_address: 172.29.1.40
+
+  treesync-station-w1:
+    image: treesync-e2e:local
+    container_name: ts-e2e-station-w1
+    depends_on:
+      mysql-station-w1:
+        condition: service_healthy
+    volumes:
+      - ./configs/station-w1.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_west_edge:
+        ipv4_address: 172.29.2.30
+
+  # ==================== ON-DEMAND L3 4TH-LEVEL NODE (PROFILE: l3) ====================
+  treesync-sub-e1a:
+    image: treesync-e2e:local
+    container_name: ts-e2e-sub-e1a
+    profiles: ["l3"]
+    depends_on:
+      mysql-station-e1:
+        condition: service_healthy
+    volumes:
+      - ./configs/sub-station-e1a.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_east_edge:
+        ipv4_address: 172.29.1.50
