@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='64' y2='64' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%233b82f6'/%3E%3Cstop offset='100%25' stop-color='%237c3aed'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='15' fill='url(%23g)'/%3E%3Cg transform='translate(12 12) scale(1.67)' fill='none' stroke='%23ffffff' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cline x1='6' y1='3' x2='6' y2='15'/%3E%3Ccircle cx='18' cy='6' r='3'/%3E%3Ccircle cx='6' cy='18' r='3'/%3E%3Cpath d='M18 9a9 9 0 0 1-9 9'/%3E%3C/g%3E%3C/svg%3E" />
+  <title>TreeSync 实现原理与技术细节文档</title>
+  <style>
+    :root {
+      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --border: #e2e8f0; --text: #0f172a; --text-2: #334155; --text-muted: #64748b;
+      --primary: #2563eb; --primary-soft: #eff6ff;
+      --emerald: #059669; --emerald-soft: #ecfdf5;
+      --amber: #d97706; --amber-soft: #fffbeb;
+      --purple: #7c3aed; --purple-soft: #f5f3ff;
+      --red: #dc2626; --red-soft: #fef2f2;
+      --code-bg: #0f172a; --code-text: #e2e8f0;
+      --radius: 12px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    [data-theme="dark"] {
+      --bg: #0b1120; --surface: #111827; --surface-alt: #1e293b;
+      --border: #1f2937; --text: #f1f5f9; --text-2: #cbd5e1; --text-muted: #94a3b8;
+      --primary: #3b82f6; --primary-soft: rgba(59,130,246,.15);
+      --emerald: #10b981; --emerald-soft: rgba(16,185,129,.15);
+      --amber: #f59e0b; --amber-soft: rgba(245,158,11,.15);
+      --purple: #a78bfa; --purple-soft: rgba(167,139,250,.15);
+      --red: #f87171; --red-soft: rgba(248,113,113,.15);
+      --code-bg: #020617;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body { font-family: var(--font-sans); background: var(--bg); color: var(--text); line-height: 1.68; font-size: 14.5px; }
+
+    .header {
+      position: sticky; top: 0; z-index: 50; height: 58px;
+      background: color-mix(in srgb, var(--surface) 92%, transparent);
+      backdrop-filter: blur(10px); border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; padding: 0 24px; gap: 12px;
+    }
+    .header-left { display: flex; align-items: center; gap: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--text); font-weight: 700; font-size: 15.5px; }
+    .brand-logo { width: 30px; height: 30px; border-radius: 8px; background: linear-gradient(135deg,#2563eb,#7c3aed); color:#fff; display:flex; align-items:center; justify-content:center; font-weight:800; font-size:14px; }
+    .brand-tag { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--purple-soft); color: var(--purple); }
+    .doc-switch { display: inline-flex; background: var(--surface-alt); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+    .doc-switch a { padding: 4px 11px; border-radius: 6px; font-size: 12.5px; font-weight: 600; color: var(--text-muted); text-decoration: none; transition: .15s; }
+    .doc-switch a:hover { color: var(--text); }
+    .doc-switch a.active { background: var(--surface); color: var(--primary); box-shadow: 0 1px 2px rgba(0,0,0,.07); }
+    .header-right { display: flex; align-items: center; gap: 10px; }
+    .search-input { width: 220px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--text); font-size: 13px; outline: none; }
+    .search-input:focus { border-color: var(--primary); background: var(--surface); }
+
+    .layout { display: grid; grid-template-columns: 244px minmax(0, 1fr); max-width: 1260px; margin: 0 auto; }
+    .sidebar { position: sticky; top: 58px; height: calc(100vh - 58px); overflow-y: auto; padding: 18px 14px; border-right: 1px solid var(--border); }
+    .nav-title { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--text-muted); padding: 10px 10px 5px; }
+    .nav-link { display: block; padding: 6.5px 10px; border-radius: 7px; color: var(--text-2); text-decoration: none; font-size: 13.2px; margin-bottom: 2px; transition: .15s; }
+    .nav-link:hover { background: var(--surface-alt); color: var(--text); }
+    .nav-link.active { background: var(--purple-soft); color: var(--purple); font-weight: 600; }
+
+    .content { padding: 28px 36px 76px; max-width: 980px; }
+    .hero {
+      background: linear-gradient(135deg, #0f172a, #1e3a8a 48%, #5b21b6);
+      color: #fff; border-radius: 14px; padding: 28px 30px; margin-bottom: 28px;
+    }
+    .hero-badges { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
+    .hero-badge { font-size: 11.5px; font-weight: 600; padding: 3px 10px; border-radius: 999px; background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.22); }
+    .hero h1 { font-size: 24px; line-height: 1.3; margin-bottom: 8px; }
+    .hero p { font-size: 14px; color: rgba(255,255,255,.9); max-width: 760px; margin-bottom: 14px; }
+    .hero-meta { font-size: 12.2px; color: rgba(255,255,255,.78); display: flex; flex-wrap: wrap; gap: 14px; }
+
+    .btn { display: inline-flex; align-items: center; gap: 6px; padding: 7px 13px; border-radius: 8px; font-size: 13px; font-weight: 600; border: 1px solid var(--border); background: var(--surface); color: var(--text); text-decoration: none; cursor: pointer; }
+    .btn:hover { border-color: var(--primary); }
+
+    .doc-section { scroll-margin-top: 72px; margin-bottom: 36px; padding-bottom: 28px; border-bottom: 1px solid var(--border); }
+    .doc-section:last-of-type { border-bottom: none; }
+    .eyebrow { font-size: 11.5px; font-weight: 700; color: var(--purple); text-transform: uppercase; letter-spacing: .07em; margin-bottom: 3px; }
+    h2 { font-size: 20px; margin-bottom: 12px; }
+    h3 { font-size: 15.5px; margin: 18px 0 8px; }
+    p { color: var(--text-2); margin-bottom: 10px; }
+    ul { padding-left: 18px; color: var(--text-2); margin-bottom: 10px; }
+    li { margin-bottom: 5px; }
+    code { font-family: var(--font-mono); font-size: 12.4px; padding: 1.5px 5px; border-radius: 5px; background: var(--surface-alt); color: var(--primary); }
+
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; margin: 14px 0; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 14px 0; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 14px 0; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+    .card-title { font-weight: 700; font-size: 14px; margin-bottom: 6px; display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .kpi { font-size: 22px; font-weight: 800; color: var(--primary); line-height: 1.2; margin-bottom: 3px; }
+    .kpi-sub { font-size: 12px; color: var(--text-muted); }
+
+    .badge { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; display: inline-block; }
+    .b-blue { background: var(--primary-soft); color: var(--primary); }
+    .b-green { background: var(--emerald-soft); color: var(--emerald); }
+    .b-purple { background: var(--purple-soft); color: var(--purple); }
+    .b-amber { background: var(--amber-soft); color: var(--amber); }
+    .b-red { background: var(--red-soft); color: var(--red); }
+
+    .table-wrap { overflow-x: auto; margin: 12px 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+    table { width: 100%; border-collapse: collapse; font-size: 13.1px; }
+    th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--surface-alt); font-weight: 700; font-size: 12.4px; }
+    tr:last-child td { border-bottom: none; }
+
+    .diagram-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; margin: 14px 0; overflow-x: auto; }
+    .diagram-caption { text-align: center; font-size: 12px; color: var(--text-muted); margin-top: 8px; }
+
+    .code-wrap { margin: 10px 0 14px; border-radius: 10px; overflow: hidden; border: 1px solid #1e293b; background: var(--code-bg); }
+    .code-header { display: flex; align-items: center; justify-content: space-between; padding: 7px 12px; background: #1e293b; color: #94a3b8; font-size: 12px; font-family: var(--font-mono); }
+    .copy-btn { padding: 3px 9px; border-radius: 5px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; font-size: 11.5px; cursor: pointer; }
+    .copy-btn:hover { border-color: #60a5fa; color: #fff; }
+    pre { padding: 12px 14px; overflow-x: auto; color: var(--code-text); font-family: var(--font-mono); font-size: 12.4px; line-height: 1.55; }
+    pre code { background: none; color: inherit; padding: 0; font-size: inherit; }
+
+    .tabs { display: flex; gap: 6px; margin: 10px 0 12px; flex-wrap: wrap; }
+    .tab-btn { padding: 6.5px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text-2); font-size: 12.8px; font-weight: 600; cursor: pointer; }
+    .tab-btn.active { background: var(--purple); color: #fff; border-color: var(--purple); }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .callout { padding: 11px 14px; border-radius: 9px; margin: 12px 0; font-size: 13.4px; border-left: 3.5px solid var(--purple); background: var(--purple-soft); color: var(--text); }
+    .callout-tip { border-left-color: var(--emerald); background: var(--emerald-soft); }
+    .callout-warn { border-left-color: var(--amber); background: var(--amber-soft); }
+
+    .hidden-search { display: none !important; }
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; }
+      .sidebar { display: none; }
+      .content { padding: 20px 18px 56px; }
+      .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; }
+      .search-input { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="header-left">
+      <a class="brand" href="#top">
+        <span class="brand-logo">TS</span>
+        <span>TreeSync 实现原理</span>
+        <span class="brand-tag">Living Doc · v1.4.4</span>
+      </a>
+      <nav class="doc-switch" aria-label="文档切换">
+        <a href="index.html">📖 使用文档</a>
+        <a href="onboarding.html">🚀 节点上线指南</a>
+        <a href="implementation.html" class="active">⚙️ 实现原理</a>
+      </nav>
+    </div>
+    <div class="header-right">
+      <input id="docSearch" class="search-input" type="search" placeholder="搜索原理（如：HLC、分片、DDL、GC）..." />
+      <button id="themeToggle" class="btn" type="button">🌓 主题</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="nav-title">全景与技术栈</div>
+      <a class="nav-link active" href="#philosophy">1. 设计哲学与技术栈</a>
+      <a class="nav-link" href="#architecture">2. 分层架构与模块索引</a>
+      <div class="nav-title">核心算法与引擎</div>
+      <a class="nav-link" href="#topology">3. N 级拓扑与零回环路由</a>
+      <a class="nav-link" href="#cdc">4. CDC 采集与三重防环</a>
+      <a class="nav-link" href="#pipeline">5. 高并发零丢失批事务流水线</a>
+      <a class="nav-link" href="#hlc">6. HLC 时钟与 5 种冲突仲裁</a>
+      <a class="nav-link" href="#wholedb">7. 整库同步、外键保序与异构 DDL</a>
+      <div class="nav-title">容灾、存储与扩展</div>
+      <a class="nav-link" href="#resilience">8. 非对称穿透、容灾与 HA 选主</a>
+      <a class="nav-link" href="#reconcile-gc">9. Merkle 对账与 9 表有界 GC</a>
+      <a class="nav-link" href="#plugins">10. 五大插件扩展与演进日志</a>
+    </aside>
+
+    <main class="content" id="top">
+      <section class="hero">
+        <div class="hero-badges">
+          <span class="hero-badge">🔧 Go 1.27.4 · 零 CGO · 零外部中间件</span>
+          <span class="hero-badge">⚡ 4096 槽位正交锁 · 8 分片限流 · 8K 热点环形缓冲</span>
+          <span class="hero-badge">🔄 HLC + CRDT · O(1) 零分配路由 · O(1) 流式 Merkle</span>
+          <span class="hero-badge">✅ 131+ 全量自动化单测与多库真容器 E2E 验证</span>
+        </div>
+        <h1>TreeSync 实现原理与技术细节文档</h1>
+        <p>
+          全面拆解 TreeSync 多级树形分布式数据库双向同步引擎的底层技术选型、源码模块布局、核心算法与并发事务细节。本文档为<strong>活文档（Living Document）</strong>，随代码变更持续同步维护。
+        </p>
+        <div class="hero-meta">
+          <span>📄 对应 Markdown：<code>docs/07-implementation-guide.md</code></span>
+          <span>🔖 同步版本：v1.4.4</span>
+          <span>🛡️ 同步约束：由仓库根目录 <code>AGENTS.md</code> 强制保障</span>
+        </div>
+      </section>
+
+      <!-- 1. Philosophy & Tech Stack -->
+      <section class="doc-section" id="philosophy">
+        <div class="eyebrow">01 · Design Philosophy &amp; Tech Stack</div>
+        <h2>设计哲学与技术栈选型</h2>
+        <div class="grid-4">
+          <div class="card"><div class="kpi">0 外部组件</div><div class="kpi-sub">免 Kafka / ZK / etcd / Redis</div></div>
+          <div class="card"><div class="kpi">CGO = 0</div><div class="kpi-sub">跨平台单静态二进制 &lt; 30MB 内存</div></div>
+          <div class="card"><div class="kpi">50.4× 提速</div><div class="kpi-sub">批事务 + 8 分片 + 多行 UPSERT</div></div>
+          <div class="card"><div class="kpi">5 大插件</div><div class="kpi-sub">驱动/采集/传输/冲突/拦截器</div></div>
+        </div>
+
+        <h3>后端核心技术栈（Go 1.27.4）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>依赖 / 技术</th><th>版本</th><th>核心用途与选型理由</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Go 标准库</strong> (<code>net/http</code>, <code>database/sql</code>, <code>compress/gzip</code>, <code>crypto/hmac</code>)</td><td>Go 1.27.4</td><td>零框架开销实现 HTTP/2 复用、路由分发、HMAC-SHA256 防重放鉴权、<code>sync.Pool</code> 压缩池化与级联取消</td></tr>
+              <tr><td><code>github.com/go-sql-driver/mysql</code></td><td>v1.9.2</td><td>MySQL 5.6 ~ 9.x / Percona / MariaDB 10.2+/11.x 驱动与连接池</td></tr>
+              <tr><td><code>github.com/go-mysql-org/go-mysql</code></td><td>v1.17.0</td><td>原生 MySQL / MariaDB ROW 格式 Binlog 流协议解析，实现零触发器 CDC（支持 MySQL 8.0.20+ 压缩事务与 <code>UseDecimal</code>）</td></tr>
+              <tr><td><code>github.com/jackc/pgx/v5</code></td><td>v5.13.0</td><td>PostgreSQL 10 ~ 17+ 高性能原生驱动，通过 <code>stdlib</code> 接入支持事务级 GUC 与 <code>ON CONFLICT</code></td></tr>
+              <tr><td><code>modernc.org/sqlite</code></td><td>v1.36.0</td><td><strong>纯 Go 编译 SQLite 3.x（零 CGO）</strong>，支撑本地 6 节点沙箱与高速进程内集成测试</td></tr>
+              <tr><td><code>github.com/gorilla/websocket</code></td><td>v1.5.4-0.20240701034025-d67f41855da4</td><td>支撑集团反拨分公司的全双工 <code>reverse_ws_tunnel</code>，内置 Ping/Pong 心跳与微批聚合</td></tr>
+              <tr><td><code>golang.org/x/crypto/ssh</code></td><td>v0.60.0</td><td>内置原生 RFC 4254 SSH 客户端与跳板机服务端，提供内存级端口转发隧道（免 <code>autossh</code>）</td></tr>
+              <tr><td><code>gopkg.in/yaml.v3</code> &amp; <code>google/uuid</code></td><td>v3.0.1 / v1.6.0</td><td>YAML 节点配置（含 <code>${ENV}</code> 展开）及 <code>node_epoch</code> / 冲突 / 死信 / DDL 唯一标识</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>前端与测试交付栈</h3>
+        <p><strong>React 19.1 + TypeScript 5.8 + Vite 6.3 + Lucide React</strong> 构建独立纯静态控制台（通过运行时 <code>config.js</code> 或反代对接纯 API 后端）；测试采用 <strong>Go testing + 7 容器多数据库矩阵 Docker Compose + 3 隔离 Linux 子网真 MySQL 8.4 &amp; SSH 跳板机 E2E</strong>。</p>
+      </section>
+
+      <!-- 2. Architecture & Module Map -->
+      <section class="doc-section" id="architecture">
+        <div class="eyebrow">02 · Layered Architecture &amp; Module Map</div>
+        <h2>五层系统架构与源码模块索引</h2>
+        <div class="diagram-box">
+          <svg viewBox="0 0 900 350" style="width:100%;max-width:880px;display:block;margin:0 auto;" aria-label="五层系统架构图">
+            <!-- Layer 1 -->
+            <rect x="20" y="10" width="860" height="52" rx="9" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+            <text x="40" y="32" font-size="12.5" font-weight="700" fill="#1e3a8a">L5 控制面与观测层</text>
+            <text x="40" y="50" font-size="11.2" fill="#475569">React 19 独立前端 (frontend/)  ·  REST API /healthz /readyz /metrics (internal/console)  ·  多节点联邦 (internal/cluster)</text>
+
+            <!-- Layer 2 -->
+            <rect x="20" y="76" width="860" height="58" rx="9" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6"/>
+            <text x="40" y="98" font-size="12.5" font-weight="700" fill="#5b21b6">L4 调度、容灾与高可用层 (internal/server)</text>
+            <text x="40" y="118" font-size="11.2" fill="#475569">NodeAgent Per-Peer 16并发扇出 + 全双工 Pull/Push  ·  PeerCircuitBreaker (HALF_OPEN单探针/跳板机降级/半分区三角)  ·  LeaseGuard DB主备租约  ·  后台GC/模式监听/自愈</text>
+
+            <!-- Layer 3 -->
+            <rect x="20" y="148" width="860" height="54" rx="9" fill="#fffbeb" stroke="#d97706" stroke-width="1.6"/>
+            <text x="40" y="170" font-size="12.5" font-weight="700" fill="#92400e">L3 安全传输与非对称穿透层 (internal/transport)</text>
+            <text x="40" y="189" font-size="11.2" fill="#475569">HMAC-SHA256 防重放  ·  32MB GZIP sync.Pool  ·  HTTP/2 瞬态重试 (2.5s Health 上限)  ·  TunnelHub 反向 WS (200条/10ms微批)  ·  BastionDialer SSH 隧道</text>
+
+            <!-- Layer 4 -->
+            <rect x="20" y="216" width="860" height="58" rx="9" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+            <text x="40" y="238" font-size="12.5" font-weight="700" fill="#065f46">L2 复制引擎与算法核心 (internal/engine, rules, hlc, conflict, reconcile, topology)</text>
+            <text x="40" y="258" font-size="11.2" fill="#475569">物化路径与零回环路由  ·  8分片并发 + 外键DAG分层 + O(log N)二分毒丸隔离  ·  HLC + 5种冲突(CRDT)  ·  OpDDL有序屏障  ·  16分桶 Merkle + 小数归一化  ·  EventInterceptor</text>
+
+            <!-- Layer 5 -->
+            <rect x="20" y="288" width="860" height="52" rx="9" fill="#f1f5f9" stroke="#475569" stroke-width="1.6"/>
+            <text x="40" y="310" font-size="12.5" font-weight="700" fill="#0f172a">L1 多库采集与存储适配层 (internal/cdc, internal/storage)</text>
+            <text x="40" y="328" font-size="11.2" fill="#475569">TriggerOutbox / MySQL ROW Binlog (10k背压) / Watermark  ·  BatchCapableAdapter · ExtendedPruneAdapter (5表分块GC) · SchemaIntrospectAdapter (MySQL/PG/SQLite)</text>
+          </svg>
+          <div class="diagram-caption">图 1：TreeSync 五层解耦架构全景（各层通过 Go 接口通信，零外部中间件依赖）</div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>源码包</th><th>关键文件</th><th>职责</th></tr></thead>
+            <tbody>
+              <tr><td><code>cmd/treesync</code></td><td><code>main.go</code></td><td>CLI：<code>serve</code>、<code>demo</code>、<code>init-db</code>（支持 <code>--print-sql</code>）、<code>bastion</code>、<code>version</code></td></tr>
+              <tr><td><code>internal/topology</code></td><td><code>topology.go</code></td><td>N 级树物化路径、节点业务编码 <code>BizCodes</code> O(1) 索引、祖先/后代查询、非对称防火墙校验、旁路目标计算</td></tr>
+              <tr><td><code>internal/rules</code></td><td><code>rules.go</code></td><td>表/列/行规则、<code>*</code> 通配符与黑名单、3 模式零侵入归属（<code>AUTO_ORIGIN</code>/<code>LOOKUP</code>/<code>COLUMN</code>）、O(1) 零分配树路由（<code>ShouldRouteEventToNeighbor</code>）、跨分支归属迁移</td></tr>
+              <tr><td><code>internal/hlc</code> &amp; <code>conflict</code></td><td><code>hlc.go</code>, <code>conflict.go</code></td><td>混合逻辑时钟、5 种冲突仲裁器（含 CRDT <code>FIELD_MERGE</code>）、边车 <code>RowMeta.OwnerNodeID</code> 与 <code>$treesync_deleted</code> 墓碑哨兵</td></tr>
+              <tr><td><code>internal/cdc</code></td><td><code>capture.go</code>, <code>mysql_binlog.go</code></td><td>触发器采集（含 <code>PendingTriggerHealer</code> 后建表自愈）、MySQL/MariaDB 原生 ROW Binlog（万级有界背压）、水位轮询</td></tr>
+              <tr><td><code>internal/storage</code></td><td><code>adapter.go</code>, <code>batch.go</code>, <code>gc.go</code>, <code>audit_query*.go</code>, <code>owner_lookup.go</code>, <code>schema_introspect.go</code>, <code>mysql*.go</code>, <code>postgres*.go</code>, <code>sqlite*.go</code></td><td>多库版本自适应、Multi-Row 批事务（含单主键 <code>DELETE IN</code> 批删、2MB 字节预算、PK 升序防死锁与 <code>SeqID</code> 回填）、<code>BatchRowLookupAdapter</code> 批量查行、<code>_sync_row_meta.owner_node_id</code> 自动迁移、维度表批量查表 <code>OwnerLookupAdapter</code>、5 表分块 GC、审计服务端分页、11 种中立类型内省与跨库 DDL 翻译</td></tr>
+              <tr><td><code>internal/engine</code></td><td><code>engine.go</code>, <code>batch_engine.go</code>, <code>outbox_ring.go</code>, <code>ownership.go</code>, <code>whole_db.go</code>, <code>interceptor.go</code></td><td>单事务捕获（可线性化合并）、四合一批应用+中继、4096 槽位正交行锁与节点级并发信号量、8,192 槽位热点 <code>outboxRing</code>、双代轮转维度查表缓存（逐键失效+短负缓存）、在线归属调拨 <code>AssignRowOwner</code>、8 分片并行、外键分层、二分毒丸隔离、独立 <code>schemaDiscoverMu</code> 发现与 <code>OpDDL</code> 屏障、O(1) 健康计数与拦截器</td></tr>
+              <tr><td><code>internal/transport</code></td><td><code>auth.go</code>, <code>client.go</code>, <code>tunnel.go</code>, <code>bastion.go</code></td><td>HMAC-SHA256、32MB GZIP 池化、HTTP 瞬态重试、反向 WS 微批隧道、SSH 隧道与自定义拨号器</td></tr>
+              <tr><td><code>internal/server</code></td><td><code>node_server.go</code>, <code>whole_db_ops.go</code>, <code>circuit_breaker.go</code>, <code>lease.go</code>, <code>config_loader.go</code></td><td>并发调度、熔断与多节点容灾、DB 租约 HA 选主、整库初始化/对账、23 项 <code>RuntimeTuning</code></td></tr>
+              <tr><td><code>internal/cluster</code> 与 <code>internal/engine</code></td><td><code>rule_preview.go</code></td><td>规则草稿覆盖比较、显式规则与通配优先级、按配置版本发布</td></tr>
+              <tr><td><code>internal/reconcile</code> &amp; <code>console</code></td><td><code>reconcile.go</code>, <code>console_api.go</code></td><td>O(1) 内存流式 16 分桶 256 位模加多重集合 Merkle 对账、跨库小数尾零归一化、控制面 REST API 与 Prometheus 指标</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 3. Topology & Routing -->
+      <section class="doc-section" id="topology">
+        <div class="eyebrow">03 · N-Tier Topology &amp; Loop-Free Routing</div>
+        <h2>N 级树物化路径与零回环路由定理</h2>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title"><span class="badge b-blue">物化路径</span> 任意深度零硬编码</div>
+            <p style="margin:0;font-size:13.2px;"><code>Topology.Recompute()</code> 通过 BFS 计算每个节点的 <code>Level</code> 与 <code>Path</code>（如 <code>/group-hq/branch-east/station-e1</code>），并校验单根无环。判定祖先/后代仅需路径前缀匹配，天然支持 L0 → L1 → L2 → L3 → LN 动态扩展。</p>
+          </div>
+          <div class="card">
+            <div class="card-title"><span class="badge b-purple">零侵入 3 模式归属托管</span> 彻底免改业务表</div>
+            <p style="margin:0;font-size:13.2px;"><code>SUBTREE_ROUTED</code> 由 TreeSync 统一托管数据归属：① <strong><code>AUTO_ORIGIN</code>（默认零侵入）</strong>：边车表 <code>_sync_row_meta.owner_node_id</code> 自动追踪归属并支持工作台 <code>POST /api/v1/ownership/assign</code> 在线调拨；② <strong><code>LOOKUP</code>（维度表动态查表）</strong>：按高基数外键（如 <code>site_id → tnl_site.dept_id</code>）批量查表+TTL 缓存+节点 <code>BizCodes</code> 解析，解决万级动态站点并自动兜底边车归属；③ <strong><code>COLUMN</code></strong>：直读业务组织列。</p>
+          </div>
+        </div>
+        <div class="callout">
+          <strong>O(1) 零分配逐跳零回环路由定理（<code>rules.ShouldRouteEventToNeighbor</code>）：</strong>
+          利用树中 <code>rawScope</code> 的上闭性定理与物化路径前缀匹配，在 O(1) 时间、<strong>0 堆分配</strong>下直接判定任意邻居（含直连边与容灾旁路边）是否需要转发，同时强制 <code>neighbor != OriginNodeID &amp;&amp; neighbor != ReceivedFrom</code> 及 <code>Hops</code> 环路/TTL 守卫，保证每条事件最多经过每条树边一次。
+        </div>
+      </section>
+
+      <!-- 4. CDC & Triple Loop Prevention -->
+      <section class="doc-section" id="cdc">
+        <div class="eyebrow">04 · CDC &amp; Triple Loop Prevention</div>
+        <h2>数据捕获（CDC）与三重防回环实现</h2>
+        <div class="tabs" data-tab-group="cdc">
+          <button class="tab-btn active" data-tab="cdc-trig">1. trigger_outbox 触发器模式</button>
+          <button class="tab-btn" data-tab="cdc-binlog">2. mysql_binlog 原生流（零触发器）</button>
+          <button class="tab-btn" data-tab="cdc-loop">3. 三重防回环闭环</button>
+        </div>
+
+        <div class="tab-panel active" id="cdc-trig">
+          <p>在业务表写入的<strong>同一事务</strong>内，由 <code>AFTER INSERT / UPDATE / DELETE</code> 触发器将前后行镜像 JSON 写入 <code>_sync_raw_capture</code>：</p>
+          <ul>
+            <li><strong>MySQL 5.7.8+ / MariaDB 10.2.3+</strong>：使用原生 <code>JSON_OBJECT(...)</code>；<strong>MySQL 5.6</strong> 自动降级为类型感知的安全 <code>CONCAT(...)</code>（自动转义反斜杠、双引号、换行与 NULL）；</li>
+            <li><strong>PostgreSQL 10~17+</strong>：使用 <code>row_to_json(NEW)::text</code> / <code>row_to_json(OLD)::text</code>，PG 10 自动适配 <code>EXECUTE PROCEDURE</code>、PG 11+ 使用 <code>EXECUTE FUNCTION</code>；</li>
+            <li><strong>SQLite 3.x</strong>：使用内置 <code>json_object(...)</code>，并支持复合主键 <code>a || '|' || b</code> 拼接。</li>
+            <li><strong>触发器接管与水位批次持久化</strong>：定义未变时跳过 DDL。旧版服务器通过 <code>SHOW CREATE TRIGGER</code> 复核被元数据改写的转义。支持多触发器的 MySQL 先安装带接管条件的新触发器，前代删除后才开始采集。MariaDB 10.6+ 支持原子替换单一在位触发器。旧版单触发器服务器需停写维护。<code>watermark_poll_pending</code> 保存原始行镜像与递增序列，重启重放原事件，<code>Ack</code> 仅在 Outbox 提交后推进确认。</li>
+          </ul>
+        </div>
+
+        <div class="tab-panel" id="cdc-binlog">
+          <p>基于 <code>go-mysql</code> 模拟从库消费 MySQL 5.6~9.x / MariaDB ROW 格式 Binlog，无需在业务表建任何触发器：</p>
+          <ul>
+            <li><strong>版本与事务边界兼容</strong>：MySQL 8.4+ 自动切换 <code>SHOW BINARY LOG STATUS</code>；MariaDB 自动识别 <code>MariadbGTIDEvent</code>（省略 <code>BEGIN</code> 的事务起止）；</li>
+            <li><strong>32 槽位 <code>_sync_tx_marker</code> 防环</strong>：凡在同一事务中观测到对 <code>_sync_tx_marker</code> 的写操作，<code>binlogTxProcessor</code> 直接丢弃该事务内全部业务 <code>RowsEvent</code>；</li>
+            <li><strong>有界背压防 OOM</strong>：内部使用 <code>maxBuffer = 10000</code> + <code>sync.Cond</code> 阻塞队列，消费确认后将 <code>(file, pos)</code> 持久化到 <code>_sync_config_store(binlog_checkpoint)</code>。</li>
+          </ul>
+        </div>
+
+        <div class="tab-panel" id="cdc-loop">
+          <div class="grid-3">
+            <div class="card"><div class="card-title"><span class="badge b-blue">第 1 重</span> 数据库会话/事务抑制</div><p style="margin:0;font-size:13px;">MySQL 会话变量 <code>@treesync_applying=1</code> / Binlog <code>_sync_tx_marker</code>；PG 事务级 GUC <code>set_config('treesync.applying','1',true)</code>（提交自动清零零泄漏）；SQLite 守卫表。</p></div>
+            <div class="card"><div class="card-title"><span class="badge b-green">第 2 重</span> 事务内幂等主键</div><p style="margin:0;font-size:13px;">业务 DML 与插入 <code>_sync_applied_events(event_id PRIMARY KEY)</code> 在同一 ACID 事务提交，重复到达或容灾回切 100% 跳过。</p></div>
+            <div class="card"><div class="card-title"><span class="badge b-purple">第 3 重</span> 树路由来源屏蔽</div><p style="margin:0;font-size:13px;">记录 <code>OriginNodeID</code>、<code>ReceivedFrom</code> 与 <code>Hops</code>，逐跳路由绝不向来路节点反射事件。</p></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. High Concurrency Zero-Loss Pipeline -->
+      <section class="doc-section" id="pipeline">
+        <div class="eyebrow">05 · High-Concurrency Zero-Loss Pipeline</div>
+        <h2>高并发零丢失批事务流水线</h2>
+        <div class="diagram-box">
+          <svg viewBox="0 0 900 220" style="width:100%;max-width:880px;display:block;margin:0 auto;" aria-label="批事务并发流水线">
+            <defs>
+              <marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="#475569"/></marker>
+            </defs>
+            <!-- Capture row -->
+            <rect x="16" y="16" width="175" height="58" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+            <text x="103" y="38" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">本地捕获 (captureMu)</text>
+            <text x="103" y="56" text-anchor="middle" font-size="10.5" fill="#475569">确定性 ID: cap-node-epoch-rawID</text>
+
+            <path d="M191 45 L224 45" stroke="#475569" stroke-width="1.6" marker-end="url(#ar)"/>
+
+            <rect x="226" y="16" width="290" height="58" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+            <text x="371" y="37" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">CommitLocalCaptureBatchTx (1 次 fsync)</text>
+            <text x="371" y="56" text-anchor="middle" font-size="10.5" fill="#475569">单事务: 更新RowMeta + 写Outbox + ORIGIN幂等 + 删raw_capture</text>
+
+            <path d="M516 45 L550 45" stroke="#475569" stroke-width="1.6" marker-end="url(#ar)"/>
+
+            <rect x="552" y="16" width="332" height="58" rx="8" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+            <text x="718" y="37" text-anchor="middle" font-size="12" font-weight="700" fill="#5b21b6">全双工传输 (Pull &amp; Push 并行 + WS 微批)</text>
+            <text x="718" y="56" text-anchor="middle" font-size="10.5" fill="#475569">WS 200条/10ms 聚合 · GZIP sync.Pool · 500×20 自适应排空</text>
+
+            <!-- Apply row -->
+            <rect x="16" y="112" width="190" height="86" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+            <text x="111" y="135" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">预检与有序切分</text>
+            <text x="111" y="154" text-anchor="middle" font-size="10.5" fill="#475569">1. BatchCheckApplied</text>
+            <text x="111" y="170" text-anchor="middle" font-size="10.5" fill="#475569">2. OpDDL 屏障先建表/加列</text>
+            <text x="111" y="186" text-anchor="middle" font-size="10.5" fill="#475569">3. 外键 DAG 分层 (父插/子删)</text>
+
+            <path d="M206 155 L236 155" stroke="#475569" stroke-width="1.6" marker-end="url(#ar)"/>
+
+            <rect x="238" y="112" width="340" height="86" rx="8" fill="#ecfdf5" stroke="#059669" stroke-width="1.6"/>
+            <text x="408" y="135" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">按 (table, pk) 哈希 8 分片并发 · 四合一单事务</text>
+            <text x="408" y="154" text-anchor="middle" font-size="10.5" fill="#475569">BatchGetRowMeta (无冲突 0 次 GetRowByPK) · 32 槽位 tx_marker</text>
+            <text x="408" y="170" text-anchor="middle" font-size="10.5" fill="#475569">Multi-Row UPSERT (PG 同批重复 PK 自动切块防 SQLSTATE 21000)</text>
+            <text x="408" y="186" text-anchor="middle" font-size="10.5" fill="#475569">同事务提交: 业务DML + 幂等表 + RowMeta + 中继Outbox</text>
+
+            <path d="M578 155 L608 155" stroke="#475569" stroke-width="1.6" marker-end="url(#ar)"/>
+
+            <rect x="610" y="112" width="274" height="86" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5"/>
+            <text x="747" y="135" text-anchor="middle" font-size="12" font-weight="700" fill="#991b1b">异常分级零丢失保护</text>
+            <text x="747" y="155" text-anchor="middle" font-size="10.5" fill="#475569">• 死锁/锁超时/断连 → 立即回滚拒推游标</text>
+            <text x="747" y="172" text-anchor="middle" font-size="10.5" fill="#475569">• 业务毒丸 → O(log N) 二分分裂保健康行</text>
+            <text x="747" y="189" text-anchor="middle" font-size="10.5" fill="#475569">• SaveDLQ 成功后才标记幂等，零误丢</text>
+          </svg>
+          <div class="diagram-caption">图 2：从本地单事务捕获到远端四合一单事务 8 分片并发回放的零丢失数据通路</div>
+        </div>
+
+        <ul>
+          <li><strong>4096 槽位正交行锁、节点级限流与可线性化捕获合并</strong>：<code>applyKeyLocks</code> 扩容至 4096 槽位（Murmur3 雪崩哈希完全正交于 8 分片），后置钩子全部移至锁外，<code>applyShardSem</code> 按 <code>DBMaxOpenConns×60%</code> 保护连接池余量；<code>CaptureLocalChanges</code> 可线性化合并多邻居并发轮询，<code>schemaDiscoverMu</code> 解耦 30s 模式扫描；8,192 槽位 <code>outboxRing</code> 内存热点缓存叠加三库 <code>SeqID</code> 回填，多子节点扇出热拉取免扫表与免 JSON 反序列化。</li>
+          <li><strong>条件化 <code>_sync_tx_marker</code> 与防 InnoDB/PG 死锁写序</strong>：MySQL 仅在 <code>mysql_binlog</code> 模式且于 <code>COMMIT</code> 前微秒级写 32 槽位 <code>_sync_tx_marker</code>（<code>trigger_outbox</code> 零开销）；MySQL/PG 统一边车写锁序，Multi-Row UPSERT、RowMeta 与单主键批删 <code>DELETE IN(...)</code> 均按主键 B-Tree 升序排序并受 2MB 单语句上限保护；<code>BatchGetRowsByPK</code> 消除 <code>FIELD_MERGE</code>/冲突 N+1 查行，非 <code>FIELD_MERGE</code> 策略省略宽表 <code>ColStamps</code> 写放大。</li>
+          <li><strong>WS 压缩去双发、游标合并与 O(1) 健康统计</strong>：<code>TunnelHub</code> 开启帧压缩并通过带 <code>connGen</code> 的 <code>SetOnAckBatch</code> 双向消除 <code>reverse_ws_tunnel</code> 周期 HTTP 重复传输；GZIP 切 <code>BestSpeed</code> 并池化解压缓冲；<code>syncWithPeer</code> 游标读取外提且合并空窗口写入，<code>/health</code> <code>AppliedCount</code> 采用 60s TTL + 实时原子增量缓存。</li>
+          <li><strong>MySQL 主键限定写与 HTTP 字节预算</strong>：批量先用严格多行 <code>INSERT</code>，遇重复键再逐主键写入。外部在线增加二级唯一索引时也能隔离冲突行。无大小提示的 Push 413 按记录数拆批，实际测试单条请求后再判定阻塞，未知上限返回 <code>max_bytes=0</code>。</li>
+        </ul>
+      </section>
+
+      <!-- 6. HLC & Conflict Resolution -->
+      <section class="doc-section" id="hlc">
+        <div class="eyebrow">06 · HLC &amp; Deterministic Conflict Resolution</div>
+        <h2>混合逻辑时钟（HLC）与 5 种冲突仲裁算法</h2>
+        <p><strong>HLC 三元组 <code>(PhysicalMS, Logical, NodeID)</code></strong> 构成全局严格全序（永无平局）：物理时间取 <code>max(wallClock, prevPhysical)</code>，时钟不前进或 NTP 回拨时递增 <code>Logical</code>；启动时扫描最近 16 条 <code>_sync_outbox</code> 恢复时钟单调性。</p>
+        <p>当远端事件满足 <code>BaseHLC &lt; localMeta.LastHLC</code>（双方未见到彼此最新修改即并发编辑同一主键）时，触发按表配置的 <code>ConflictResolver</code>：</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>策略</th><th>核心算法与收敛保证</th></tr></thead>
+            <tbody>
+              <tr><td><code>HLC_LWW</code></td><td>全序 HLC 较大者整行胜出（满足交换律与结合律，任意乱序到达均收敛一致）</td></tr>
+              <tr><td><code>HIGHER_LEVEL_WINS</code> / <code>LOWER_LEVEL_WINS</code></td><td>比较拓扑层级 <code>OriginLevel</code>（集团 L0 &lt; 分公司 L1 &lt; 站级 L2），同级按 HLC 决胜</td></tr>
+              <tr><td><code>FIELD_MERGE</code> <span class="badge b-green">CRDT</span></td><td><strong>列级 LWW-Element-Map 合并</strong>：逐列比对 <code>ColStamps[col].HLC</code>，只采纳每列较新的修改，实现不同字段并发编辑 100% 无损保留</td></tr>
+              <tr><td><code>MANUAL_REVIEW</code></td><td>暂存至 <code>_sync_conflicts(status='PENDING')</code>；管理员 Diff 裁决后单事务落库并生成更高 HLC 权威事件全网广播，自动关闭其他节点同主键挂起冲突</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 7. Whole-DB Sync & Heterogeneous DDL -->
+      <section class="doc-section" id="wholedb">
+        <div class="eyebrow">07 · Whole-DB Sync &amp; Cross-Dialect Safe DDL</div>
+        <h2>整库同步、无特权外键保序与异构 DDL 翻译</h2>
+        <div class="grid-3">
+          <div class="card">
+            <div class="card-title"><span class="badge b-blue">通配符与自动主键</span></div>
+            <p style="margin:0;font-size:13px;">显式单表规则优先级高于 <code>*</code> / <code>biz_*</code>；通过 <code>GetTablePrimaryKeys</code> 自动探测单列与复合联合主键；<strong>无主键表安全跳过</strong>并记录 <code>skipped_no_pk_tables</code>。</p>
+          </div>
+          <div class="card">
+            <div class="card-title"><span class="badge b-purple">OpDDL 有序屏障</span></div>
+            <p style="margin:0;font-size:13px;">运行期发现新表/新列即发射 <code>OpDDL</code> 沿树广播；接收端先停批建表/加列、注册规则并重建触发器，再无缝执行同批后续 DML。<strong>严禁自动删表/删列/改主键</strong>，并通过 <code>DiffTableSchema</code> 检测 <code>DECIMAL</code>/长度/整型缩窄在初始化前拦截，同时支持按规则作用域预览、<code>config_version</code> 409 校验与 <code>PARTIAL_SUCCESS</code> 仅重试失败表；规则范围按声明 ID 精确归属，结构预检查失败会阻断该表。<code>DATETIME</code> 按 DSN <code>loc</code> 保持壁钟值，带时区的 <code>TIMESTAMP</code> 保留实际时刻，文本按原值保存。</p>
+          </div>
+          <div class="card">
+            <div class="card-title"><span class="badge b-green">无特权外键分层</span></div>
+            <p style="margin:0;font-size:13px;">Kahn 算法（<code>ComputeFKLevels</code>）计算表依赖深度；批回放自动按<strong>父→子升序 UPSERT、子→父降序 DELETE</strong>，无需超级用户权限，兼容所有数据库。</p>
+          </div>
+        </div>
+
+        <h3>规则发布预览与存量初始化</h3>
+        <p>规则预览读取控制节点的表目录，复用实际的单表优先级、通配展开和主键检测。发布请求携带预览的配置版本，控制面在写锁内比对版本，冲突返回 <code>409</code>。节点范围根据拓扑与方向估算，可达性、归属和行过滤在实际同步时判定。</p>
+        <p>节点和规则入口共用 <code>BootstrapDialog</code>，按目标核对表清单、结构变更和缩窄风险。执行提交源配置版本和已预检的表，重试限定未确认成功的表。页面跳转以 URL 片段传递节点及表名。</p>
+
+        <h3>11 种中立逻辑类型跨库映射表（<code>SchemaIntrospectAdapter</code>）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>中立 <code>LogicalType</code></th><th>MySQL 8.x / MariaDB</th><th>MySQL 5.6 (767B 限长)</th><th>PostgreSQL 10~17+</th><th>SQLite 3.x</th></tr></thead>
+            <tbody>
+              <tr><td><code>string(N)</code> / <code>text</code></td><td><code>VARCHAR(N)</code> / <code>TEXT</code>（FK/PK 文本自动转 <code>VARCHAR(255)</code>）</td><td>PK/FK <code>VARCHAR</code> 自动限缩 ≤191B</td><td><code>VARCHAR(N)</code> / <code>TEXT</code></td><td><code>TEXT</code></td></tr>
+              <tr><td><code>int</code> / <code>bigint</code></td><td><code>INT</code> / <code>BIGINT</code>（支持 <code>AUTO_INCREMENT</code>）</td><td>同左</td><td><code>INTEGER</code> / <code>BIGINT</code>（<code>GENERATED BY DEFAULT AS IDENTITY</code>）</td><td><code>INTEGER</code></td></tr>
+              <tr><td><code>decimal(P,S)</code> / <code>float</code></td><td><code>DECIMAL(P,S)</code> / <code>DOUBLE</code></td><td>同左</td><td><code>NUMERIC(P,S)</code> / <code>DOUBLE PRECISION</code></td><td><code>REAL</code></td></tr>
+              <tr><td><code>bool</code></td><td><code>TINYINT(1)</code></td><td><code>TINYINT(1)</code></td><td><code>BOOLEAN</code></td><td><code>INTEGER</code></td></tr>
+              <tr><td><code>json</code> / <code>bytes</code></td><td><code>JSON</code> / <code>LONGBLOB</code></td><td><code>LONGTEXT</code> / <code>LONGBLOB</code></td><td><code>JSONB</code> / <code>BYTEA</code></td><td><code>TEXT</code> / <code>BLOB</code></td></tr>
+              <tr><td><code>datetime</code> / <code>date</code> / 注释</td><td><code>DATETIME</code> / <code>DATE</code> / 列内 <code>COMMENT</code></td><td>同左</td><td><code>TIMESTAMPTZ</code> / <code>DATE</code> / 独立 <code>COMMENT ON COLUMN</code></td><td><code>TEXT</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 8. Resilience & HA -->
+      <section class="doc-section" id="resilience">
+        <div class="eyebrow">08 · Asymmetric Networking, Failover &amp; HA</div>
+        <h2>非对称网络穿透、多节点容灾与主备高可用</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>故障 / 场景</th><th>底层实现机制</th></tr></thead>
+            <tbody>
+              <tr><td><strong>熔断与黑洞防挂死</strong></td><td><code>PeerCircuitBreaker.Allow</code> 走无竞争 <code>RLock</code> 快路径与 20% 退避抖动，引入 <code>halfOpenInFlight</code> 单探针闸门防惊群，并排除 HTTP 400/401/403 与取消误熔断；<code>SyncOnce</code> 改用节点级共享信号量并自动清理失效 peer；<code>TunnelHub</code> 溢出即停推待 HTTP 游标追平恢复防乱序进 DLQ</td></tr>
+              <tr><td><strong>分公司宕机 / 4 级连环宕机</strong></td><td>集团自动探测失联并直连开启 <code>allow_direct_failover</code> 的下属站点；同时对 <code>cb.OpenPeers()</code> 中全部离线非直接后代执行后台探活，任意中间层率先恢复即秒级重新纳管</td></tr>
+              <tr><td><strong>SSH 跳板机宕机与高吞吐加固</strong></td><td><code>BastionDialer</code> 全链路透传 <code>ctx</code> + 3s Keepalive 超时 + 5s Keepalive 节流省多余 RTT；内置跳板机停机 3s 优雅排空活跃隧道；分公司上报父节点不可达时集团自动降级直连，恢复自动切回</td></tr>
+              <tr><td><strong>局部半分区（分公司↔站点断线）</strong></td><td>分公司经 <code>PullResponse</code> 上报不可达站点；集团精准开启按边旁路并写入 <code>SetActiveBypassTargets</code>，自动形成<strong>分公司 ↔ 集团 ↔ 站点双向三角中继</strong>。拓扑大屏按活跃旁路列出接管双方，结合节点状态和主链路状态提示中断位置。</td></tr>
+              <tr><td><strong>边车重建与过期游标自愈</strong></td><td><code>PullResponse</code> 透传 <code>node_epoch</code> / <code>max_outbox_seq</code> / <code>cursor_reset</code>：服务端在 <code>max_outbox_seq &gt; 0 &amp;&amp; after_seq &gt; max_outbox_seq</code> 时自动回拨至 <code>0</code> 并清除被污染的 <code>peer_pull_ack</code>；拉取端持久化 <code>peer_epoch:&lt;id&gt;</code>，代际变化时自动重置游标重拉，确保容灾旁路与隧道回退零漏同步</td></tr>
+              <tr><td><strong>节点三态模型与防假成功</strong></td><td>统一区分 <code>online</code> / <code>paused</code>（手动暂停）/ <code>unreachable</code>（网络不可达 + <code>probe_error</code>），<code>/topology/nodes</code> 与 <code>/cluster/overview</code> 共享 3s 探活缓存；<code>PropagateConfigDown</code> 解锁后 16 并发下发、<code>ReverseWSTunnel</code> 先拉推再建隧道、<code>/toggle</code> 与 <code>/probe</code> 实时回传连通结果防串行超时假成功</td></tr>
+              <tr><td><strong>生产大表工作台索引分页</strong></td><td>MySQL / PG / SQLite 统一改用原生主键排序与元组游标（<code>ORDER BY pk ASC</code> / <code>(c1,c2) &gt; (?,?)</code>）及按 Schema 类型绑定，消除 <code>CAST(pk)</code> 全表 <code>filesort</code>；支持 <code>after_pk</code>/<code>limit</code> 分页、<code>pk</code> O(log N) 精查、5s 限流关键字检索、512 字符预览截断与编辑自动拉取全量行</td></tr>
+              <tr><td><strong>冲突/死信/流水服务端分页与全站扩容</strong></td><td>SQLite / MySQL / PG 实现 <code>AuditQueryAdapter</code>，为 <code>_sync_conflicts</code>、<code>_sync_dlq</code>、<code>_sync_outbox</code> 提供服务端过滤、<code>LIMIT/OFFSET</code> 分页与 <code>include_payload=0</code> 轻量投影（点击详情按需调用 <code>/api/v1/dlq/{nodeId}/{dlqId}</code> 与 <code>/api/v1/events/{nodeId}/{eventId}</code>）；联邦查询统一返回逐节点 <code>coverage</code>（<code>queried_nodes</code>/<code>requested_nodes</code>/<code>missing_nodes</code>/<code>count_scope</code> 与 <code>ok|offline|timeout|failed</code>），离线、空响应与无效分页均计入缺失节点；前端共享 <code>QueryCoverageBanner</code> 与通用 <code>&lt;Pagination /&gt;</code></td></tr>
+              <tr><td><strong>单节点双机热备（Active-Standby）</strong></td><td><code>LeaseGuard</code> 基于 <code>_sync_leader_lease</code> 原子 CAS + 数据库 UTC 时钟，MySQL/PG 自动开辟<strong>独立 2 连接租约池</strong>防业务池打满误失权；控制面 <code>withLeaderGuard</code> 拦截热备写操作返回 <code>503</code> 并记录结构化审计日志；升主 <code>OnHALeaderChange</code> 自动清过期缓存、推进 HLC、重载新版 <code>cluster_config</code> 并通过 <code>HACaptureController</code> 从最新 <code>binlog_checkpoint</code> 续传</td></tr>
+              <tr><td><strong>可选安全加固、密钥轮换与 mTLS 身份绑定</strong></td><td>生产控制面须设置至少一个角色的 <code>console_token</code> / <code>console_readonly_token</code> 认证；数据面支持 <code>previous_cluster_secret</code> 零停机滚动轮换与可选 <code>tls.verify_peer_identity: true</code>（绑定 mTLS 证书 CN/SAN 与 <code>X-TreeSync-Node</code>）；<code>/metrics</code> 全量暴露连接池、环形缓冲、WS 去重、HA Fencing Term 与并发分片指标</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 9. Merkle & Bounded GC -->
+      <section class="doc-section" id="reconcile-gc">
+        <div class="eyebrow">09 · Merkle Reconciliation &amp; 11-Table Bounded GC</div>
+        <h2>16 分桶 Merkle 对账与 11 张边车表有界存储 GC</h2>
+        <ul>
+          <li><strong>配置发布</strong>凭真实生效回执确认。规则切换时，如果最新业务更新还未采集，系统用最近一次采集的归属定位撤回候选。接收端确认副本来源并检查 HLC 后才执行此类撤回。</li>
+          <li><strong>配置摘要</strong>排除跳板机凭据及凭据存在标记。重启时兼容旧摘要，更新检查点并保留激活时间。</li>
+          <li><strong>历史缺口</strong>使用实际删除行与对端游标登记。重建的源与目标绑定缺口链路，经稳定快照和目标游标复核后核销当前状态。无对端的 Binlog 缺口仅在能确定唯一邻居时自动核销。</li>
+          <li><strong>修复任务</strong>重新读取来源证据，在目标写事务内校验条件。MySQL 对缺行直接插入，对已有行按主键更新，唯一键冲突进入死信。相同 <code>repair_id</code> 重试会返回已保存的 <code>NOOP</code> 或恢复原任务的提交结果。</li>
+        </ul>
+        <ul>
+          <li><strong>O(1) 内存流式两阶段 16 分桶 Merkle v2 对账、目标侧 CAS 防覆盖与墓碑防复活</strong>：<strong>Phase 1</strong> 采用 256 位模加可交换多重集合哈希（<code>multisetBucketAcc</code>）全程流式累加（亿级行恒定 &lt;4KB 内存、响应 &lt;2KB），自动协商 <strong>Merkle v2 类型感知行哈希</strong>（数值列跨库归一化 <code>"100.50" == "100.5"</code>，文本列原样保留 <code>"1.10" != "1.1"</code>，长度前缀编码隔离 <code>SQL NULL</code> 与 <code>"&lt;NULL&gt;"</code> 及分隔符碰撞，混合版本平滑回落 v1）；<strong>Phase 2</strong> 仅对红桶按 <code>bucket_ids</code> 拉取行哈希与行内容；修复事件携带目标侧 CAS 守卫（<code>ExpectedTargetHash</code>/<code>ExpectedAbsent</code>），接收端行锁校验实时行态保护并发业务直写（跳过计入 <code>concurrent_skipped</code>、不污染幂等表、多跳中继自动剥离 CAS）；双向 <code>MERGE_KEEP_*</code> 回补前经 <code>/api/v1/sync/row-meta/batch</code> 查验源端 <code>$treesync_deleted</code> 墓碑杜绝已删行复活，整库 <code>SOURCE_WINS</code> 保持两阶段外键保序并通过 <code>PeerClient.PushFrom</code> + <code>ORIGIN</code> 中继种子收敛全树。</li>
+          <li><strong>复合主键分隔符安全 v2 编解码与可断点续跑历史缺口重建</strong>：<code>storage.EncodePKValues</code> 对普通复合键保持 100% 兼容的 <code>a|b</code> 格式，当列值包含字面 <code>|</code> 或 <code>ts2:</code> 时自动切换无歧义长度前缀 <code>ts2:&lt;len&gt;:&lt;val&gt;</code> 消除碰撞；<code>Manager.RebuildHistoryGap</code> 与 <code>_sync_config_store(gap_recovery_jobs)</code> 支持按外键顺序逐表断点重建、进程重启续跑，仅全表核对一致后以 <code>current_state_verified=true</code> + <code>history_complete=false</code> 双结论自动核销。</li>
+          <li><strong>11 张 <code>_sync_*</code> 边车表全量有界治理</strong>：6 张恒定/瞬态/元数据表（<code>_sync_tx_marker</code> 恒定 32 行、<code>_sync_session_guard</code> 1 行、<code>_sync_checkpoints</code> / <code>_sync_config_store</code> / <code>_sync_leader_lease</code> / <code>_sync_schema_migrations</code> 覆盖更新、<code>_sync_raw_capture</code> 单事务即删）+ 5 张表全量<strong>分块防锁表 GC</strong>（MySQL <code>DELETE ... LIMIT ?</code> / PG <code>WHERE ctid IN (... LIMIT $N)</code> / SQLite <code>WHERE rowid IN (... LIMIT ?)</code> 块间释放锁 + 6 项时间/状态联合索引）：</li>
+        </ul>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>可清理边车表</th><th>安全边界与回收规则</th></tr></thead>
+            <tbody>
+              <tr><td><code>_sync_outbox</code></td><td>严守 <code>min(max(push, peer_pull_ack))</code> 全邻居水位（覆盖 <code>ssh_bastion</code> 拉取模式）；可选 <code>outbox_max_retention_days</code> 兜底僵尸节点并在强清理落后对端区间时持久登记 <code>OUTBOX_FORCE_PRUNED</code> 历史缺口（与 <code>BINLOG_PURGED</code> 共存 <code>_sync_config_store</code>，经 <code>/api/v1/cluster/gaps</code> 与 <code>treesync_open_history_gaps</code> 告警）；同步暴露 <code>treesync_outbox_backlog_rows</code></td></tr>
+              <tr><td><code>_sync_applied_events</code></td><td>按 <code>applied_retention_days</code>（默认 30 天）分块清理，并<strong>封顶至最早未确认 Outbox 事件时间</strong>，杜绝超 30 天离线恢复重放</td></tr>
+              <tr><td><code>_sync_conflicts</code> / <code>_sync_dlq</code></td><td>仅清理过期已结案（<code>AUTO_RESOLVED/RESOLVED</code>）与已处理（<code>RETRIED/DISMISSED</code>），<strong>严格永久保留 <code>PENDING</code></strong></td></tr>
+              <tr><td><code>_sync_row_meta</code></td><td>启动自动维护索引列 <code>is_deleted</code> 与联合索引 <code>idx_row_meta_deleted_updated</code>，精准分块回收过期墓碑（同样受最早未确认 Outbox 时间封顶防僵尸复活），<strong>零扫描活跃行</strong>；SQLite 额外执行 <code>PRAGMA incremental_vacuum(256)</code> 归还物理磁盘页</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 10. Plugins & Changelog -->
+      <section class="doc-section" id="plugins">
+        <div class="eyebrow">10 · Extensibility &amp; Living Changelog</div>
+        <h2>五大插件扩展接口与演进变更日志</h2>
+        <div class="code-wrap">
+          <div class="code-header"><span>五大开放封闭插件注册点（零侵入二次开发）</span><button class="copy-btn" data-copy>复制</button></div>
+          <pre><code>storage.RegisterDriver("dm8", dm8Factory)                  // 1. 扩展达梦/人大金仓/Oracle 数据库方言
+transport.RegisterDialer("mtls_proxy", dialerFactory)      // 2. 扩展自定义 mTLS / 专线代理 / gRPC 通道
+cdc.Register("pg_logical", pgLogicalFactory)               // 3. 扩展 PG pgoutput 逻辑复制槽等采集源
+conflict.Register(&amp;CustomAmountResolver{})                 // 4. 扩展自定义业务冲突仲裁器
+engine.RegisterInterceptor(&amp;PIIMaskingInterceptor{})       // 5. BeforeEmit / BeforeApply 脱敏、过滤与审计中间件</code></pre>
+        </div>
+
+        <h3>发布前配置校验</h3>
+        <p><code>serve --check-config</code> 复用启动的节点配置、环境变量与 TLS 校验，在初始化数据库和监听器之前退出。Ferry 的必填应用密钥用于提前检查控制台管理员令牌是否已录入。</p>
+
+        <h3>演进变更同步日志（Living Changelog）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>版本</th><th>日期</th><th>核心实现演进摘要</th></tr></thead>
+            <tbody>
+              <tr><td><strong>v1.0.0</strong></td><td>2026-03</td><td>N 级树物化路径、4 种非对称传输通道、触发器 CDC、HLC 与 5 种冲突策略、16 分桶 Merkle 对账、独立 React 控制台</td></tr>
+              <tr><td><strong>v1.1.0</strong></td><td>2026-04</td><td>MySQL 5.6~9.x / MariaDB / PG 10~17+ 全版本适配、独立 <code>meta_db</code> 隔离、MySQL/MariaDB 原生 ROW Binlog 零触发器采集</td></tr>
+              <tr><td><strong>v1.2.0</strong></td><td>2026-11</td><td>零丢失捕获/中继加固、<code>node_epoch</code> 防撞、Per-Peer 16 并发扇出与熔断器、复合主键全链路、插件注册表与后台 Merkle 自愈</td></tr>
+              <tr><td><strong>v1.3.0</strong></td><td>2026-12</td><td>① Batch-TX + Multi-Row + 8 分片并发 + 32 槽位 <code>_sync_tx_marker</code> + 四合一单事务 + 二分毒丸隔离 + WS 微批（吞吐提升 29.5×~50.4×）；② DB 租约 <code>LeaseGuard</code> + <code>/readyz</code>；③ 跳板机降级、4 级连环宕机后代探活、半分区三角中继；④ 9 表全量分块防锁表有界 GC；⑤ 整库同步（<code>*</code> 通配符、自动主键、异构安全 DDL 与 <code>OpDDL</code> 屏障、无特权外键分层、一键空库初始化）</td></tr>
+              <tr><td><strong>v1.3.1</strong></td><td>2026-12</td><td>① 控制面新增 <code>/api/v1/cluster/runtime</code>、<code>/api/v1/gc/run</code>、<code>/api/v1/dlq/retry-all</code> 并增强 <code>/api/v1/tables</code> 主键与通配覆盖自省；② Web 控制台全量补齐整库规则/安全 DDL/新表扫描/一键整库初始化/整库对账/9 表 GC 与 HA 监控，并完成侧滑抽屉、自定义弹窗、逐字段交互冲突合并、字段级差异高亮与复合主键全链路易用性升级</td></tr>
+              <tr><td><strong>v1.3.2</strong></td><td>2026-12</td><td>① 对账引擎升级为双向 <code>CompareNodes</code> / <code>RepairNodes</code>（自动取较深节点共享作用域防反向误伤兄弟站，支持子级控制台与可达节点对账）；② 新增 <code>MERGE_KEEP_SOURCE</code> / <code>MERGE_KEEP_TARGET</code> 双向安全零删除修复模式及一键互换基准方向；③ Web 控制台全站接入顶部进度条、表格/卡片骨架屏、耗时加载横幅与按钮旋转动画；④ 规则编辑器 18 项字段与节点配置 12 项字段全部接入可点击 <code>FieldHelp</code> 详细说明与实战举例浮层（修复 <code>&lt;label&gt;</code> 转发点击误触）；⑤ 新增单文件建边车库/9表/用户 SQL（<code>deploy/sql/init-sidecar-{mysql,postgres}.sql</code>）与文档站「节点上线指南」交互生成器（<code>docs/website/onboarding.html</code> / <code>/docs/onboarding.html</code>，支持 L0/L1/L2+ 一键下载定制 SQL 与 <code>node.yaml</code>）</td></tr>
+              <tr><td><strong>v1.3.3</strong></td><td>2026-12</td><td>① 引入统一节点三态健康模型（<code>online</code> / <code>paused</code> / <code>unreachable</code> + <code>configured_online</code> / <code>reachable</code> / <code>probe_error</code>），<code>GET /api/v1/topology/nodes</code> 与 <code>/cluster/overview</code> 共享 3s 探活缓存，消除节点清单页与拓扑大屏状态割裂；② 修复 <code>/toggle</code> 与 <code>/sync/trigger</code> 静默吞错假成功与串行超时卡顿：<code>PropagateConfigDown</code> 解锁后 16 并发下发、<code>ReverseWSTunnel</code> 先 <code>syncWithPeer</code> 后建 WS 隧道（握手超时 4s）、<code>TriggerFullSyncReport</code> 同轮跳过失败远端并回传错误；③ 新增 <code>POST /api/v1/topology/nodes/{id}/probe</code> 单节点即时探测与配置补推接口，全控制台接入三态区分、诊断原因展示与「重新检测连接」交互</td></tr>
+              <tr><td><strong>v1.3.4</strong></td><td>2026-12</td><td>① 优化 MySQL / PostgreSQL / SQLite 的 <code>QueryRows</code> 并新增 <code>QueryTablePage</code>（<code>storage/page_query.go</code>）：改用原生主键排序与元组游标（<code>ORDER BY pk ASC</code> / <code>(c1,c2) &gt; (?,?)</code>）配合按 Schema 强类型绑定，消除 <code>ORDER BY CAST(pk)</code> 引发的大表全表扫描与 <code>Using filesort</code>；② 数据面与控制面工作台接口统一支持 <code>limit</code>/<code>after_pk</code> 游标分页、<code>pk</code> 索引精查、5s 限流关键字搜索、512 字符预览截断、O(1) 行数估算与单行全量查询；③ 前端工作台升级为每节点独立翻页、按需勾选/折叠节点、双模式检索与长字段防误覆盖编辑</td></tr>
+              <tr><td><strong>v1.3.5</strong></td><td>2026-12</td><td>① 修复集团控制面代理执行任意两节点分桶对账修复时未向树中其他相关节点传播的问题：新增 <code>PeerClient.PushFrom</code> 透传真实逻辑来源，消除防回传误拦截；② <code>OpRepairUpsert</code> / <code>OpRevokeDelete</code> 统一按可见作用域级联，并新增源端零业务 DML 的 <code>ORIGIN</code> 中继种子（<code>filterOriginRelaySeeds</code>），保证 6 种任意两节点对账修复组合均可全树自动收敛且隔离兄弟站、保护 <code>exclude_columns</code>；③ 修复接口自动触发有界同步波次加速全树收敛</td></tr>
+              <tr><td><strong>v1.3.6</strong></td><td>2026-12</td><td>① 修复远端边车库重建或 Outbox 重置后，上游残留过期 <code>pull</code> 游标（<code>after_seq &gt; max_outbox_seq</code>）导致容灾直连旁路拉取为空的问题：<code>PullResponse</code> 新增 <code>node_epoch</code> / <code>max_outbox_seq</code> / <code>cursor_reset</code>，<code>PullForPeer</code> 自动检测越界游标回拨至 <code>0</code>（兼容正常 GC 空表）；② <code>syncWithPeer</code> 持久化比对 <code>peer_epoch:&lt;id&gt;</code>，远端代际变更时先归零游标再更新代际并重拉；③ <code>handlePull</code> 防护并清理被污染的 <code>peer_pull_ack</code> 水位</td></tr>
+              <tr><td><strong>v1.3.7</strong></td><td>2026-12</td><td><strong>全方位架构安全、可靠性加固与生产级 E2E 发布门禁</strong>：① <strong>一致性与引擎</strong>：修复 <code>FIELD_MERGE</code> 合并后同源续写与冷元数据错标；HLC 防未来时钟钳制与 <code>Logical</code> 溢出进位；256 条带行级写锁消并发 TOCTOU、MVCC 并发写追踪与精确 <code>rawIDs</code> 删除、快照 <code>SnapshotHLC</code>、<code>RowFilters</code> 严格处理 SQL <code>NULL</code>、<code>RetryDLQ</code> 补齐中继、<code>MANUAL_REVIEW</code> 支持删除仲裁，以及 <code>filterTargetSchema</code> 未知列单次按需刷新（根治 <code>IGNORE_EXTRA_COLS</code> 在 <code>ALTER TABLE ADD COLUMN</code> 后 30s 缓存窗口静默丢列）；② <strong>全链路 64 位整数保真、CDC 与存储</strong>：<code>model/json_numbers.go</code> 与 <code>transport</code>/<code>server</code>/<code>console</code> 全面启用 <code>UseNumber()</code> + <code>int64</code> 归一化杜绝 64 位雪花 ID 被 <code>float64</code> 截断；MySQL Binlog 修复 <code>PK&gt;=10^6</code>、启用 <code>UseDecimal</code> 与 8.0.20+ 压缩事务、多行事务尾行边界提交位点；修复 <code>NormalizeSafeDefault</code> DDL 注入、自动迁移 <code>_sync_schema_migrations</code> / <code>_sync_leader_lease</code> / <code>is_deleted</code> 索引并同步 11 表 DBA 脚本；③ <strong>高可用、两阶段 Merkle 与传输</strong>：<code>LeaseGuard</code> 原子 DB CAS + 数据库 UTC 时钟（MySQL 采用 <code>UTC_TIMESTAMP(3)</code> + <code>SELECT ... FOR UPDATE</code> 根治同秒续约 <code>RowsAffected()==0</code> 震荡）+ <code>leaderCtx</code> + <code>guardLeader</code>；两阶段 16 分桶 Merkle 与两阶段外键保序整库修复；<code>TunnelHub</code> 限队列/字节分帧/解耦消费/<code>peer_id</code> 校验；<code>Bastion</code> 主机指纹与 <code>--allow-targets</code> 白名单；④ <strong>安全、镜像与 128 项一键发布门禁</strong>：可选双角色 Bearer <code>console_token</code>/<code>console_readonly_token</code>、可选 <code>tls:</code> HTTPS/mTLS、非 root <code>Dockerfile</code> 多端口/HTTPS <code>HEALTHCHECK</code> 与 <code>Dockerfile.fast.dockerignore</code>；重构并扩充 E2E 至 <strong>128 项</strong>（94 项 Linux <code>-race</code> 单测 + 20 项真容器集群 E2E + 14 项 7 数据库矩阵 E2E）并新增一键生产门禁 <code>scripts/run-release-gate-e2e.ps1</code></td></tr>
+              <tr><td><strong>v1.3.8</strong></td><td>2026-12</td><td><strong>冲突/死信/流水服务端分页、全控制台大规模渲染治理与后建表触发器自动自愈</strong>：① SQLite / MySQL / PostgreSQL 统一实现 <code>AuditQueryAdapter</code>（<code>storage/audit_query*.go</code>），为 <code>/api/v1/conflicts</code>、<code>/api/v1/dlq</code>、<code>/api/v1/events</code> 提供服务端过滤、<code>page</code>/<code>page_size</code> 分页、精准 <code>total</code>/<code>pending_total</code> 统计及 <code>include_payload=0</code> 轻量列表投影，并新增 <code>GET /api/v1/dlq/{nodeId}/{dlqId}</code> 与 <code>GET /api/v1/events/{nodeId}/{eventId}</code> 按需拉取单条完整 JSON（完全兼容旧无分页参数调用方）；② 修复 <code>ClusterConflictItem</code>/<code>ClusterEventItem</code> 嵌入式 <code>UnmarshalJSON</code> 遮蔽外层节点字段的问题；③ 前端提取通用 <code>&lt;Pagination /&gt;</code> 组件，全面升级冲突仲裁（服务端分页 + 已处理默认折叠）、同步流水与死信（双区独立服务端分页 + 按需详情）、一致性对账（单表差异行与整库表清单分页筛选）、同步规则（规则分页 + 表纳管面板检索/限高滚动）、节点清单（状态筛选 + 分页）与拓扑大屏（超 12 节点自动折叠连通性矩阵并支持行搜索分页）；④ <strong>后建表触发器自动自愈</strong>：<code>TriggerOutboxCapture</code> 新增 <code>PendingTriggerHealer</code> 跟踪启动/配置时缺失的规则表（无锁 <code>atomic.Bool</code> 稳态零开销），在 <code>SyncOnce</code>（5s 节流）、手动触发同步与后台巡检中自动为手工后建表补装采集触发器，并修复 <code>DiscoverAndSyncLocalSchema</code> 对显式单表规则后建表遗漏安装触发器的缺陷</td></tr>
+              <tr><td><strong>v1.4.0</strong></td><td>2026-12</td><td><strong>TreeSync 全托管零侵入数据归属体系与全链路审计加固（141 项全绿发布门禁）</strong>：① <strong>边车托管行级归属（<code>AUTO_ORIGIN</code>）</strong>：SQLite/MySQL（兼容 5.6 767B 索引限制 <code>(table_name(64), owner_node_id(95))</code>）/PG 三库自动迁移并在 <code>_sync_row_meta</code> 新增索引列 <code>owner_node_id</code>（升级路径零错误，MySQL 8.0.20+/8.4/9.x 行别名 Upsert 显式限定目标表消除 <code>Error 1052</code> 歧义、PG <code>ON CONFLICT</code> 使用目标别名 <code>_ts_rm</code>），新规则零配置默认启用，本地建行自动绑定创建节点、上级修改沿袭原归属节点回推且严格隔离兄弟分支，并贯穿 Merkle 16 分桶对账（<code>ComputeScopedBucketsWithResolver</code>）、快照灌数（<code>SnapshotPage.RowOwners</code>）与冲突合并；② <strong>维度表动态查表路由（<code>LOOKUP</code>）</strong>：新增 <code>OwnerLookupConfig</code> 与 <code>storage.OwnerLookupAdapter</code>（400 键批量强类型查询 + 5 万有界 TTL 缓存 + 维度表变更即时失效 + 缺失/<code>NULL</code> 自动兜底边车归属 + YAML 标识符与必填校验），解决万级 <code>site_id</code> 无需手工枚举与集团精准下发；③ <strong>节点级统一业务编码（<code>TopologyNode.BizCodes</code>）与安全局部更新</strong>：一处绑定机构/部门/标段编号，全库 <code>LOOKUP</code>/<code>COLUMN</code> 规则 O(1) 共享解析；<code>GET /api/v1/topology/nodes</code> 完整透出 <code>biz_codes</code>，<code>PUT /api/v1/topology/nodes/{id}</code> 引入 <code>NodeUpdateMask</code>（<code>UpdateNodeMasked</code>）防止局部更新误清 <code>bastion</code> 或 <code>allow_direct_failover</code>；④ <strong>在线零侵入归属观测与调拨</strong>：工作台返回 <code>owner_mode</code> 与 <code>row_owners</code>，新增 <code>POST /api/v1/ownership/assign</code>（及数据面 <code>/api/v1/sync/ownership/assign</code>）仅改边车 <code>owner_node_id</code> 并自动发出旧子树 <code>REVOKE_DELETE</code> + 新子树 <code>REPAIR_UPSERT</code>（阻止已确定映射的 <code>LOOKUP</code> 行脑裂调拨，放行未映射兜底行与全部 <code>AUTO_ORIGIN</code> 行），规则拷贝全面采用 <code>DeepCopy()</code>；⑤ <strong>前端与 141 项全量发布门禁 E2E</strong>：同步升级节点 <code>BizCodes</code> 配置、规则 3 模式归属向导与查找表检索、工作台归属徽章与调拨弹窗、11 表 DBA SQL 与 <code>onboarding.html</code>；新增真 6 节点 MySQL 8.4 <code>E2E-20</code> 与 PG 17 ↔ MySQL 8.4 ↔ MySQL 5.6 跨库矩阵用例，全量门禁扩充至 <strong>141 项</strong>（105 项 Linux <code>-race</code> 单测 + 21 项真容器集群 E2E + 15 项 7 数据库矩阵 E2E）</td></tr>
+              <tr><td><strong>v1.4.1</strong></td><td>2026-12</td><td><strong>三高（高性能 · 高并发 · 高可靠）阶段一深度止血与数据安全加固</strong>：① <strong>清零致命崩溃与数据竞态</strong>：修复 <code>colCacheMu</code> 过早解锁浅拷贝 <code>checkedMissing</code> 与 <code>cluster.Manager</code> 原地修改活配置两处致命 Map 崩溃，修复 <code>HotReloadConfig</code> 版本竞态与 <code>ensureLocalRuleAndTriggersAfterDDL</code> 锁内 I/O；<code>PeerClient</code> 原子化去除热路径 <code>bastionMu</code> 独占争用并修复 <code>SetTLSConfig</code> 泄漏 SSH 连接；统一 <code>e.Clock()</code> 与 <code>DeepCopy()</code>；修复 <code>UpdateNodeMasked</code> 丢弃 <code>db.schema</code>/<code>db.meta_db</code> 与节点增删回滚泄漏；② <strong>消除三库连接池自死锁与 MySQL 3× RTT</strong>：MySQL/PG 事务前预热列与主键类型，SQLite 先关 <code>fkRows</code> 消除隐式外键单协程自死锁；MySQL 默认启用 <code>interpolateParams=true</code> 并加固 <code>@treesync_applying = NULL</code> 2s 超时与坏连接销毁；③ <strong>RPO=0、原子中继与二分隔离防脏写</strong>：<code>outboxWriteTracker</code> 新增 <code>completedGen</code> 双快照守卫与闲时零扫表短路，全仓 <code>withOutboxWrite</code> <code>defer</code> 防 panic 永久死锁；<code>OpDDL</code>/<code>AssignRowOwner</code> 原子化、<code>RetryDLQ</code> 支持 <code>OpDDL</code> 与 <code>PENDING</code> 校验；<code>IsTransientDBError</code> 补全 <code>context.Canceled</code>/Windows TCP/<code>pgx</code>/磁盘满并限流 <code>Error 1205</code>；二分隔离同 PK 毒丸后对后续同键事件基于实时库态重算杜绝脏状态泄露；④ <strong>全链路优雅停机与 HA 防误降级</strong>：控制面 <code>ListenAndServe</code> 等待 <code>srv.Shutdown</code> 排空、<code>TunnelHub.Shutdown</code> 按 <code>WaitGroup</code> 排空 <code>applyLoop</code>（非阻塞 <code>applyCh</code> 防 Pong 断连）、<code>NodeAgent.Stop()</code> 先停新调度给在途提交宽限期且仅排空后释放租约、<code>LeaseGuard</code> 单调自熔断/安全宽限/<code>SetTTL</code> 原地更新、<code>main.go</code> 消除跳过 <code>defer</code> 的 <code>log.Fatalf</code>；⑤ <strong>数据一致性 P0 与 <code>/api/v1/tables</code> 提速</strong>：主键列 <code>UPDATE</code> 拆分为 <code>OpDelete(oldPK)</code> + <code>OpInsert(newPK)</code>、<code>ApplyBatch</code> 完整排空并对齐 <code>captureMu → applyKeyLocks</code>、超界未来 HLC 拒收入 DLQ、<code>LOOKUP</code> 查表错传播且禁级联泄露、Merkle 目标侧物理盘点（<code>ComputeScopedBucketsForNode</code>）暴露幽灵行、<code>AUTO_ORIGIN</code> 存量行防 <code>SOURCE_WINS</code> 误删；MySQL/PG 实现 <code>BatchTableSummaryAdapter.ListTableSummaries</code>（<code>GET /api/v1/tables</code> 881 SQL → 2 SQL + 10s 缓存）</td></tr>
+              <tr><td><strong>v1.4.2</strong></td><td>2026-12</td><td><strong>三高（高性能 · 高并发 · 高可靠）阶段二：高并发与高性能倍增包</strong>：① <strong>消除并发锁竞争与数据库死锁</strong>：<code>applyKeyLocks</code> 扩容至 4096 槽位并采用独立 Murmur3 雪崩哈希正交于 8 分片、后置钩子移出锁外、<code>ResolveManualConflict</code> 锁内复检防双裁决；引入节点级并发分片信号量（按 <code>DBMaxOpenConns×60%</code> 限流）、批量单次 <code>Clock.Update(maxHLC)</code>、<code>CaptureLocalChanges</code> 可线性化并发合并与独立 <code>schemaDiscoverMu</code>；MySQL 按模式条件化 <code>_sync_tx_marker</code> 并下沉至 <code>COMMIT</code> 前（<code>trigger_outbox</code> 零开销），MySQL/PG 统一边车锁序、主键 B-Tree 升序排序并移除 <code>_sync_raw_capture</code> 死索引；② <strong>O(1) 零分配路由与热点内存 Outbox 环形缓冲</strong>：实现 <code>rules.ShouldRouteEventToNeighbor</code> / <code>NodeInEventScope</code>（127,568 组合 100% 等价 + 0 allocs/op），三库批写回填 <code>SeqID</code> 并落地 8,192 槽位 <code>outboxRing</code>（热拉取免扫表/免反序列化，空洞自动回落 DB），<code>onOutboxHook</code> 零隧道 O(1) 短路；③ <strong>编解码提速、WS 压缩去双发与游标合并</strong>：JSON 规范化跳过未变标量写回、GZIP 切 <code>BestSpeed</code> 并池化解压缓冲、<code>TunnelHub</code> 开启帧压缩并接入带 <code>connGen</code> 的 <code>SetOnAckBatch</code> 双向消除 <code>reverse_ws_tunnel</code> 周期 HTTP 重复发包；<code>syncWithPeer</code> 游标外提并合并空窗口写入、<code>RecordPeerPullAck</code> 热缓存直写；④ <strong>批量读行/删行、精简写放大与 O(1) 健康统计</strong>：三库实现 <code>BatchGetRowsByPK</code> 消除 <code>FIELD_MERGE</code>/冲突 N+1 查行，MySQL/PG 补齐单主键连续 <code>DELETE IN(...)</code> 批删、2MB 单语句字节上限与 <code>scanDynamicRows</code> 复用缓冲；非 <code>FIELD_MERGE</code> 策略精简 <code>ColStamps</code> 写放大并支持无缝切换降级、<code>ProjectColumns</code>/<code>conflict.go</code> 提速至 O(C)、<code>/health</code> 应用数 60s 缓存+实时增量与 <code>pendingConflicts</code> 原子守卫；⑤ <strong>双代查找缓存与 O(1) 内存流式 Merkle 一阶段</strong>：维度查找缓存升级为 25K×2 双代轮转 + 5s 负缓存 + 按行精准逐键失效；Merkle 一阶段升级为 256 位模加多重集合交换哈希，实现恒定 &lt;4KB 内存且与二阶段逐比特对齐</td></tr>
+              <tr><td><strong>v1.4.3</strong></td><td>2026-12</td><td><strong>三高（高性能 · 高并发 · 高可靠）阶段三与全量对抗自审加固（152 项后端单测 + 36 项真容器 E2E）</strong>：① <strong>MySQL Binlog 生产级防丢行与 HA 备机门控</strong>：<code>binlogTxProcessor</code> 新增 <code>HandleEventErr</code>（列元数据瞬态故障暂停推进并指数退避重试，压缩事务内单表删除不回滚同事务健康表）、表名大小写归一化、4 段确定性 <code>SourceEventKey</code>（<code>&lt;file&gt;:&lt;effPos&gt;:&lt;evSeq&gt;:&lt;rowIdx&gt;</code> 消除 MySQL 8.0.20+ 压缩事务同 <code>LogPos</code> 碰撞）、校验 <code>@@binlog_row_image=FULL</code>、<code>resolveStartPosition</code> fail-closed 且仅在 <code>StartSync</code> 成功后落盘初始位点、<code>Ack</code> 校验 <code>streamGen</code> 防降备倒退位点、<code>SetMaxBuffer</code> 扩容即时唤醒 <code>spaceCond</code>；新增 <code>HACaptureController</code> 与 <code>OnHALeaderChange</code> 互斥串行与备机零拉流门控；② <strong>真 HA 独立租约池与安全边界加固</strong>：MySQL/PG（含 <code>pg</code> 别名）开启 HA 时开辟独立 2 连接 <code>leaseDB</code> 池，<code>guardLeader</code> 覆盖 <code>/sync/pull</code> 与 <code>/sync/config/apply</code>，控制面 <code>withLeaderGuard</code> 拒绝热备写操作返回 <code>503</code> 并记录 <code>withAuditLog</code>；<code>VerifyPeerCertIdentity</code> fail-closed 且防御 SPIFFE 信任域伪造，<code>BuildTLSConfigs</code> 强校验 <code>verify_peer_identity</code> 依赖，<code>whole_db_ops</code> 接入双密钥校验，<code>/sync/table/rows</code> 先鉴权再查规则；③ <strong>引擎、存储与传输深度缺陷清零</strong>：修复 <code>FetchScopedSnapshotPageWithResolver</code> 过滤表早停丢尾行、<code>FieldMergeResolver</code> 精简元数据迁入回填基线 HLC、<code>comparePKAny</code> 混合字符串严格弱序、三库批写仅提交后回填 <code>SeqID</code> 且 MySQL 校验动态步长、SQLite <code>INSERT OR IGNORE</code> 误返旧 <code>rowid</code> 与 <code>ExecDDL</code> 清缓存、<code>ApplySnapshotPage</code> 缺失表报错并推进 HLC、<code>ownership</code> 读/失效代数防复活；修复 <code>SyncOnce</code> 取消泄漏 <code>syncSem</code>、<code>TunnelHub.ResumePushIfCaughtUp</code> 与停机 <code>closeGraceful()</code>、<code>PeerClient</code> 拒 3xx 与 <code>tlsConfig.Clone()</code>、<code>BastionDialer</code> 不因单请求取消/通道拒连误杀共享 SSH、<code>ReleaseHalfOpen</code> 防 <code>HALF_OPEN</code> 假冻结 30s；④ <strong>全链路 Prometheus 观测与文档/SQL 统一</strong>：三库实现 <code>DBPoolStatsAdapter</code>，<code>/metrics</code> 与 <code>/api/v1/cluster/runtime</code> 暴露连接池、环形缓冲、WS 去重/丢帧、HA Fencing Term、熔断与分片共 10 项指标，同步修正 11 表 DBA 脚本与全量活文档</td></tr>
+              <tr><td><strong>v1.4.3+</strong></td><td>2026-12</td><td><strong>拓扑大屏升级、遥测口径治理与第一批同步可靠性加固（TS-DOC-10 批次一）</strong>：① <strong>精准遥测与局部旁路对齐</strong>：<code>NodeEngine</code> 同步延迟升级为 64 样本滑动窗口 + <code>60s</code> 离群过滤，新增 <code>latency_samples</code> 与控制面单机计时 <code>probe_rtt_ms</code>；<code>Manager.Overview()</code> 纳入局部半分区 <code>ActiveBypassTargets()</code> 旁路连线并对齐受阻主链路与 <code>failover_active</code>；② <strong>配置发布一致性与 <code>CONFIG_STALE</code> 防丢数</strong>：<code>HotReloadConfig</code> 改为先落盘（fail-closed）再安装采集与切换内存；<code>ApplyBatch</code> 校验 <code>evt.ConfigVersion &gt; localCfg.Version</code> 返回 HTTP <code>409 CONFIG_STALE</code>（不写 <code>RULE_DISABLED</code> 幂等、WS 拒发 <code>ack</code>、豁免熔断器，<code>syncWithPeer</code> 自动补推最新配置并重试）；规则增删与配置同步返回含 <code>config_digest</code> 的逐节点发布结果并新增 <code>GET /api/v1/topology/config/publish-status</code> 与前端一键重试；③ <strong>真实修复计数与确定性幂等</strong>：<code>deliverRepairEvents</code> 汇总真实 <code>PushResponse</code>（含 <code>KeptLocal</code>），拆分 <code>planned/applied/skipped/dlq</code> 与显式 <code>verified</code>/<code>verify_status</code>/<code>verify_error</code>（复核失败不再静默返回旧报告），基于 <code>repair_id</code> 派生确定性 <code>EventID</code> 支持安全重试；④ <strong>拓扑交互重塑</strong>：<code>TopologyGraph</code> 升级为 DFS 子树感知 Tidy Tree、对称容灾弧线、双向流光粒子、动态图例筛选、血缘高亮、缩放/全屏及「大屏暗黑 / 清透浅色」双主题</td></tr>
+              <tr><td><strong>v1.4.3+ (批次二)</strong></td><td>2026-12</td><td><strong>第二批同步可靠性深度加固（TS-DOC-10 批次二）</strong>：① <strong>Merkle v2 类型感知行哈希与自动协商</strong>：新增 <code>HashProjectedRowV2</code> + <code>ColumnTypeMap</code>，数值列跨库归一化尾零而文本列原样保留精度（检出 <code>"1.10"</code> vs <code>"1.1"</code>），长度前缀编码隔离 <code>SQL NULL</code> 与 <code>"&lt;NULL&gt;"</code> 及分隔符碰撞，混合版本自动回落 v1；② <strong>目标侧修复 CAS 防覆盖与墓碑防复活</strong>：修复事件携带 <code>ExpectedTargetHash</code>/<code>ExpectedAbsent</code>/<code>ExpectedHashVersion</code>，接收端行锁校验实时行态保护并发直写（计入 <code>concurrent_skipped</code>、不写幂等、不中继脏修复，多跳中继自动剥离 CAS）；新增 <code>POST /api/v1/sync/row-meta/batch</code>，双向 <code>MERGE_KEEP_*</code> 回补前校验源端 <code>$treesync_deleted</code> 墓碑（计入 <code>tombstone_protected_count</code>）杜绝已删行复活；③ <strong>持久化历史缺口追踪与联邦告警</strong>：零迁移复用 <code>_sync_config_store(history_gaps)</code> 持久化 <code>BINLOG_PURGED</code> 与 <code>OUTBOX_FORCE_PRUNED</code> 缺口，新增数据面 <code>/api/v1/sync/gaps(/resolve)</code>、控制面联邦 <code>GET /api/v1/cluster/gaps</code> / <code>POST /api/v1/cluster/gaps/{nodeId}/{gapId}/resolve</code> 与 <code>treesync_open_history_gaps</code> 指标，大屏与对账页全面透出缺口告警与保护统计</td></tr>
+              <tr><td><strong>v1.4.3+ (批次三)</strong></td><td>2026-12</td><td><strong>第三批同步可靠性基础实现（TS-DOC-10 批次三）</strong>：① <strong>同版本配置冲突守卫与生效时间持久化</strong>：<code>model.ComputeConfigDigest</code> + <code>ConfigConflictError</code>（同版本同摘要幂等跳过，同版本异摘要返回 HTTP <code>409 CONFIG_CONFLICT</code> 并豁免熔断器），<code>ApplyConfigReceipt</code> 回传逐节点 <code>activated_at</code> 与 <code>config_digest</code> 且 <code>LatestPublishReport</code> 持久化跨重启保留；② <strong>离线规则收紧跨版本积压保护</strong>：<code>PullForPeer</code> 与 <code>ApplyBatch</code>/<code>applyShard</code> 重算 <code>evt.ConfigVersion &lt; cfg.Version</code> 积压事件的 <code>MatchesRow</code> 与 <code>SUBTREE_ROUTED</code> 归属（过滤/禁用记 <code>SCOPE_FILTERED</code>，归属迁出或广播收紧自动向旧分支合成 <code>OpRevokeDelete</code> 清理旧副本且绝不重创）；③ <strong>复合主键分隔符安全 v2 编解码</strong>：<code>storage.EncodePKValues</code> 对普通键 100% 兼容 <code>a|b</code>，含 <code>|</code> 或 <code>ts2:</code> 自动切换长度前缀 <code>ts2:&lt;len&gt;:&lt;val&gt;</code> 消除碰撞；④ <strong>可断点续跑历史缺口重建</strong>：新增 <code>GapRecoveryJob</code> 检查点持久化、<code>Manager.RebuildHistoryGap</code>（外键有序逐表核对、重启续跑、双结论 <code>current_state_verified=true, history_complete=false</code> 自动核销）、<code>POST /api/v1/cluster/gaps/{nodeId}/{gapId}/rebuild</code> / <code>GET /api/v1/cluster/gaps/jobs</code> 与大屏一键断点重建</td></tr>
+            <tr><td><strong>v1.4.3+</strong></td><td>2026-12-05</td><td>修复 TS-DOC-10 复验问题。按实际回执确认配置，按行迁移存量归属。数据库事务内校验修复条件。按实删记录生成缺口证据，重建可按页续跑，并复核目标游标。</td></tr>
+            <tr><td><strong>v1.4.3+</strong></td><td>2026-12-05</td><td>修复 TS-DOC-10 补充用例。待采集更新下按上次归属撤回副本，重建核对缺口实际链路，MySQL 修复限定主键，单表与整库持久化 <code>NOOP</code>。</td></tr>
+            <tr><td><strong>v1.4.3+</strong></td><td>2026-12-05</td><td>加固发布候选验证。修复重启摘要，隔离 Trigger 和 Binlog 测试边车。六节点用候选生产镜像运行，保留测试事件、失败日志、镜像 ID 和前端产物哈希。</td></tr>
+            <tr><td><strong>v1.4.4</strong></td><td>2026-12-06</td><td><strong>生产就绪度 7 项专项加固（TS-DOC-11）</strong>：① MySQL 含二级唯一键表的正常同步与批回放全面改走主键锁定读 <code>execMySQLPKBoundUpsert</code>，唯一键冲突进 <code>PENDING</code> 死信且绝不误改他行；② 触发器热重载跳过未变表，MariaDB 用 <code>CREATE OR REPLACE</code>、MySQL 5.7.2+ 用双槽影子切换 + 重叠去重、PG/SQLite 单事务替换，消除热切与 <code>ALTER TABLE</code> 漏捕获；③ <code>WatermarkPollCapture</code> 改为显式 <code>Ack</code> 驱动 + <code>_sync_config_store(watermark_poll_checkpoint)</code> 持久化 + 确定性 <code>SourceEventKey</code> 防崩溃重启丢数/重放；④ MySQL 写入转换按目标列类型与 DSN 时区精确执行（保护文本列 ISO 字符串），<code>DiffTableSchema</code> 新增字段缩窄检测并在写入前拦截；⑤ 新增 <code>POST /api/v1/sync/bootstrap-preview</code>，支持按规则作用域初始化、<code>config_version</code> 409 保护、<code>PARTIAL_SUCCESS</code> 与前端一键重试失败表；⑥ Pull/Push 按含信封的 HTTP 字节预算自动拆批与 413 缩批，单条超限返回 <code>OversizedEventError</code> 透出 <code>/api/v1/cluster/runtime</code> 且不误熔断、调大上限续传；⑦ 冲突/死信/流水联邦查询统一返回逐节点覆盖度 <code>QueryCoverage</code> 与统计口径，前端展示覆盖横幅与单节点不可达提示。</td></tr>
+            <tr><td><strong>v1.4.4（DOC-11 补强）</strong></td><td>2026-12-06</td><td>覆盖外部新增唯一索引、触发器接管中断、水位回环及未确认重启、时区不一致、初始化检查失败、代理无提示 413 和联邦分页空响应。DOC-11 真库场景作为发布门禁必跑项。</td></tr>
+            <tr><td><strong>TS-DOC-13</strong></td><td>2026-12-06</td><td>生产控制面认证、拓扑授权、推送回执与持久配置版本校验、提交前任期隔离、TIMESTAMP UTC 采集、水位轮询公平扫描和错误回报。发布使用固定源码输入，并扫描候选二进制依赖。</td></tr>
+            <tr><td><strong>控制台操作改进</strong></td><td>2026-12-06</td><td>规则场景与版本化发布、节点接入进度、共用存量初始化预检、异常上下文跳转。</td></tr>
+            <tr><td><strong>发布前配置校验</strong></td><td>2026-12-06</td><td>增加 <code>serve --check-config</code>，集团后端由 Ferry 注入控制台管理员令牌。</td></tr>
+            <tr><td><strong>容灾旁路提示修正</strong></td><td>2026-12-07</td><td>按活跃旁路展示受影响链路和接管节点，区分节点不可达、暂停和主链路中断。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const root = document.documentElement;
+    if (localStorage.getItem('ts-doc-theme') === 'dark') root.setAttribute('data-theme', 'dark');
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'dark' ? '' : 'dark';
+      if (next) root.setAttribute('data-theme', 'dark'); else root.removeAttribute('data-theme');
+      localStorage.setItem('ts-doc-theme', next);
+    });
+    document.querySelectorAll('.tabs').forEach(group => {
+      group.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const parent = group.parentElement;
+          group.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+          parent.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+          btn.classList.add('active');
+          document.getElementById(btn.dataset.tab).classList.add('active');
+        });
+      });
+    });
+    document.querySelectorAll('[data-copy]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        navigator.clipboard?.writeText(btn.closest('.code-wrap').querySelector('pre').innerText);
+        const orig = btn.textContent; btn.textContent = '已复制 ✓';
+        setTimeout(() => btn.textContent = orig, 1400);
+      });
+    });
+    document.getElementById('docSearch').addEventListener('input', e => {
+      const q = e.target.value.trim().toLowerCase();
+      document.querySelectorAll('.doc-section').forEach(sec => {
+        sec.classList.toggle('hidden-search', !(!q || sec.innerText.toLowerCase().includes(q)));
+      });
+    });
+    const navLinks = [...document.querySelectorAll('.nav-link')];
+    const sections = navLinks.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+    window.addEventListener('scroll', () => {
+      let cur = sections[0]?.id;
+      for (const s of sections) if (s.getBoundingClientRect().top <= 110) cur = s.id;
+      navLinks.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + cur));
+    }, { passive: true });
+  </script>
+</body>
+</html>

@@ -3,9 +3,10 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.25%2B-00ADD8.svg)](https://go.dev/)
 [![React](https://img.shields.io/badge/React-19%20%2B%20TypeScript-61DAFB.svg)](https://react.dev/)
-[![MySQL](https://img.shields.io/badge/MySQL-5.7%20%2F%208.0-4479A1.svg)](https://www.mysql.com/)
+[![MySQL](https://img.shields.io/badge/MySQL-5.6%20~%209.x%20%7C%20MariaDB-4479A1.svg)](https://www.mysql.com/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-10%20~%2017%2B-336791.svg)](https://www.postgresql.org/)
 
-**TreeSync** 是一款面向开源社区设计的**轻量级、无外部中间件、插件化、支持非对称网络隔离**的 N 级树形数据库双向同步系统与可视化管理平台，专为 **“集团级 → 分公司级 → 站级 →（未来任意 N 级子集）”** 多级独立部署 MySQL 架构打造。
+**TreeSync** 是一款面向开源社区设计的**轻量级、无外部中间件、插件化、支持非对称网络隔离**的 N 级树形数据库双向同步系统与可视化管理平台，专为 **“集团级 → 分公司级 → 站级 →（未来任意 N 级子集）”** 多级独立部署 **MySQL（5.6 ~ 9.x）/ MariaDB（10.2+）/ PostgreSQL（10+）** 架构打造，支持同构及 **MySQL ↔ PostgreSQL 异构双向同步**。
 
 ---
 
@@ -32,25 +33,25 @@
 - **全量快照、16 分桶 Merkle 对账与一键修复**
   - 支持新节点接入分批游标全量初始化、16 分桶 SHA-256 校验和对账与漂移一键自动修复。
 - **极致轻量与零外部依赖**
-  - 单一可执行文件（无 CGO 依赖、无需 Kafka/ZooKeeper/Redis），常驻内存 < 30MB；支持 **MySQL 8.0**（生产）与 **纯 Go SQLite**（零配置沙箱演练）。
+  - 单一可执行文件（无 CGO 依赖、无需 Kafka/ZooKeeper/Redis），常驻内存 < 30MB；支持 **MySQL 5.6 ~ 9.x / MariaDB 10.2+ / PostgreSQL 10+（生产，含原生 MySQL ROW Binlog 流采集与触发器 CDC）** 与 **纯 Go SQLite**（零配置沙箱演练）。
 
 ---
 
-## 10 秒快速体验（内置 6 节点实时演示集群 + Web 控制台）
+## 10 秒快速体验（内置 6 节点实时演示集群 + 独立 Web 控制台）
 
-无需提前安装 6 套 MySQL，一条命令即可在本地拉起 **集团 + 2 个分公司 + 3 个站级（6 个独立数据库 + 6 个真实 HTTP/WS 节点 + 严格防火墙校验）**：
+无需提前安装 6 套 MySQL，两条命令即可在本地拉起 **集团 + 2 个分公司 + 3 个站级（6 个独立数据库 + 6 个真实 HTTP/WS 节点 + 严格防火墙校验）**：
 
 ```bash
-# 1. 构建前端控制台（约 2 秒）
-cd frontend && npm install && npm run build
-
-# 2. 编译并启动 6 节点演示集群
-cd ../backend
+# 1. 编译并启动 6 节点纯 API 后端沙箱（控制面 API :8080）
+cd backend
 go build -o treesync ./cmd/treesync
-./treesync demo --port 8080 --ui-dir ../frontend/dist
+./treesync demo --port 8080
+
+# 2. 另开终端启动独立前端控制台（访问 http://127.0.0.1:5173）
+cd ../frontend && npm install && npm run dev
 ```
 
-打开浏览器访问 **http://127.0.0.1:8080**，即可在页面直接体验：
+打开浏览器访问 **http://127.0.0.1:5173**，即可在页面直接体验：
 1. **拓扑与监控大屏**：点击“华东分公司”模拟断网，观察集团自动激活橙色直连站级容灾旁路；
 2. **多节点实时演练台**：在任意节点增删改数据观察跨级隔离同步，一键演练并发字段无损合并与高敏财务人工仲裁；
 3. **一致性对账修复**：一键注入静默篡改，体验 16 分桶 Merkle 精准检出红桶与一键自动修复；
@@ -58,40 +59,40 @@ go build -o treesync ./cmd/treesync
 
 ---
 
-## 生产环境部署（MySQL 8.0 集群）
+## 生产环境部署（MySQL / MariaDB / PostgreSQL 集群）
 
-### 方式一：Docker Compose 一键拉起 3 级独立 MySQL 8.0 集群
+### 方式一：Docker Compose 一键拉起 3 级独立 MySQL 集群
 ```bash
 cd deploy
 docker compose -f docker-compose.mysql-cluster.yml up -d --build
 ```
 
-### 方式二：单二进制服务化部署
+### 方式二：单二进制服务化部署（前后端完全分离）
 参考 `deploy/config/group-hq.yaml`、`branch-east.yaml`、`station-e1.yaml`：
 ```bash
-./treesync serve --config /etc/treesync/group-hq.yaml --ui-dir /opt/treesync/dist
+./treesync serve --config /etc/treesync/group-hq.yaml
+# 前端构建产物 frontend/dist 由 Nginx / 静态托管独立部署，反代 /api、/metrics、/healthz、/readyz
 ```
 
 ---
 
-## 运行全量单元测试与真 Docker MySQL 8.4 端到端回归测试
+## 运行自动化测试与发布候选验证
 
-### 1. 快速进程内单元测试与分布式回归（~15 秒，零外部依赖）
-```bash
-cd backend
-go test -v -count=1 ./...
-```
-
-### 2. 一键真 Docker Desktop 端到端全场景回归（6 台真 MySQL 8.4 + 真 SSH 跳板机 + 真非对称网络隔离，~52 秒）
-每次修改或新增功能后，直接执行以下命令即可完成自动交叉编译、构建镜像、拉起 6 节点（+ L3 第 7 节点）真 MySQL 8.4 集群并运行全部 14 项真实端到端测试：
 ```powershell
-# 全自动执行并清理环境
-.\scripts\run-docker-e2e.ps1
+# 0. 发布候选验证（Linux 竞态检测、锁定依赖构建前端、候选生产镜像集群回归、七库矩阵和 Binlog 清理专项）
+.\scripts\run-release-gate-e2e.ps1
 
-# 测试完成后保留集群运行，便于在浏览器 http://127.0.0.1:18088 直观查看真 MySQL 集群控制台
-.\scripts\run-docker-e2e.ps1 -KeepUp
+# 1. 快速进程内单元测试与分布式集成回归
+cd backend; go test -count=1 ./...
+
+# 2. 真实七库矩阵与 Binlog 清理专项
+.\scripts\run-db-matrix-e2e.ps1
+
+# 3. 真实六节点集群。可用 -CandidateImage 测指定生产镜像
+.\scripts\run-docker-e2e.ps1 -SkipFrontend
 ```
-> 仅修改 Go 后端代码时可加 `-SkipFrontend` 跳过前端重建，进一步提速回归验证！
+
+报告默认保存在 `backend/bin/release-gate-*/release-gate.json`。必跑阶段全部通过返回 0，失败返回 1，使用跳过开关只完成部分验证时返回 2。生产发布按实际部署方式继续验证候选产物，见[运维手册](docs/04-operations-manual.md#5-常用验证与发布门禁命令)。
 
 ---
 
@@ -99,11 +100,17 @@ go test -v -count=1 ./...
 
 | 文档 | 说明 |
 | --- | --- |
-| [docs/website/index.html](./docs/website/index.html) | **交互式网页使用文档**（双击浏览器直接打开，或启动后访问 `/docs`，含交互式 YAML 配置生成器） |
+| [docs/website/index.html](./docs/website/index.html) | **精炼版交互式网页使用文档**（双击浏览器打开，或访问 `/docs/index.html`，含交互式 `node.yaml` 生成器与高频排错） |
+| [docs/website/onboarding.html](./docs/website/onboarding.html) | **交互式节点上线指南**（双击打开或访问 `/docs/onboarding.html`，覆盖集团/分公司/站级精炼 4 步上线，一键生成下载定制 `.sql` 与 `node.yaml`） |
+| [docs/website/implementation.html](./docs/website/implementation.html) | **交互式网页版实现原理与技术细节文档**（双击打开或从使用文档顶栏一键切换至 `/docs/implementation.html`，含架构图、流水线图与技术栈全解） |
+| [docs/04-operations-manual.md](./docs/04-operations-manual.md) | **精炼版快速使用与生产运维手册**（Markdown 速查版，含整库同步、边车 GC 与主备高可用） |
+| [docs/08-branch-node-onboarding-sop.md](./docs/08-branch-node-onboarding-sop.md) | **新分公司节点手动上线操作手册（SOP）**（分步建库授权、极简配置、热挂载、存量安全对齐与验收排错） |
+| [docs/07-implementation-guide.md](./docs/07-implementation-guide.md) | **项目实现原理与技术细节文档（Markdown 活文档）**（随变更同步更新） |
 | [docs/01-requirements-analysis.md](./docs/01-requirements-analysis.md) | 阶段一：立项与需求分析说明书（业务模型、约束矩阵、FR/NFR、风险与 WBS） |
 | [docs/02-architecture-design.md](./docs/02-architecture-design.md) | 阶段二：系统架构与详细设计报告（非对称穿透、树路由定理、HLC、冲突算法、库表与 API 规范） |
-| [docs/03-test-plan-and-report.md](./docs/03-test-plan-and-report.md) | 阶段五/六：测试计划、21 项自动化回归报告与浏览器端到端验收记录 |
-| [docs/04-operations-manual.md](./docs/04-operations-manual.md) | 阶段七：MySQL 8.0 生产部署、主键规范、监控告警与运维 SOP 手册 |
+| [docs/03-test-plan-and-report.md](./docs/03-test-plan-and-report.md) | 阶段五/六：基础测试计划与浏览器端到端验收记录 |
+| [docs/05-production-hardening-design.md](./docs/05-production-hardening-design.md) | 五星级生产加固架构设计与 23 项 `RuntimeTuning` 调优方案 |
+| [docs/06-reliability-evaluation-and-test-report.md](./docs/06-reliability-evaluation-and-test-report.md) | 五星级可靠性深度评估与 101/101 全量真机容器测试验收报告 |
 
 ---
 

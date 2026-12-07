@@ -1,0 +1,10 @@
+# TreeSync 仓库工程协作与文档同步约定
+
+每次对本项目进行核心功能新增、架构调整、算法/协议变更、表结构改动或技术依赖增减后，必须同步执行以下文档维护：
+
+1. **同步更新实现文档**：
+   - 更新 `docs/07-implementation-guide.md` 中受影响的章节（技术栈、模块索引、核心实现原理与细节），并在文末《演进变更同步日志》追加一条变更记录；
+   - 同步更新网页版实现文档 `docs/website/implementation.html`，并拷贝至 `frontend/public/docs/implementation.html`。
+2. **同步更新使用文档（当涉及面向用户的配置、命令、API 或部署变更时）**：
+   - 保持精炼、避免冗余，同步更新 `docs/website/index.html` 与 `docs/04-operations-manual.md`；
+   - 同步拷贝 `docs/website/index.html` 至 `frontend/public/docs/index.html`，保证前端静态构建产物内的 `/docs/` 文档站一致。
