@@ -1,68 +1,288 @@
-import React, { useEffect, useState } from 'react'
-import { Plus, Power, RefreshCw, Save, Server, Trash2 } from 'lucide-react'
-import { api, TopologyNode } from '../api/client'
+import React, { useEffect, useMemo, useState } from 'react'
+import {
+  DatabaseZap,
+  Edit3,
+  Plus,
+  Power,
+  RefreshCw,
+  Rocket,
+  Save,
+  Search,
+  Server,
+  Trash2,
+} from 'lucide-react'
+import {
+  api,
+  ClusterOverview,
+  ClusterRuntimeInfo,
+  getOnboardingDocsUrl,
+  TopologyNode,
+  NodeProbeResult,
+} from '../api/client'
+import { FieldHelp, NODE_FIELD_HELP } from '../components/FieldHelp'
+import { LoadingBanner, Spinner, TableSkeleton } from '../components/Loading'
+import { ConfirmDialog, ConfirmOptions, Drawer } from '../components/Modal'
+import { BootstrapDialog } from '../components/BootstrapDialog'
+import { Pagination } from '../components/Pagination'
 import {
   captureLabel,
   driverLabel,
+  formatProbeError,
+  isNodeConfiguredOnline,
   levelBadgeClass,
   levelLabel,
+  nodeStatusBadgeClass,
+  nodeStatusLabel,
+  resolveNodeStatus,
   ToastType,
   transportLabel,
 } from '../utils/labels'
 
 interface Props {
+  overview: ClusterOverview | null
+  runtime: ClusterRuntimeInfo | null
   onRefresh: () => void
   notify: (msg: string, type?: ToastType) => void
 }
 
-export const NodesPage: React.FC<Props> = ({ onRefresh, notify }) => {
+interface NodeDraft {
+  id: string
+  name: string
+  role: string
+  parent_id: string
+  endpoint: string
+  transport_mode: TopologyNode['transport_mode']
+  allow_direct_failover: boolean
+  driver: string
+  schema: string
+  meta_db: string
+  capture_mode: 'trigger_outbox' | 'mysql_binlog' | 'watermark_poll'
+  bastion_host: string
+  bastion_port: number
+  bastion_username: string
+  bastion_private_key_path: string
+  bastion_password: string
+  biz_codes: string
+}
+
+const parseBizCodes = (raw: string): string[] => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(/[,，\n\s]+/)) {
+    const c = part.trim()
+    if (!c || seen.has(c)) continue
+    seen.add(c)
+    out.push(c)
+  }
+  return out
+}
+
+const DEFAULT_DRAFT: NodeDraft = {
+  id: '',
+  name: '',
+  role: 'station',
+  parent_id: '',
+  endpoint: '',
+  transport_mode: 'direct_push_pull',
+  allow_direct_failover: true,
+  driver: 'mysql',
+  schema: '',
+  meta_db: '',
+  capture_mode: 'trigger_outbox',
+  bastion_host: '',
+  bastion_port: 22,
+  bastion_username: 'root',
+  bastion_private_key_path: '',
+  bastion_password: '',
+  biz_codes: '',
+}
+
+function areNodesPagePropsEqual(prev: Props, next: Props): boolean {
+  if (
+    prev.onRefresh !== next.onRefresh ||
+    prev.notify !== next.notify ||
+    prev.runtime?.node_id !== next.runtime?.node_id
+  ) {
+    return false
+  }
+  const pNodes = prev.overview?.nodes
+  const nNodes = next.overview?.nodes
+  if (pNodes === nNodes) return true
+  if (!pNodes || !nNodes || pNodes.length !== nNodes.length) return false
+  for (let i = 0; i < pNodes.length; i++) {
+    const a = pNodes[i]
+    const b = nNodes[i]
+    if (
+      a.node_id !== b.node_id ||
+      a.online !== b.online ||
+      a.configured_online !== b.configured_online ||
+      a.reachable !== b.reachable ||
+      a.status !== b.status ||
+      a.probe_error !== b.probe_error
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRefresh, notify }) => {
   const [nodes, setNodes] = useState<TopologyNode[]>([])
+  const [loading, setLoading] = useState(true)
+  const [search, setSearch] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'online' | 'unreachable' | 'paused'>('ALL')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
+  const [addOpen, setAddOpen] = useState(false)
+  const [draft, setDraft] = useState<NodeDraft>(DEFAULT_DRAFT)
   const [editing, setEditing] = useState<TopologyNode | null>(null)
-  const [newNode, setNewNode] = useState({
-    id: '',
-    name: '',
-    role: 'station',
-    parent_id: '',
-    endpoint: '',
-    transport_mode: 'direct_push_pull' as TopologyNode['transport_mode'],
-    allow_direct_failover: true,
-    driver: 'mysql',
-    capture_mode: 'trigger_outbox' as 'trigger_outbox' | 'mysql_binlog' | 'watermark_poll',
-  })
+  const [editBizCodesText, setEditBizCodesText] = useState('')
+  const [bootstrapTarget, setBootstrapTarget] = useState<TopologyNode | null>(null)
+  const [onboarding, setOnboarding] = useState<{ node: TopologyNode; probe?: NodeProbeResult; initialized?: boolean } | null>(null)
+  const [confirmState, setConfirmState] = useState<{
+    options: ConfirmOptions
+    action: () => Promise<void>
+  } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [probingId, setProbingId] = useState<string | null>(null)
 
   const load = async () => {
-    const res = await api.listNodes()
-    const list = res.nodes || []
-    setNodes(list)
-    setNewNode((prev) => {
-      if (prev.parent_id && list.some((n) => n.id === prev.parent_id)) {
-        return prev
-      }
-      return { ...prev, parent_id: list[0]?.id || '' }
-    })
+    setLoading(true)
+    try {
+      const res = await api.listNodes()
+      const list = res.nodes || []
+      setNodes(list)
+      setDraft((prev) => {
+        if (prev.parent_id && list.some((n) => n.id === prev.parent_id)) return prev
+        return { ...prev, parent_id: list[0]?.id || '' }
+      })
+    } finally {
+      setLoading(false)
+    }
   }
 
   useEffect(() => {
     load().catch(() => {})
   }, [])
 
+  // Merge live probed status from the auto-refreshing overview so node states stay synced in real time.
+  const enrichedNodes = useMemo(() => {
+    if (!overview?.nodes?.length) return nodes
+    const liveMap = new Map(overview.nodes.map((st) => [st.node_id, st]))
+    return nodes.map((n) => {
+      const live = liveMap.get(n.id)
+      if (!live) return n
+      return {
+        ...n,
+        online: live.online,
+        configured_online: live.configured_online ?? n.configured_online,
+        reachable: live.reachable ?? live.online,
+        status: live.status ?? n.status,
+        probe_error: live.probe_error ?? n.probe_error,
+      }
+    })
+  }, [nodes, overview])
+
+  const filteredNodes = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return enrichedNodes.filter((n) => {
+      if (statusFilter !== 'ALL' && resolveNodeStatus(n) !== statusFilter) return false
+      if (!q) return true
+      return (
+        n.name.toLowerCase().includes(q) ||
+        n.id.toLowerCase().includes(q) ||
+        (n.endpoint || '').toLowerCase().includes(q) ||
+        (n.db?.driver || '').toLowerCase().includes(q) ||
+        (n.biz_codes || []).some((c) => c.toLowerCase().includes(q))
+      )
+    })
+  }, [enrichedNodes, search, statusFilter])
+
+  const safePage = Math.min(page, Math.max(1, Math.ceil(filteredNodes.length / pageSize)))
+  const pagedNodes = useMemo(
+    () => filteredNodes.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredNodes, safePage, pageSize],
+  )
+  const parentNodeOptions = useMemo(
+    () =>
+      nodes.map((n) => (
+        <option key={n.id} value={n.id}>
+          {levelLabel(n.level)} · {n.name}
+        </option>
+      )),
+    [nodes],
+  )
+
+  const openAddDrawer = () => {
+    setDraft({
+      ...DEFAULT_DRAFT,
+      parent_id: nodes[0]?.id || '',
+    })
+    setAddOpen(true)
+  }
+
+  const handleRoleChange = (role: string) => {
+    setDraft((prev) => {
+      const nextTransport: TopologyNode['transport_mode'] =
+        role === 'branch' ? 'reverse_ws_tunnel' : 'direct_push_pull'
+      const nextFailover = role !== 'branch'
+      return {
+        ...prev,
+        role,
+        transport_mode: nextTransport,
+        allow_direct_failover: nextFailover,
+      }
+    })
+  }
+
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault()
+    const cleanId = draft.id.trim()
+    const cleanEndpoint = draft.endpoint.trim()
+    if (!cleanId || !draft.name.trim() || !cleanEndpoint) {
+      notify('请完整填写节点标识、显示名称与访问地址', 'warning')
+      return
+    }
+    if (/[/\\|\s]/.test(cleanId)) {
+      notify('节点标识不能包含斜杠（/、\\）、竖线（|）或空格', 'warning')
+      return
+    }
+    if (!/^https?:\/\//i.test(cleanEndpoint)) {
+      notify('访问地址必须以 http:// 或 https:// 开头', 'warning')
+      return
+    }
     setBusy(true)
     try {
-      await api.addNode({
-        id: newNode.id.trim(),
-        name: newNode.name.trim(),
-        role: newNode.role.trim() || 'station',
-        parent_id: newNode.parent_id,
-        endpoint: newNode.endpoint.trim(),
-        transport_mode: newNode.transport_mode,
-        allow_direct_failover: newNode.allow_direct_failover,
-        db: { driver: newNode.driver, capture_mode: newNode.capture_mode },
+      const useBastion = draft.transport_mode === 'ssh_bastion'
+      const created = await api.addNode({
+        id: draft.id.trim(),
+        name: draft.name.trim(),
+        role: draft.role.trim() || 'station',
+        parent_id: draft.parent_id,
+        endpoint: draft.endpoint.trim(),
+        transport_mode: draft.transport_mode,
+        allow_direct_failover: draft.allow_direct_failover,
+        biz_codes: parseBizCodes(draft.biz_codes),
+        bastion: useBastion
+          ? {
+              enabled: true,
+              host: draft.bastion_host.trim(),
+              port: draft.bastion_port || 22,
+              username: draft.bastion_username.trim() || 'root',
+              private_key_path: draft.bastion_private_key_path.trim() || undefined,
+              password: draft.bastion_password || undefined,
+            }
+          : { enabled: false, host: '', port: 22, username: '' },
+        db: {
+          driver: draft.driver,
+          schema: draft.schema.trim() || undefined,
+          meta_db: draft.meta_db.trim() || undefined,
+          capture_mode: draft.capture_mode,
+        },
       })
-      notify(`节点「${newNode.name.trim()}」已挂载至集群拓扑并持久化，最新配置已自动推送至全网在线节点！`, 'success')
-      setNewNode((prev) => ({ ...prev, id: '', name: '', endpoint: '' }))
+      setOnboarding({ node: created })
+      notify('节点已登记，请检查连接并核对配置送达状态。', 'success')
+      setAddOpen(false)
       await load()
       onRefresh()
     } catch (err: unknown) {
@@ -76,7 +296,15 @@ export const NodesPage: React.FC<Props> = ({ onRefresh, notify }) => {
     if (!editing) return
     setBusy(true)
     try {
-      await api.updateNode(editing.id, editing)
+      const payload: TopologyNode = {
+        ...editing,
+        biz_codes: parseBizCodes(editBizCodesText),
+        bastion:
+          editing.transport_mode === 'ssh_bastion'
+            ? { ...(editing.bastion || { host: '', port: 22, username: 'root' }), enabled: true }
+            : { ...(editing.bastion || { host: '', port: 22, username: '' }), enabled: false },
+      }
+      await api.updateNode(editing.id, payload)
       notify(`节点「${editing.name}」配置已保存并热分发至全网在线节点！`, 'success')
       setEditing(null)
       await load()
@@ -109,192 +337,178 @@ export const NodesPage: React.FC<Props> = ({ onRefresh, notify }) => {
     }
   }
 
-  const handleDelete = async (n: TopologyNode) => {
-    if (
-      !window.confirm(
-        `确定要从同步拓扑中移除叶子节点「${n.name}（${n.id}）」吗？\n\n移除后该服务器将不再参与同步（不会删除该服务器原有业务表数据）。`,
-      )
-    ) {
-      return
-    }
-    setBusy(true)
+  const requestDelete = (n: TopologyNode) => {
+    setConfirmState({
+      options: {
+        title: `移除节点「${n.name}」`,
+        message: (
+          <>
+            确定要从同步拓扑中移除叶子节点 <strong>{n.name}</strong>（<code>{n.id}</code>）吗？
+            <div style={{ marginTop: 8, fontSize: 12.5, color: '#64748b' }}>
+              移除后该服务器将不再参与集群同步，不会删除该服务器本地已有的业务表数据。
+            </div>
+          </>
+        ),
+        confirmText: '确认移除',
+        tone: 'danger',
+      },
+      action: async () => {
+        setBusy(true)
+        try {
+          await api.deleteNode(n.id)
+          notify(`节点「${n.name}」已从拓扑中安全移除并同步至全网`, 'success')
+          await load()
+          onRefresh()
+        } catch (err: unknown) {
+          notify(`移除失败：${(err as Error).message}`, 'error')
+        } finally {
+          setBusy(false)
+        }
+      },
+    })
+  }
+
+  const handleProbe = async (n: TopologyNode) => {
+    if (probingId) return
+    setProbingId(n.id)
     try {
-      await api.deleteNode(n.id)
-      notify(`节点「${n.name}」已从拓扑中安全移除并同步至全网`, 'success')
+      const res = await api.probeNode(n.id)
+      setOnboarding((prev) => prev?.node.id === n.id ? { ...prev, probe: res } : prev)
+      if (res.reachable) {
+        notify(
+          res.config_synced
+            ? `节点「${n.name}」连接正常，最新配置 v${res.config_version} 已下发并触发同步！`
+            : `节点「${n.name}」连接正常，配置送达待确认。`,
+          res.config_synced ? 'success' : 'warning',
+        )
+      } else if (res.status === 'paused') {
+        notify(`节点「${n.name}」当前处于手动暂停状态，如需同步请点击「恢复」。`, 'warning')
+      } else {
+        notify(`节点「${n.name}」仍不可达：${formatProbeError(res.probe_error)}`, 'warning')
+      }
       await load()
       onRefresh()
     } catch (err: unknown) {
-      notify(`移除失败：${(err as Error).message}`, 'error')
+      notify(`连接探测失败：${(err as Error).message}`, 'error')
     } finally {
-      setBusy(false)
+      setProbingId(null)
     }
   }
 
-  const handleToggle = async (n: TopologyNode) => {
-    const tip = n.online
-      ? `确定要暂停节点「${n.name}」的同步状态（设为离线）吗？`
-      : `确定要恢复节点「${n.name}」为在线状态吗？`
-    if (!window.confirm(tip)) return
-
-    setBusy(true)
-    try {
-      await api.toggleNode(n.id, !n.online)
-      notify(`节点「${n.name}」已切换为${!n.online ? '在线运行' : '暂停（离线）'}`, !n.online ? 'success' : 'warning')
-      await load()
-      onRefresh()
-    } catch (err: unknown) {
-      notify(`操作失败：${(err as Error).message}`, 'error')
-    } finally {
-      setBusy(false)
-    }
+  const requestToggle = (n: TopologyNode) => {
+    const configuredOnline = isNodeConfiguredOnline(n)
+    setConfirmState({
+      options: {
+        title: configuredOnline ? `暂停节点「${n.name}」` : `恢复节点「${n.name}」上线`,
+        message: configuredOnline
+          ? `确定要手动暂停节点「${n.name}」的同步吗？暂停后该节点将停止参与同步并触发容灾旁路（如适用）。`
+          : `确定要解除节点「${n.name}」的手动暂停状态吗？若网络连通将自动下发最新配置并补齐增量变更。`,
+        confirmText: configuredOnline ? '确认暂停' : '确认恢复',
+        tone: configuredOnline ? 'warning' : 'primary',
+      },
+      action: async () => {
+        setBusy(true)
+        try {
+          const res = await api.toggleNode(n.id, !configuredOnline)
+          if (configuredOnline) {
+            notify(`节点「${n.name}」已切换为手动暂停`, 'warning')
+          } else if (res.reachable) {
+            notify(`节点「${n.name}」已恢复在线运行并触发增量补齐`, 'success')
+          } else {
+            notify(
+              `节点「${n.name}」已解除手动暂停，但当前网络不可达：${formatProbeError(res.probe_error)}`,
+              'warning',
+            )
+          }
+          await load()
+          onRefresh()
+        } catch (err: unknown) {
+          notify(`操作失败：${(err as Error).message}`, 'error')
+        } finally {
+          setBusy(false)
+        }
+      },
+    })
   }
+
+  const onboardingNode = enrichedNodes.find((n) => n.id === onboarding?.node.id) || onboarding?.node
 
   return (
     <div>
-      <div className="page-tip">
-        <strong>使用说明：</strong>
-        接入一台新服务器只需两步：① 先在目标服务器上通过 Ferry 启动 <code>treesync-node</code>（配置本机 MySQL 与相同集群密钥）；② 在下方表单填写该节点的访问地址并挂载。页面上的修改会自动写入数据库，重启服务不会丢失。
-      </div>
-
-      {/* Add Dynamic N-Level Node */}
-      <div className="card">
-        <div className="card-header">
-          <div className="card-title">
-            <Plus size={17} color="#2563eb" />
-            <span>新增下级节点（支持分公司、正式站、临时站及任意多级子站）</span>
+      {onboarding && onboardingNode && (
+        <section className="card operation-onboarding" aria-label="节点接入进度">
+          <div className="card-header">
+            <strong>接入进度 · {onboardingNode.name}</strong>
+            <button className="btn btn-sm" onClick={() => setOnboarding(null)}>收起</button>
           </div>
-        </div>
-        <div className="card-body">
-          <form onSubmit={handleAdd}>
-            <div className="form-grid">
-              <div className="field">
-                <label>节点唯一标识（英文/数字）</label>
-                <input
-                  className="input"
-                  placeholder="例如：branch-north 或 station-n1"
-                  value={newNode.id}
-                  onChange={(e) => setNewNode({ ...newNode, id: e.target.value })}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label>节点显示名称</label>
-                <input
-                  className="input"
-                  placeholder="例如：华北分公司 (10.10.2.21)"
-                  value={newNode.name}
-                  onChange={(e) => setNewNode({ ...newNode, name: e.target.value })}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label>节点层级角色</label>
-                <select
-                  className="select"
-                  value={newNode.role}
-                  onChange={(e) => setNewNode({ ...newNode, role: e.target.value })}
-                >
-                  <option value="branch">分公司级</option>
-                  <option value="station">站级</option>
-                  <option value="sub_station">站下属子级（3 级及以下）</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>归属上级节点</label>
-                <select
-                  className="select"
-                  value={newNode.parent_id}
-                  onChange={(e) => setNewNode({ ...newNode, parent_id: e.target.value })}
-                  required
-                >
-                  {nodes.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {levelLabel(n.level)} · {n.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label>节点访问地址（数据面端口）</label>
-                <input
-                  className="input"
-                  placeholder="http://10.10.2.21:27310"
-                  value={newNode.endpoint}
-                  onChange={(e) => setNewNode({ ...newNode, endpoint: e.target.value })}
-                  required
-                />
-              </div>
-              <div className="field">
-                <label>与上级的通信方式</label>
-                <select
-                  className="select"
-                  value={newNode.transport_mode}
-                  onChange={(e) =>
-                    setNewNode({ ...newNode, transport_mode: e.target.value as TopologyNode['transport_mode'] })
-                  }
-                >
-                  <option value="reverse_ws_tunnel">上级反拨隧道（推荐·免跳板低延迟）</option>
-                  <option value="parent_pull_push">上级定时拉推（免跳板机）</option>
-                  <option value="direct_push_pull">上下级双向直连（分公司与站级常用）</option>
-                  <option value="ssh_bastion">SSH 跳板机隧道</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>数据库类型</label>
-                <select
-                  className="select"
-                  value={newNode.driver}
-                  onChange={(e) => setNewNode({ ...newNode, driver: e.target.value })}
-                >
-                  <option value="mysql">MySQL（推荐生产）</option>
-                  <option value="sqlite">SQLite（轻量本地库）</option>
-                </select>
-              </div>
-              <div className="field">
-                <label>数据变更捕获方式</label>
-                <select
-                  className="select"
-                  value={newNode.capture_mode}
-                  onChange={(e) =>
-                    setNewNode({
-                      ...newNode,
-                      capture_mode: e.target.value as 'trigger_outbox' | 'mysql_binlog' | 'watermark_poll',
-                    })
-                  }
-                >
-                  <option value="trigger_outbox">触发器实时捕获（默认·零侵入）</option>
-                  <option value="mysql_binlog">MySQL 日志流捕获</option>
-                  <option value="watermark_poll">时间戳轮询兜底</option>
-                </select>
-              </div>
-            </div>
-            <div style={{ marginTop: 14, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13 }}>
-                <input
-                  type="checkbox"
-                  checked={newNode.allow_direct_failover}
-                  onChange={(e) => setNewNode({ ...newNode, allow_direct_failover: e.target.checked })}
-                />
-                允许上级越级直连容灾旁路（当直接上级如分公司宕机时，由集团直接接管同步）
-              </label>
-              <button className="btn btn-primary" type="submit" disabled={busy}>
-                <Plus size={14} /> 挂载节点并同步配置至全网
+          <ol>
+            <li><strong>登记节点</strong><span>已登记 {onboardingNode.id}</span></li>
+            <li>
+              <strong>连接与配置</strong>
+              <span>{onboarding.probe
+                ? onboarding.probe.config_synced && onboarding.probe.reachable
+                  ? '已确认收到配置 v' + onboarding.probe.config_version
+                  : onboarding.probe.reachable ? '连接正常，配置送达待确认' : formatProbeError(onboarding.probe.probe_error)
+                : '待检查连接与配置送达'}</span>
+              {onboarding.probe?.reachable && !onboarding.probe.config_synced && onboarding.probe.probe_error && (
+                <p className="operation-error">{formatProbeError(onboarding.probe.probe_error)}</p>
+              )}
+              <button className="btn btn-sm" disabled={!!probingId || busy} onClick={() => handleProbe(onboardingNode)}>
+                {probingId === onboardingNode.id ? '检查中…' : '检查连接与配置'}
               </button>
-            </div>
-          </form>
-        </div>
-      </div>
+            </li>
+            <li>
+              <strong>初始化存量</strong><span>{onboarding.initialized ? '已完成所选表初始化' : '新空库或重装库可从源节点补齐存量'}</span>
+              <button className="btn btn-sm" disabled={!onboarding.probe?.config_synced || resolveNodeStatus(onboardingNode) !== 'online' || busy}
+                onClick={() => setBootstrapTarget(onboardingNode)}>预检并初始化</button>
+            </li>
+          </ol>
+        </section>
+      )}
 
       {/* Existing Nodes Table */}
       <div className="card">
         <div className="card-header">
           <div className="card-title">
             <Server size={17} color="#7c3aed" />
-            <span>已接入节点清单 ({nodes.length} 台)</span>
+            <span>已接入节点清单 ({filteredNodes.length} / {nodes.length} 台)</span>
           </div>
-          <button className="btn btn-sm" disabled={busy} onClick={handleSyncConfigAll}>
-            <RefreshCw size={13} /> 一键推送最新配置至所有下级
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <div className="search-box">
+              <Search size={14} />
+              <input
+                placeholder="搜索节点名 / ID / IP / 数据库..."
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value)
+                  setPage(1)
+                }}
+              />
+            </div>
+            <select
+              className="select"
+              style={{ width: 120 }}
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value as 'ALL' | 'online' | 'unreachable' | 'paused')
+                setPage(1)
+              }}
+            >
+              <option value="ALL">全部状态</option>
+              <option value="online">运行正常</option>
+              <option value="unreachable">不可达</option>
+              <option value="paused">已暂停</option>
+            </select>
+            <a className="btn btn-sm" href={getOnboardingDocsUrl()} target="_blank" rel="noreferrer">
+              <Rocket size={13} /> 上线步骤与 SQL
+            </a>
+            <button className="btn btn-sm" disabled={busy} onClick={handleSyncConfigAll}>
+              <RefreshCw size={13} className={busy ? 'spin' : ''} /> 推送配置至全网
+            </button>
+            <button className="btn btn-primary btn-sm" onClick={openAddDrawer}>
+              <Plus size={14} /> 新增下级节点
+            </button>
+          </div>
         </div>
         <div className="table-wrap">
           <table>
@@ -310,92 +524,474 @@ export const NodesPage: React.FC<Props> = ({ onRefresh, notify }) => {
               </tr>
             </thead>
             <tbody>
-              {nodes.map((n) => (
-                <tr key={n.id}>
-                  <td>
-                    <div style={{ paddingLeft: n.level * 18, display: 'flex', alignItems: 'center', gap: 8 }}>
-                      {n.level > 0 && <span style={{ color: '#94a3b8' }}>└</span>}
-                      <span className={`badge ${levelBadgeClass(n.level)}`}>{levelLabel(n.level)}</span>
-                      <div>
-                        <div style={{ fontWeight: 600 }}>{n.name}</div>
-                        <div className="mono" style={{ fontSize: 11, color: '#64748b' }}>
-                          标识：{n.id}
-                        </div>
-                      </div>
-                    </div>
-                  </td>
-                  <td className="mono" style={{ fontSize: 12, color: '#0f172a' }}>
-                    {n.endpoint || '-'}
-                  </td>
-                  <td>
-                    <span className="badge badge-purple">{transportLabel(n.transport_mode, true)}</span>
-                    {n.bastion?.enabled && (
-                      <div className="mono" style={{ fontSize: 11, color: '#0891b2', marginTop: 2 }}>
-                        跳板机：{n.bastion.host}:{n.bastion.port}
-                      </div>
-                    )}
-                  </td>
-                  <td style={{ fontSize: 12.5 }}>
-                    <div>{driverLabel(n.db.driver)}</div>
-                    <div style={{ fontSize: 11.5, color: '#64748b' }}>{captureLabel(n.db.capture_mode)}</div>
-                  </td>
-                  <td>
-                    {n.allow_direct_failover ? (
-                      <span className="badge badge-green">已开启</span>
-                    ) : (
-                      <span className="badge badge-slate">未开启</span>
-                    )}
-                  </td>
-                  <td>
-                    <span className={`badge ${n.online ? 'badge-green' : 'badge-red'}`}>
-                      {n.online ? '在线运行' : '已暂停'}
-                    </span>
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button className="btn btn-sm" onClick={() => setEditing({ ...n, db: { ...n.db } })}>
-                        编辑
-                      </button>
-                      {n.level > 0 && (
-                        <>
-                          <button
-                            className={`btn btn-sm ${n.online ? 'btn-warning' : 'btn-success'}`}
-                            disabled={busy}
-                            onClick={() => handleToggle(n)}
-                          >
-                            <Power size={12} /> {n.online ? '暂停' : '恢复'}
-                          </button>
-                          <button
-                            className="btn btn-sm btn-danger"
-                            disabled={busy}
-                            onClick={() => handleDelete(n)}
-                          >
-                            <Trash2 size={12} /> 移除
-                          </button>
-                        </>
-                      )}
+              {loading && nodes.length === 0 ? (
+                <TableSkeleton rows={4} cols={7} />
+              ) : filteredNodes.length === 0 ? (
+                <tr>
+                  <td colSpan={7}>
+                    <div className="empty-state">
+                      <div>未找到匹配的节点</div>
                     </div>
                   </td>
                 </tr>
-              ))}
+              ) : (
+                pagedNodes.map((n) => (
+                  <tr key={n.id}>
+                    <td>
+                      <div style={{ paddingLeft: n.level * 18, display: 'flex', alignItems: 'center', gap: 8 }}>
+                        {n.level > 0 && <span style={{ color: '#94a3b8' }}>└</span>}
+                        <span className={`badge ${levelBadgeClass(n.level)}`}>{levelLabel(n.level)}</span>
+                        <div>
+                          <div style={{ fontWeight: 600 }}>{n.name}</div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 1 }}>
+                            <span className="mono" style={{ fontSize: 11, color: '#64748b' }}>
+                              {n.id}
+                            </span>
+                            {n.biz_codes && n.biz_codes.length > 0 && (
+                              <span
+                                className="badge badge-cyan"
+                                style={{ fontSize: 10.5, padding: '1px 6px' }}
+                                title={`已绑定业务归属编码（BizCodes）：${n.biz_codes.join(', ')}`}
+                              >
+                                编码: {n.biz_codes.slice(0, 3).join(', ')}
+                                {n.biz_codes.length > 3 ? ` +${n.biz_codes.length - 3}` : ''}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="mono" style={{ fontSize: 12, color: '#0f172a' }}>
+                      {n.endpoint || '-'}
+                    </td>
+                    <td>
+                      <span className="badge badge-purple">{transportLabel(n.transport_mode, true)}</span>
+                      {n.bastion?.enabled && (
+                        <div className="mono" style={{ fontSize: 11, color: '#0891b2', marginTop: 2 }}>
+                          跳板机：{n.bastion.username}@{n.bastion.host}:{n.bastion.port}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ fontSize: 12.5 }}>
+                      <div>
+                        {driverLabel(n.db.driver)}
+                        {n.db.schema && (
+                          <span className="badge badge-slate" style={{ marginLeft: 5, fontSize: 10.5 }}>
+                            schema: {n.db.schema}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: '#64748b' }}>
+                        {captureLabel(n.db.capture_mode)}
+                        {n.db.meta_db && ` · 独立边车库: ${n.db.meta_db}`}
+                      </div>
+                    </td>
+                    <td>
+                      {n.allow_direct_failover ? (
+                        <span className="badge badge-green">已开启</span>
+                      ) : (
+                        <span className="badge badge-slate">未开启</span>
+                      )}
+                    </td>
+                    <td>
+                      {(() => {
+                        const st = resolveNodeStatus(n)
+                        return (
+                          <div>
+                            <span
+                              className={`badge ${nodeStatusBadgeClass(st)}`}
+                              title={st === 'unreachable' ? n.probe_error || '节点不可达' : undefined}
+                            >
+                              {nodeStatusLabel(st)}
+                            </span>
+                            {st === 'unreachable' && (
+                              <div
+                                style={{ fontSize: 11, color: '#dc2626', marginTop: 3, maxWidth: 210 }}
+                                title={n.probe_error || ''}
+                              >
+                                {formatProbeError(n.probe_error)}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })()}
+                    </td>
+                    <td>
+                      {(() => {
+                        const st = resolveNodeStatus(n)
+                        const configuredOnline = isNodeConfiguredOnline(n)
+                        const isProbing = probingId === n.id
+                        return (
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <button
+                              className="btn btn-sm"
+                              onClick={() => {
+                                setEditBizCodesText((n.biz_codes || []).join(', '))
+                                setEditing({
+                                  ...n,
+                                  db: { ...n.db },
+                                  bastion: {
+                                    enabled: n.bastion?.enabled ?? false,
+                                    host: n.bastion?.host ?? '',
+                                    port: n.bastion?.port ?? 22,
+                                    username: n.bastion?.username ?? 'root',
+                                    password: n.bastion?.password,
+                                    private_key_path: n.bastion?.private_key_path,
+                                  },
+                                })
+                              }}
+                            >
+                              <Edit3 size={12} /> 编辑
+                            </button>
+                            {n.level > 0 && (
+                              <>
+                                <button
+                                  className="btn btn-sm"
+                                  title={st === 'online' ? '预检所选源库的同步表及目标库结构' : '节点在线后可初始化'}
+                                  disabled={busy || st !== 'online'}
+                                  onClick={() => setBootstrapTarget(n)}
+                                >
+                                  <DatabaseZap size={12} /> 整库初始化
+                                </button>
+                                {configuredOnline && (
+                                  <button
+                                    className="btn btn-sm"
+                                    disabled={busy || !!probingId}
+                                    onClick={() => {
+                                      setOnboarding((prev) => prev?.node.id === n.id ? prev : { node: n })
+                                      window.scrollTo({ top: 0, behavior: 'smooth' })
+                                    }}
+                                  >
+                                    接入检查
+                                  </button>
+                                )}
+                                <button
+                                  className={`btn btn-sm ${configuredOnline ? 'btn-warning' : 'btn-success'}`}
+                                  disabled={busy || isProbing}
+                                  onClick={() => requestToggle(n)}
+                                >
+                                  <Power size={12} /> {configuredOnline ? '暂停' : '恢复'}
+                                </button>
+                                <button
+                                  className="btn btn-sm btn-danger"
+                                  disabled={busy || isProbing}
+                                  onClick={() => requestDelete(n)}
+                                >
+                                  <Trash2 size={12} /> 移除
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )
+                      })()}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
+        <Pagination
+          page={safePage}
+          pageSize={pageSize}
+          total={filteredNodes.length}
+          pageSizeOptions={[10, 20, 50, 100]}
+          unitLabel="台节点"
+          onPageChange={setPage}
+          onPageSizeChange={(sz) => {
+            setPageSize(sz)
+            setPage(1)
+          }}
+        />
       </div>
 
-      {/* Edit Node Panel */}
-      {editing && (
-        <div className="card" style={{ borderColor: '#2563eb' }}>
-          <div className="card-header">
-            <div className="card-title">编辑节点配置：{editing.name}（{editing.id}）</div>
-            <button className="btn btn-sm" onClick={() => setEditing(null)}>
+      {/* Add Node Drawer */}
+      <Drawer
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        title="新增下级节点"
+        subtitle="支持分公司、正式站、临时站及任意多级子站动态挂载，保存后自动热同步至全网"
+        width={680}
+        footer={
+          <>
+            <button className="btn" onClick={() => setAddOpen(false)} disabled={busy}>
               取消
             </button>
+            <button className="btn btn-primary" form="add-node-form" type="submit" disabled={busy}>
+              {busy ? <Spinner size={14} color="#fff" /> : <Plus size={14} />} {busy ? '挂载中...' : '挂载节点并同步配置'}
+            </button>
+          </>
+        }
+      >
+        <form id="add-node-form" onSubmit={handleAdd}>
+          <div className="form-grid">
+            <div className="field">
+              <div className="field-label-row">
+                <span>节点唯一标识（英文/数字）*</span>
+                <FieldHelp doc={NODE_FIELD_HELP.nodeId} />
+              </div>
+              <input
+                className="input"
+                placeholder="例如：branch-north 或 station-n1"
+                value={draft.id}
+                onChange={(e) => setDraft({ ...draft, id: e.target.value })}
+                required
+              />
+            </div>
+            <div className="field">
+              <div className="field-label-row">
+                <span>节点显示名称 *</span>
+                <FieldHelp doc={NODE_FIELD_HELP.nodeName} />
+              </div>
+              <input
+                className="input"
+                placeholder="例如：华北分公司 (10.10.2.21)"
+                value={draft.name}
+                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                required
+              />
+            </div>
+            <div className="field">
+              <div className="field-label-row">
+                <span>节点层级角色</span>
+                <FieldHelp doc={NODE_FIELD_HELP.nodeRole} />
+              </div>
+              <select
+                className="select"
+                value={draft.role}
+                onChange={(e) => handleRoleChange(e.target.value)}
+              >
+                <option value="branch">分公司级（推荐上级反拨隧道）</option>
+                <option value="station">站级（推荐上下级双向直连）</option>
+                <option value="sub_station">站下属子级（3 级及以下）</option>
+              </select>
+            </div>
+            <div className="field">
+              <div className="field-label-row">
+                <span>归属上级节点</span>
+                <FieldHelp doc={NODE_FIELD_HELP.parentId} />
+              </div>
+              <select
+                className="select"
+                value={draft.parent_id}
+                onChange={(e) => setDraft({ ...draft, parent_id: e.target.value })}
+                required
+              >
+                {parentNodeOptions}
+              </select>
+            </div>
+            <div className="field" style={{ gridColumn: '1 / -1' }}>
+              <div className="field-label-row">
+                <span>节点访问地址（数据面端口，默认 27310）*</span>
+                <FieldHelp doc={NODE_FIELD_HELP.endpoint} buttonLabel="端口说明" />
+              </div>
+              <input
+                className="input"
+                placeholder="http://10.10.2.21:27310"
+                value={draft.endpoint}
+                onChange={(e) => setDraft({ ...draft, endpoint: e.target.value })}
+                required
+              />
+            </div>
+            <div className="field" style={{ gridColumn: '1 / -1' }}>
+              <div className="field-label-row">
+                <span>与上级的通信方式</span>
+                <FieldHelp doc={NODE_FIELD_HELP.transportMode} buttonLabel="4种通道详解" />
+              </div>
+              <select
+                className="select"
+                value={draft.transport_mode}
+                onChange={(e) =>
+                  setDraft({ ...draft, transport_mode: e.target.value as TopologyNode['transport_mode'] })
+                }
+              >
+                <option value="reverse_ws_tunnel">上级反拨隧道（推荐·免跳板低延迟）</option>
+                <option value="parent_pull_push">上级定时拉推（免跳板机）</option>
+                <option value="direct_push_pull">上下级双向直连（分公司与站级常用）</option>
+                <option value="ssh_bastion">SSH 跳板机隧道</option>
+              </select>
+            </div>
+            <div className="field">
+              <div className="field-label-row">
+                <span>数据库类型</span>
+                <FieldHelp doc={NODE_FIELD_HELP.dbDriver} />
+              </div>
+              <select
+                className="select"
+                value={draft.driver}
+                onChange={(e) => setDraft({ ...draft, driver: e.target.value })}
+              >
+                <option value="mysql">MySQL（5.6 ~ 9.x）</option>
+                <option value="mariadb">MariaDB（10.2+）</option>
+                <option value="postgres">PostgreSQL（10+）</option>
+                <option value="sqlite">SQLite（轻量本地库）</option>
+              </select>
+            </div>
+            <div className="field">
+              <div className="field-label-row">
+                <span>数据变更捕获方式</span>
+                <FieldHelp doc={NODE_FIELD_HELP.captureMode} buttonLabel="3种模式说明" />
+              </div>
+              <select
+                className="select"
+                value={draft.capture_mode}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    capture_mode: e.target.value as 'trigger_outbox' | 'mysql_binlog' | 'watermark_poll',
+                  })
+                }
+              >
+                <option value="trigger_outbox">触发器实时捕获（默认·零侵入）</option>
+                <option value="mysql_binlog">MySQL 日志流捕获</option>
+                <option value="watermark_poll">时间戳轮询兜底</option>
+              </select>
+            </div>
+            {draft.driver === 'postgres' && (
+              <div className="field">
+                <div className="field-label-row">
+                  <span>PostgreSQL 业务 Schema（选填）</span>
+                  <FieldHelp doc={NODE_FIELD_HELP.dbSchema} />
+                </div>
+                <input
+                  className="input"
+                  placeholder="默认 public"
+                  value={draft.schema}
+                  onChange={(e) => setDraft({ ...draft, schema: e.target.value })}
+                />
+              </div>
+            )}
+            <div className="field">
+              <div className="field-label-row">
+                <span>独立边车元数据库 / Schema（选填）</span>
+                <FieldHelp doc={NODE_FIELD_HELP.metaDb} />
+              </div>
+              <input
+                className="input"
+                placeholder="留空则与业务库同库存放 _sync_* 表"
+                value={draft.meta_db}
+                onChange={(e) => setDraft({ ...draft, meta_db: e.target.value })}
+              />
+            </div>
+            <div className="field" style={{ gridColumn: '1 / -1' }}>
+              <div className="field-label-row">
+                <span>节点业务归属编码（BizCodes，选填 · 逗号分隔）</span>
+                <FieldHelp doc={NODE_FIELD_HELP.bizCodes} buttonLabel="用途举例" />
+              </div>
+              <input
+                className="input mono"
+                placeholder="例如：3313, 325（绑定该节点的组织/部门/标段编号，全库所有表自动生效，无需逐表填映射）"
+                value={draft.biz_codes}
+                onChange={(e) => setDraft({ ...draft, biz_codes: e.target.value })}
+              />
+            </div>
           </div>
-          <div className="card-body">
+
+          {draft.transport_mode === 'ssh_bastion' && (
+            <div
+              style={{
+                marginTop: 16,
+                padding: 14,
+                background: '#f0f9ff',
+                border: '1px solid #bae6fd',
+                borderRadius: 8,
+              }}
+            >
+              <div className="field-label-row" style={{ fontSize: 13, color: '#0369a1', marginBottom: 10 }}>
+                <span>SSH 跳板机隧道配置</span>
+                <FieldHelp doc={NODE_FIELD_HELP.bastion} buttonLabel="跳板机说明" />
+              </div>
+              <div className="form-grid">
+                <div className="field">
+                  <label>跳板机地址 *</label>
+                  <input
+                    className="input"
+                    placeholder="10.0.0.10"
+                    value={draft.bastion_host}
+                    onChange={(e) => setDraft({ ...draft, bastion_host: e.target.value })}
+                    required
+                  />
+                </div>
+                <div className="field">
+                  <label>SSH 端口</label>
+                  <input
+                    className="input"
+                    type="number"
+                    value={draft.bastion_port}
+                    onChange={(e) => setDraft({ ...draft, bastion_port: Number(e.target.value) || 22 })}
+                  />
+                </div>
+                <div className="field">
+                  <label>SSH 用户名</label>
+                  <input
+                    className="input"
+                    value={draft.bastion_username}
+                    onChange={(e) => setDraft({ ...draft, bastion_username: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>私钥文件路径（推荐）</label>
+                  <input
+                    className="input"
+                    placeholder="/root/.ssh/id_ed25519"
+                    value={draft.bastion_private_key_path}
+                    onChange={(e) => setDraft({ ...draft, bastion_private_key_path: e.target.value })}
+                  />
+                </div>
+                <div className="field">
+                  <label>SSH 密码（选填·仅写入不回显）</label>
+                  <input
+                    className="input"
+                    type="password"
+                    placeholder="若使用密码登录跳板机请填写"
+                    value={draft.bastion_password}
+                    onChange={(e) => setDraft({ ...draft, bastion_password: e.target.value })}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div style={{ marginTop: 14, display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={draft.allow_direct_failover}
+                onChange={(e) => setDraft({ ...draft, allow_direct_failover: e.target.checked })}
+              />
+              允许上级越级直连容灾旁路（当直接上级如分公司宕机时，由集团直接接管同步）
+            </label>
+            <FieldHelp doc={NODE_FIELD_HELP.allowDirectFailover} buttonLabel="容灾举例" />
+          </div>
+        </form>
+      </Drawer>
+
+      {/* Edit Node Drawer */}
+      <Drawer
+        open={!!editing}
+        onClose={() => setEditing(null)}
+        title={editing ? `编辑节点配置：${editing.name}` : '编辑节点'}
+        subtitle={editing ? `节点标识：${editing.id} · ${levelLabel(editing.level)}` : undefined}
+        width={680}
+        footer={
+          <>
+            <button className="btn" onClick={() => setEditing(null)} disabled={busy}>
+              取消
+            </button>
+            <button className="btn btn-primary" disabled={busy} onClick={handleSaveEdit}>
+              {busy ? <Spinner size={14} color="#fff" /> : <Save size={14} />} {busy ? '保存中...' : '保存修改并热同步全网'}
+            </button>
+          </>
+        }
+      >
+        {editing && (
+          <>
             <div className="form-grid">
               <div className="field">
-                <label>节点显示名称</label>
+                <div className="field-label-row">
+                  <span>节点显示名称</span>
+                  <FieldHelp doc={NODE_FIELD_HELP.nodeName} />
+                </div>
                 <input
                   className="input"
                   value={editing.name}
@@ -403,7 +999,10 @@ export const NodesPage: React.FC<Props> = ({ onRefresh, notify }) => {
                 />
               </div>
               <div className="field">
-                <label>节点访问地址</label>
+                <div className="field-label-row">
+                  <span>节点访问地址</span>
+                  <FieldHelp doc={NODE_FIELD_HELP.endpoint} />
+                </div>
                 <input
                   className="input"
                   placeholder="http://10.10.2.21:27310"
@@ -411,118 +1010,234 @@ export const NodesPage: React.FC<Props> = ({ onRefresh, notify }) => {
                   onChange={(e) => setEditing({ ...editing, endpoint: e.target.value })}
                 />
               </div>
+              {editing.level > 0 && (
+                <div className="field" style={{ gridColumn: '1 / -1' }}>
+                  <div className="field-label-row">
+                    <span>与上级的通信方式</span>
+                    <FieldHelp doc={NODE_FIELD_HELP.transportMode} buttonLabel="4种通道详解" />
+                  </div>
+                  <select
+                    className="select"
+                    value={editing.transport_mode}
+                    onChange={(e) =>
+                      setEditing({ ...editing, transport_mode: e.target.value as TopologyNode['transport_mode'] })
+                    }
+                  >
+                    <option value="reverse_ws_tunnel">上级反拨隧道（推荐·免跳板低延迟）</option>
+                    <option value="parent_pull_push">上级定时拉推（免跳板机）</option>
+                    <option value="direct_push_pull">上下级双向直连</option>
+                    <option value="ssh_bastion">SSH 跳板机隧道</option>
+                  </select>
+                </div>
+              )}
               <div className="field">
-                <label>与上级的通信方式</label>
+                <div className="field-label-row">
+                  <span>数据库类型</span>
+                  <FieldHelp doc={NODE_FIELD_HELP.dbDriver} />
+                </div>
                 <select
                   className="select"
-                  value={editing.transport_mode}
-                  onChange={(e) =>
-                    setEditing({ ...editing, transport_mode: e.target.value as TopologyNode['transport_mode'] })
-                  }
+                  value={editing.db?.driver || 'mysql'}
+                  onChange={(e) => setEditing({ ...editing, db: { ...editing.db, driver: e.target.value } })}
                 >
-                  <option value="reverse_ws_tunnel">上级反拨隧道（推荐·免跳板低延迟）</option>
-                  <option value="parent_pull_push">上级定时拉推（免跳板机）</option>
-                  <option value="direct_push_pull">上下级双向直连</option>
-                  <option value="ssh_bastion">SSH 跳板机隧道</option>
+                  <option value="mysql">MySQL（5.6 ~ 9.x）</option>
+                  <option value="mariadb">MariaDB（10.2+）</option>
+                  <option value="postgres">PostgreSQL（10+）</option>
+                  <option value="sqlite">SQLite</option>
                 </select>
               </div>
               <div className="field">
-                <label>数据库类型与变更捕获方式</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <select
-                    className="select"
-                    style={{ width: 120 }}
-                    value={editing.db?.driver || 'mysql'}
-                    onChange={(e) => setEditing({ ...editing, db: { ...editing.db, driver: e.target.value } })}
-                  >
-                    <option value="mysql">MySQL</option>
-                    <option value="sqlite">SQLite</option>
-                  </select>
-                  <select
-                    className="select"
-                    style={{ flex: 1 }}
-                    value={editing.db?.capture_mode || 'trigger_outbox'}
-                    onChange={(e) =>
-                      setEditing({
-                        ...editing,
-                        db: {
-                          ...editing.db,
-                          capture_mode: e.target.value as 'trigger_outbox' | 'mysql_binlog' | 'watermark_poll',
-                        },
-                      })
-                    }
-                  >
-                    <option value="trigger_outbox">触发器实时捕获</option>
-                    <option value="mysql_binlog">MySQL 日志流捕获</option>
-                    <option value="watermark_poll">时间戳轮询兜底</option>
-                  </select>
+                <div className="field-label-row">
+                  <span>数据变更捕获方式</span>
+                  <FieldHelp doc={NODE_FIELD_HELP.captureMode} buttonLabel="3种模式说明" />
                 </div>
+                <select
+                  className="select"
+                  value={editing.db?.capture_mode || 'trigger_outbox'}
+                  disabled
+                  aria-describedby="capture-mode-restart"
+                >
+                  <option value="trigger_outbox">触发器实时捕获（默认）</option>
+                  <option value="mysql_binlog">MySQL 日志流捕获</option>
+                  <option value="watermark_poll">时间戳轮询兜底</option>
+                </select>
+                <small id="capture-mode-restart">修改节点启动配置并重启后生效。</small>
               </div>
+              {(editing.db?.driver === 'postgres' || editing.db?.schema) && (
+                <div className="field">
+                  <div className="field-label-row">
+                    <span>PostgreSQL 业务 Schema</span>
+                    <FieldHelp doc={NODE_FIELD_HELP.dbSchema} />
+                  </div>
+                  <input
+                    className="input"
+                    placeholder="默认 public"
+                    value={editing.db?.schema || ''}
+                    onChange={(e) =>
+                      setEditing({ ...editing, db: { ...editing.db, schema: e.target.value } })
+                    }
+                  />
+                </div>
+              )}
               <div className="field">
-                <label>SSH 跳板机地址（仅选“SSH 跳板机隧道”时填写）</label>
+                <div className="field-label-row">
+                  <span>独立边车元数据库 / Schema</span>
+                  <FieldHelp doc={NODE_FIELD_HELP.metaDb} />
+                </div>
                 <input
                   className="input"
-                  placeholder="例如：10.10.1.5"
-                  value={editing.bastion?.host || ''}
+                  placeholder="留空则与业务库同库存放"
+                  value={editing.db?.meta_db || ''}
                   onChange={(e) =>
-                    setEditing({
-                      ...editing,
-                      bastion: {
-                        ...editing.bastion,
-                        enabled: e.target.value.length > 0,
-                        host: e.target.value,
-                        port: editing.bastion?.port || 22,
-                      },
-                    })
+                    setEditing({ ...editing, db: { ...editing.db, meta_db: e.target.value } })
                   }
                 />
               </div>
-              <div className="field">
-                <label>跳板机端口 / 登录账号</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <input
-                    className="input"
-                    style={{ width: 84 }}
-                    type="number"
-                    value={editing.bastion?.port || 22}
-                    onChange={(e) =>
-                      setEditing({
-                        ...editing,
-                        bastion: { ...editing.bastion, port: Number(e.target.value) },
-                      })
-                    }
-                  />
-                  <input
-                    className="input"
-                    style={{ flex: 1 }}
-                    placeholder="SSH 用户名"
-                    value={editing.bastion?.username || ''}
-                    onChange={(e) =>
-                      setEditing({
-                        ...editing,
-                        bastion: { ...editing.bastion, username: e.target.value },
-                      })
-                    }
-                  />
+              <div className="field" style={{ gridColumn: '1 / -1' }}>
+                <div className="field-label-row">
+                  <span>节点业务归属编码（BizCodes，选填 · 逗号分隔）</span>
+                  <FieldHelp doc={NODE_FIELD_HELP.bizCodes} buttonLabel="用途举例" />
                 </div>
+                <input
+                  className="input mono"
+                  placeholder="例如：3313, 325（绑定该节点的组织/部门/标段编号，全库所有表自动生效）"
+                  value={editBizCodesText}
+                  onChange={(e) => setEditBizCodesText(e.target.value)}
+                />
               </div>
             </div>
-            <div style={{ marginTop: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={editing.allow_direct_failover}
-                  onChange={(e) => setEditing({ ...editing, allow_direct_failover: e.target.checked })}
-                />
-                允许集团直连容灾旁路
-              </label>
-              <button className="btn btn-primary" disabled={busy} onClick={handleSaveEdit}>
-                <Save size={14} /> 保存并热同步至全网
-              </button>
-            </div>
-          </div>
-        </div>
+
+            {editing.transport_mode === 'ssh_bastion' && (
+              <div
+                style={{
+                  marginTop: 16,
+                  padding: 14,
+                  background: '#f0f9ff',
+                  border: '1px solid #bae6fd',
+                  borderRadius: 8,
+                }}
+              >
+                <div className="field-label-row" style={{ fontSize: 13, color: '#0369a1', marginBottom: 10 }}>
+                  <span>SSH 跳板机隧道配置</span>
+                  <FieldHelp doc={NODE_FIELD_HELP.bastion} buttonLabel="跳板机说明" />
+                </div>
+                <div className="form-grid">
+                  <div className="field">
+                    <label>跳板机地址</label>
+                    <input
+                      className="input"
+                      value={editing.bastion?.host || ''}
+                      onChange={(e) =>
+                        setEditing({ ...editing, bastion: { ...editing.bastion, enabled: true, host: e.target.value } })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>SSH 端口</label>
+                    <input
+                      className="input"
+                      type="number"
+                      value={editing.bastion?.port || 22}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          bastion: { ...editing.bastion, enabled: true, port: Number(e.target.value) || 22 },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>SSH 用户名</label>
+                    <input
+                      className="input"
+                      value={editing.bastion?.username || ''}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          bastion: { ...editing.bastion, enabled: true, username: e.target.value },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>私钥路径</label>
+                    <input
+                      className="input"
+                      placeholder="/root/.ssh/id_ed25519"
+                      value={editing.bastion?.private_key_path || ''}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          bastion: { ...editing.bastion, enabled: true, private_key_path: e.target.value },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>
+                      SSH 密码（选填·留空保留原值）
+                      {editing.bastion?.has_password && (
+                        <span className="badge badge-green" style={{ marginLeft: 6, fontSize: 10 }}>
+                          已配置
+                        </span>
+                      )}
+                    </label>
+                    <input
+                      className="input"
+                      type="password"
+                      placeholder={editing.bastion?.has_password ? '留空将保留已保存的跳板机密码' : '输入新密码（可选）'}
+                      value={editing.bastion?.password || ''}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          bastion: { ...editing.bastion, enabled: true, password: e.target.value },
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {editing.level > 0 && (
+              <div style={{ marginTop: 14, display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={editing.allow_direct_failover}
+                    onChange={(e) => setEditing({ ...editing, allow_direct_failover: e.target.checked })}
+                  />
+                  允许上级越级直连容灾旁路
+                </label>
+                <FieldHelp doc={NODE_FIELD_HELP.allowDirectFailover} buttonLabel="容灾举例" />
+              </div>
+            )}
+          </>
+        )}
+      </Drawer>
+
+      {bootstrapTarget && (
+        <BootstrapDialog
+          sources={enrichedNodes.filter((n) => n.id !== bootstrapTarget.id && resolveNodeStatus(n) === 'online')}
+          targets={enrichedNodes.filter((n) => n.id === bootstrapTarget.id && resolveNodeStatus(n) === 'online')}
+          preferredSource={runtime?.node_id || enrichedNodes.find((n) => n.level === 0)?.id}
+          onClose={() => setBootstrapTarget(null)}
+          onRefresh={onRefresh}
+          onComplete={() => setOnboarding((prev) => prev?.node.id === bootstrapTarget.id ? { ...prev, initialized: true } : prev)}
+        />
       )}
+
+      <ConfirmDialog
+        open={!!confirmState}
+        options={confirmState?.options || null}
+        busy={busy}
+        onCancel={() => setConfirmState(null)}
+        onConfirm={async () => {
+          if (!confirmState) return
+          await confirmState.action()
+          setConfirmState(null)
+        }}
+      />
     </div>
   )
-}
+}, areNodesPagePropsEqual)

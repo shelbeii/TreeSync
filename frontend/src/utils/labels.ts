@@ -1,6 +1,72 @@
-import { NodeRuntimeStats, TopologyNode } from '../api/client'
+import { NodeRuntimeStats, NodeStatus, SyncRule, TopologyNode } from '../api/client'
 
 export type ToastType = 'success' | 'warning' | 'error' | 'info'
+
+type NodeStatusLike = {
+  online?: boolean
+  configured_online?: boolean
+  reachable?: boolean
+  status?: NodeStatus
+}
+
+export function resolveNodeStatus(n?: NodeStatusLike | null): NodeStatus {
+  if (!n) return 'unreachable'
+  if (n.status === 'online' || n.status === 'paused' || n.status === 'unreachable') {
+    return n.status
+  }
+  if (n.configured_online === false) return 'paused'
+  if (n.online) return 'online'
+  return n.configured_online === true ? 'unreachable' : 'paused'
+}
+
+export function isNodeConfiguredOnline(n?: NodeStatusLike | null): boolean {
+  if (!n) return false
+  if (typeof n.configured_online === 'boolean') return n.configured_online
+  return resolveNodeStatus(n) !== 'paused'
+}
+
+export function nodeStatusLabel(status: NodeStatus, short = false): string {
+  switch (status) {
+    case 'online':
+      return short ? '在线' : '在线运行'
+    case 'paused':
+      return short ? '已暂停' : '已手动暂停'
+    case 'unreachable':
+      return short ? '不可达' : '网络不可达'
+  }
+}
+
+export function nodeStatusBadgeClass(status: NodeStatus): string {
+  switch (status) {
+    case 'online':
+      return 'badge-green'
+    case 'paused':
+      return 'badge-slate'
+    case 'unreachable':
+      return 'badge-red'
+  }
+}
+
+export function formatProbeError(raw?: string): string {
+  if (!raw) return '目标节点暂不可达'
+  const lower = raw.toLowerCase()
+  if (lower.includes('i/o timeout') || lower.includes('context deadline exceeded') || lower.includes('client.timeout')) {
+    return '连接超时（端口可能被防火墙拦截或网络不通）'
+  }
+  if (lower.includes('connection refused')) {
+    return '连接被拒绝（目标服务未启动或端口未监听）'
+  }
+  if (lower.includes('no route to host') || lower.includes('network is unreachable')) {
+    return '网络不可达（路由不通）'
+  }
+  if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('signature')) {
+    return '节点鉴权失败（请检查 cluster_secret 集群密钥是否一致）'
+  }
+  if (lower.includes('firewall denied') || lower.includes('requires ssh bastion')) {
+    return '受跨级网络访问策略限制'
+  }
+  return raw.length > 96 ? raw.slice(0, 96) + '…' : raw
+}
 
 export const TRANSPORT_LABELS: Record<string, string> = {
   '': '集团根节点',
@@ -27,7 +93,11 @@ export const CAPTURE_LABELS: Record<string, string> = {
 }
 
 export const DRIVER_LABELS: Record<string, string> = {
-  mysql: 'MySQL',
+  mysql: 'MySQL (5.6~9.x)',
+  mariadb: 'MariaDB (10.2+)',
+  postgres: 'PostgreSQL (10+)',
+  postgresql: 'PostgreSQL (10+)',
+  pg: 'PostgreSQL (10+)',
   sqlite: 'SQLite（轻量库）',
 }
 
@@ -64,14 +134,17 @@ export const FILTER_OP_LABELS: Record<string, string> = {
   '<=': '小于等于',
   contains: '包含',
   in: '在列表中',
+  not_in: '不在列表中',
 }
 
 export const EVENT_OP_LABELS: Record<string, string> = {
   INSERT: '新增',
   UPDATE: '修改',
   DELETE: '删除',
+  REVOKE_DELETE: '作用域撤回',
   REPAIR_UPSERT: '对账修复',
   SNAPSHOT: '快照初始化',
+  DDL: '表结构变更',
 }
 
 export const CONFLICT_STATUS_LABELS: Record<string, string> = {
@@ -82,6 +155,7 @@ export const CONFLICT_STATUS_LABELS: Record<string, string> = {
 }
 
 export const DLQ_STATUS_LABELS: Record<string, string> = {
+  ALL: '全部',
   PENDING: '待处理',
   RETRIED: '已重试成功',
   RESOLVED: '已恢复',
@@ -144,6 +218,25 @@ export function eventOpLabel(op?: string): string {
   return EVENT_OP_LABELS[op] || op
 }
 
+export function eventOpBadgeClass(op?: string): string {
+  switch (op) {
+    case 'INSERT':
+      return 'badge-green'
+    case 'UPDATE':
+      return 'badge-blue'
+    case 'DELETE':
+    case 'REVOKE_DELETE':
+      return 'badge-red'
+    case 'DDL':
+      return 'badge-purple'
+    case 'REPAIR_UPSERT':
+    case 'SNAPSHOT':
+      return 'badge-amber'
+    default:
+      return 'badge-slate'
+  }
+}
+
 export function filterOpLabel(op?: string): string {
   if (!op) return ''
   return FILTER_OP_LABELS[op] || op
@@ -167,6 +260,24 @@ export function formatTimestampMs(ms?: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+/** Human-readable duration formatter for millisecond latency / RTT values. */
+export function formatLatencyMS(ms?: number): string {
+  if (ms === undefined || ms === null || !Number.isFinite(ms) || ms < 0) return '--'
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
+  const mins = Math.floor(ms / 60_000)
+  const secs = Math.round((ms % 60_000) / 1000)
+  if (secs === 60) return `${mins + 1}m0s`
+  return `${mins}m${secs}s`
+}
+
+export function formatIsoTime(iso?: string): string {
+  if (!iso) return '-'
+  const ms = Date.parse(iso)
+  if (!Number.isFinite(ms) || ms <= 0) return '-'
+  return formatTimestampMs(ms)
+}
+
 export function formatHLCString(hlc?: string): string {
   if (!hlc) return '尚未产生同步事件'
   const parts = hlc.split(':')
@@ -187,4 +298,77 @@ export function buildNodeNameMap(nodes: (TopologyNode | NodeRuntimeStats)[]): Ma
 export function displayNodeName(nameMap: Map<string, string>, nodeId?: string): string {
   if (!nodeId) return '-'
   return nameMap.get(nodeId) || nodeId
+}
+
+/** Check whether a table_name contains glob wildcards (e.g. "*", "biz_*"). */
+export function isWildcardPattern(pattern?: string): boolean {
+  if (!pattern) return false
+  return /[*?[]/.test(pattern)
+}
+
+/** Lightweight glob matcher matching backend Go path.Match semantics for table names. */
+export function globMatch(pattern: string, text: string): boolean {
+  if (pattern === '*') return true
+  const escaped = pattern
+    .replace(/[.+^${}()|\\]/g, '\\$&')
+    .replace(/\*/g, '.*')
+    .replace(/\?/g, '.')
+  try {
+    return new RegExp(`^${escaped}$`, 'i').test(text)
+  } catch {
+    return pattern.toLowerCase() === text.toLowerCase()
+  }
+}
+
+/** Match a concrete table against a SyncRule (honoring ExcludeTables & skipping internal _sync_* tables). */
+export function ruleMatchesTable(rule: SyncRule, tableName: string): boolean {
+  if (!rule.enabled || !tableName) return false
+  const lower = tableName.toLowerCase()
+  if (lower.startsWith('_sync_') || lower.startsWith('sqlite_')) return false
+  for (const ex of rule.exclude_tables || []) {
+    const trimmed = ex.trim()
+    if (trimmed && globMatch(trimmed, tableName)) return false
+  }
+  return globMatch(rule.table_name, tableName)
+}
+
+/** Find effective SyncRule for a table: concrete rule takes precedence over wildcard rule. */
+export function findEffectiveRule(rules: SyncRule[], tableName: string): SyncRule | undefined {
+  const exact = rules.find((r) => r.enabled && !isWildcardPattern(r.table_name) && r.table_name === tableName)
+  if (exact) return exact
+  return rules.find((r) => isWildcardPattern(r.table_name) && ruleMatchesTable(r, tableName))
+}
+
+/** Extract single or composite PK value (matching backend "|" encoding for multi-column PKs). */
+export function extractRowPK(row: Record<string, unknown>, pkCol: string): string {
+  const cols = pkCol
+    .split(',')
+    .map((c) => c.trim())
+    .filter(Boolean)
+  if (cols.length <= 1) {
+    return String(row[cols[0] || pkCol] ?? '')
+  }
+  return cols.map((c) => String(row[c] ?? '')).join('|')
+}
+
+export interface FieldDiffEntry {
+  column: string
+  sourceVal: string
+  targetVal: string
+  changed: boolean
+}
+
+/** Compute column-by-column visual diff between two row snapshots. */
+export function diffRowObjects(
+  sourceRow?: Record<string, unknown>,
+  targetRow?: Record<string, unknown>,
+): FieldDiffEntry[] {
+  const keys = Array.from(new Set([...Object.keys(sourceRow || {}), ...Object.keys(targetRow || {})]))
+  return keys.map((column) => {
+    const sv = sourceRow?.[column]
+    const tv = targetRow?.[column]
+    const sourceVal = sv === undefined || sv === null ? 'NULL' : typeof sv === 'object' ? JSON.stringify(sv) : String(sv)
+    const targetVal = tv === undefined || tv === null ? 'NULL' : typeof tv === 'object' ? JSON.stringify(tv) : String(tv)
+    return { column, sourceVal, targetVal, changed: sourceVal !== targetVal }
+  })
 }

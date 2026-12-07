@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react'
+import { Navigate } from '../utils/navigation'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -7,36 +8,76 @@ import {
   ChevronDown,
   ChevronUp,
   Compass,
+  HardDrive,
   Network,
   Power,
   RefreshCw,
+  Search,
   Server,
   Shield,
+  Sparkles,
 } from 'lucide-react'
-import { api, ClusterOverview, NetworkCell, NodeRuntimeStats, TopologyNode } from '../api/client'
+import {
+  api,
+  ClusterOverview,
+  ClusterRuntimeInfo,
+  GapRecoveryJob,
+  getOnboardingDocsUrl,
+  HistoryGapRecord,
+  NetworkCell,
+  NodeRuntimeStats,
+  TopologyNode,
+} from '../api/client'
+import { ConfirmDialog, ConfirmOptions } from '../components/Modal'
+import { LoadingBanner, Spinner } from '../components/Loading'
+import { Pagination } from '../components/Pagination'
 import { TopologyGraph } from '../components/TopologyGraph'
 import {
   captureLabel,
+  driverLabel,
   formatHLCString,
+  formatLatencyMS,
+  formatProbeError,
+  isNodeConfiguredOnline,
   levelBadgeClass,
   levelLabel,
+  nodeStatusBadgeClass,
+  nodeStatusLabel,
+  resolveNodeStatus,
   ToastType,
   transportLabel,
 } from '../utils/labels'
 
 interface Props {
   overview: ClusterOverview | null
+  runtime: ClusterRuntimeInfo | null
   onRefresh: () => void
   notify: (msg: string, type?: ToastType) => void
-  onNavigate?: (tab: string) => void
+  onNavigate?: Navigate
 }
 
 const GUIDE_STORAGE_KEY = 'treesync_hide_quickstart_guide'
 
-export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onNavigate }) => {
+export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, onRefresh, notify, onNavigate }) => {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [matrix, setMatrix] = useState<{ nodes: TopologyNode[]; matrix: NetworkCell[] } | null>(null)
+  const [matrixOpen, setMatrixOpen] = useState<boolean | null>(null)
+  const [matrixSearch, setMatrixSearch] = useState('')
+  const [matrixPage, setMatrixPage] = useState(1)
+  const [matrixPageSize, setMatrixPageSize] = useState(15)
   const [busy, setBusy] = useState(false)
+  const [probingId, setProbingId] = useState<string | null>(null)
+  const [gcBusy, setGcBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [historyGaps, setHistoryGaps] = useState<HistoryGapRecord[]>([])
+  const [gapJobs, setGapJobs] = useState<Record<string, GapRecoveryJob>>({})
+  const [resolvingGapId, setResolvingGapId] = useState<string | null>(null)
+  const [rebuildingGapId, setRebuildingGapId] = useState<string | null>(null)
+  const [confirmState, setConfirmState] = useState<{
+    options: ConfirmOptions
+    action: () => Promise<void>
+  } | null>(null)
+
   const [guideOpen, setGuideOpen] = useState(() => {
     try {
       return localStorage.getItem(GUIDE_STORAGE_KEY) !== '1'
@@ -48,6 +89,72 @@ export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onN
   useEffect(() => {
     api.networkMatrix().then(setMatrix).catch(() => {})
   }, [overview?.config_version])
+
+  const openGapCount = overview?.open_history_gaps ?? 0
+  useEffect(() => {
+    if (openGapCount <= 0) {
+      setHistoryGaps([])
+      setGapJobs({})
+      return
+    }
+    Promise.all([
+      api.listHistoryGaps().catch(() => ({ gaps: [], open_count: 0 })),
+      api.listGapRecoveryJobs().catch(() => ({ jobs: [] })),
+    ]).then(([gRes, jRes]) => {
+      setHistoryGaps((gRes.gaps || []).filter((g) => g.status === 'OPEN'))
+      const jm: Record<string, GapRecoveryJob> = {}
+      for (const job of jRes.jobs || []) {
+        jm[`${job.node_id}:${job.gap_id}`] = job
+      }
+      setGapJobs(jm)
+    })
+  }, [openGapCount, overview?.config_version])
+
+  const handleRebuildGap = async (g: HistoryGapRecord) => {
+    setRebuildingGapId(g.gap_id)
+    try {
+      const res = await api.rebuildHistoryGap(g.node_id, g.gap_id, {
+        repair_mode: 'MERGE_KEEP_SOURCE',
+      })
+      const job = res.job
+      if (job) {
+        setGapJobs((prev) => ({ ...prev, [`${g.node_id}:${g.gap_id}`]: job }))
+      }
+      if (job?.status === 'VERIFIED') {
+        setHistoryGaps((prev) => prev.filter((item) => item.gap_id !== g.gap_id))
+        notify(
+          `断点重建已完成（应用 ${job.rows_repaired} 行）：当前状态已 100% 核对一致（注：历史事件区间不完整）`,
+          'success',
+        )
+        onRefresh()
+      } else {
+        const done = job?.completed_tables?.length ?? 0
+        const total = job?.tables?.length ?? 0
+        notify(
+          `断点重建已保存进度（已完成 ${done}/${total} 表，可随时续跑）：${res.error || job?.error || '存在待核对项'}`,
+          'warning',
+        )
+      }
+    } catch (e: unknown) {
+      notify(`断点重建失败：${(e as Error).message}`, 'error')
+    } finally {
+      setRebuildingGapId(null)
+    }
+  }
+
+  const handleResolveGap = async (g: HistoryGapRecord) => {
+    setResolvingGapId(g.gap_id)
+    try {
+      await api.resolveHistoryGap(g.node_id, g.gap_id)
+      setHistoryGaps((prev) => prev.filter((item) => item.gap_id !== g.gap_id))
+      notify(`已将节点「${g.node_id}」的历史缺口标记为已核对解决`, 'success')
+      onRefresh()
+    } catch (e: unknown) {
+      notify(`标记历史缺口失败：${(e as Error).message}`, 'error')
+    } finally {
+      setResolvingGapId(null)
+    }
+  }
 
   const toggleGuide = () => {
     const next = !guideOpen
@@ -62,41 +169,433 @@ export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onN
   const selectedNode: NodeRuntimeStats | undefined =
     overview?.nodes.find((n) => n.node_id === selectedId) || overview?.nodes[0]
 
-  const handleToggle = async (n: NodeRuntimeStats) => {
-    const actionText = n.online
-      ? `确定要暂停节点「${n.name}」的同步（设为离线）吗？\n\n如果是分公司节点，暂停后集团将自动启用直连容灾旁路接管其下属站级同步。`
-      : `确定要恢复节点「${n.name}」上线吗？恢复后系统会自动补齐断网期间的增量变更。`
-    if (!window.confirm(actionText)) return
-
-    setBusy(true)
+  const handleProbe = async (n: NodeRuntimeStats) => {
+    setProbingId(n.node_id)
     try {
-      await api.toggleNode(n.node_id, !n.online)
-      notify(
-        !n.online
-          ? `节点「${n.name}」已恢复上线，系统正在自动补齐断网期间的增量数据！`
-          : `节点「${n.name}」已暂停同步（离线状态）。若为分公司节点，集团已自动启用直连容灾旁路。`,
-        !n.online ? 'success' : 'warning',
-      )
+      const res = await api.probeNode(n.node_id)
+      if (res.reachable) {
+        notify(
+          res.config_synced
+            ? `节点「${n.name}」连接正常，最新配置 v${res.config_version} 已下发并触发同步！`
+            : `节点「${n.name}」探测连通，已恢复在线！`,
+          'success',
+        )
+      } else if (res.status === 'paused') {
+        notify(`节点「${n.name}」当前处于手动暂停状态，如需同步请点击「恢复节点上线并补齐」。`, 'warning')
+      } else {
+        notify(`节点「${n.name}」仍不可达：${formatProbeError(res.probe_error)}`, 'warning')
+      }
       onRefresh()
     } catch (e: unknown) {
-      notify(`操作失败：${(e as Error).message}`, 'error')
+      notify(`连接探测失败：${(e as Error).message}`, 'error')
     } finally {
-      setBusy(false)
+      setProbingId(null)
     }
   }
 
-  const cellMap = new Map<string, NetworkCell>()
-  matrix?.matrix.forEach((c) => cellMap.set(`${c.from_id}|${c.to_id}`, c))
+  const requestToggle = (n: NodeRuntimeStats) => {
+    const configuredOnline = isNodeConfiguredOnline(n)
+    setConfirmState({
+      options: {
+        title: configuredOnline ? `暂停节点「${n.name}」同步` : `恢复节点「${n.name}」上线`,
+        message: configuredOnline ? (
+          <>
+            确定要将节点 <strong>{n.name}</strong>（<code>{n.node_id}</code>）手动暂停吗？
+            <div style={{ marginTop: 8, fontSize: 12.5, color: '#64748b' }}>
+              若该节点为分公司中间层，暂停后集团将自动启用直连容灾旁路接管其下属站级同步。
+            </div>
+          </>
+        ) : (
+          <>
+            确定要解除节点 <strong>{n.name}</strong> 的暂停状态并恢复上线吗？若网络连通，系统会自动下发最新配置并按位点补齐断网期间的增量变更。
+          </>
+        ),
+        confirmText: configuredOnline ? '确认暂停' : '确认恢复上线',
+        tone: configuredOnline ? 'danger' : 'primary',
+      },
+      action: async () => {
+        setBusy(true)
+        try {
+          const res = await api.toggleNode(n.node_id, !configuredOnline)
+          if (configuredOnline) {
+            notify(
+              `节点「${n.name}」已手动暂停同步。若为分公司节点，集团已自动启用直连容灾旁路。`,
+              'warning',
+            )
+          } else if (res.reachable) {
+            notify(`节点「${n.name}」已恢复上线，系统正在自动补齐断网期间的增量数据！`, 'success')
+          } else {
+            notify(
+              `节点「${n.name}」已解除暂停，但当前网络不可达：${formatProbeError(res.probe_error)}`,
+              'warning',
+            )
+          }
+          onRefresh()
+        } catch (e: unknown) {
+          notify(`操作失败：${(e as Error).message}`, 'error')
+        } finally {
+          setBusy(false)
+        }
+      },
+    })
+  }
+
+  const handleRunGC = async () => {
+    setGcBusy(true)
+    try {
+      const res = await api.runGC()
+      const r = res.report
+      const total =
+        r.outbox_deleted + r.applied_deleted + r.conflicts_deleted + r.dlq_deleted + r.tombstones_deleted
+      notify(
+        total > 0
+          ? `有界存储 GC 完成：本次安全回收 ${total} 条历史边车记录（Outbox ${r.outbox_deleted} / 去重 ${r.applied_deleted} / 冲突 ${r.conflicts_deleted} / 死信 ${r.dlq_deleted} / 墓碑 ${r.tombstones_deleted}）`
+          : `有界存储 GC 巡检完成：当前边车表无需清理（Outbox 待消费积压 ${r.outbox_backlog_rows} 条）`,
+        'success',
+      )
+      onRefresh()
+    } catch (e: unknown) {
+      notify(`执行边车 GC 失败：${(e as Error).message}`, 'error')
+    } finally {
+      setGcBusy(false)
+    }
+  }
+
+  const handleSelectTopologyNode = useCallback((n: NodeRuntimeStats) => {
+    setSelectedId(n.node_id)
+  }, [])
+
+  const cellMap = useMemo(() => {
+    const m = new Map<string, NetworkCell>()
+    matrix?.matrix.forEach((c) => m.set(`${c.from_id}|${c.to_id}`, c))
+    return m
+  }, [matrix])
+
+  const gc = runtime?.gc_stats
+  const gcTotalReclaimed = gc
+    ? gc.outbox_deleted + gc.applied_deleted + gc.conflicts_deleted + gc.dlq_deleted + gc.tombstones_deleted
+    : 0
+
+  const bypassRoutes = useMemo(() => {
+    if (!overview?.failover_active) return []
+
+    const nodesById = new Map(overview.nodes.map((node) => [node.node_id, node]))
+    const interruptedTargets = new Set(
+      overview.links.filter((link) => !link.is_failover && !link.active).map((link) => link.to_id),
+    )
+
+    return overview.links.filter((link) => link.is_failover && link.active).map((link) => {
+      const target = nodesById.get(link.to_id)
+      const sourceName = nodesById.get(link.from_id)?.name || link.from_id
+      const targetName = target?.name || link.to_id
+      const parent = target && nodesById.get(target.parent_id)
+      const route = `${sourceName}与${targetName}正在通过直连旁路同步。`
+      const key = `${link.from_id}:${link.to_id}`
+      if (!parent) return { key, message: route }
+
+      const parentStatus = resolveNodeStatus(parent)
+      if (parentStatus !== 'online') {
+        return { key, message: `${parent.name}${nodeStatusLabel(parentStatus, true)}。${route}` }
+      }
+      if (interruptedTargets.has(link.to_id) || parent.unreachable_peers?.includes(link.to_id)) {
+        return { key, message: `${parent.name}在线，至${targetName}的主链路中断。${route}` }
+      }
+      return { key, message: route }
+    })
+  }, [overview])
 
   return (
     <div>
+      {/* Topology Canvas & Inspector */}
+      <div className="card">
+        <div className="card-header">
+          <div className="card-title">
+            <Network size={17} color="#2563eb" />
+            <span>多级树形实时同步拓扑图</span>
+            <span className="badge badge-slate" style={{ fontWeight: 500 }}>
+              点击节点查详情 · 悬停链路查策略
+            </span>
+          </div>
+          <button
+            className="btn btn-sm"
+            disabled={refreshing}
+            onClick={async () => {
+              setRefreshing(true)
+              try {
+                await Promise.resolve(onRefresh())
+              } finally {
+                setTimeout(() => setRefreshing(false), 320)
+              }
+            }}
+          >
+            <RefreshCw size={13} className={refreshing ? 'spin' : ''} /> 刷新拓扑
+          </button>
+        </div>
+        <div className="card-body">
+          {!overview ? (
+            <LoadingBanner text="正在加载多级树形拓扑与各节点运行指标..." />
+          ) : (
+            <TopologyGraph
+              nodes={overview.nodes}
+              links={overview.links}
+              selectedId={selectedNode?.node_id ?? null}
+              onSelect={handleSelectTopologyNode}
+              clusterConfigVersion={overview.config_version}
+              failoverActive={overview.failover_active}
+            />
+          )}
+
+          {selectedNode && (() => {
+            const selectedStatus = resolveNodeStatus(selectedNode)
+            const selectedConfiguredOnline = isNodeConfiguredOnline(selectedNode)
+            const isProbing = probingId === selectedNode.node_id
+            const cfgLag =
+              selectedStatus === 'online' &&
+              !!overview?.config_version &&
+              selectedNode.config_version > 0 &&
+              selectedNode.config_version !== overview.config_version
+            return (
+              <div className="topo-inspector">
+                <div style={{ flex: 1, minWidth: 280 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 14 }}>{selectedNode.name}</strong>
+                    <span className={`badge ${levelBadgeClass(selectedNode.level)}`}>{levelLabel(selectedNode.level)}</span>
+                    <span className={`badge ${nodeStatusBadgeClass(selectedStatus)}`}>
+                      {nodeStatusLabel(selectedStatus)}
+                    </span>
+                    {selectedNode.level === 0 && selectedNode.leader_active && selectedStatus === 'online' && (
+                      <span className="badge badge-amber">★ 主节点 Leader</span>
+                    )}
+                    {selectedNode.failover_active &&
+                      (overview?.failover_active ||
+                        overview?.links.some(
+                          (lk) =>
+                            lk.is_failover &&
+                            lk.active &&
+                            (lk.from_id === selectedNode.node_id || lk.to_id === selectedNode.node_id),
+                        )) && <span className="badge badge-amber">⚡ 容灾直连旁路中</span>}
+                    {cfgLag && (
+                      <span className="badge badge-amber">
+                        配置待追平 v{selectedNode.config_version} → v{overview?.config_version}
+                      </span>
+                    )}
+                    {selectedNode.pending_conflicts > 0 && (
+                      <button
+                        type="button"
+                        className="badge badge-amber"
+                        style={{ border: 'none', cursor: onNavigate ? 'pointer' : 'default' }}
+                        onClick={() => onNavigate?.('conflicts', { nodeId: selectedNode.node_id })}
+                      >
+                        待仲裁冲突 {selectedNode.pending_conflicts} →
+                      </button>
+                    )}
+                    {selectedNode.pending_dlq > 0 && (
+                      <button
+                        type="button"
+                        className="badge badge-red"
+                        style={{ border: 'none', cursor: onNavigate ? 'pointer' : 'default' }}
+                        onClick={() => onNavigate?.('events', { nodeId: selectedNode.node_id })}
+                      >
+                        异常死信 {selectedNode.pending_dlq} →
+                      </button>
+                    )}
+                    {selectedNode.unreachable_peers && selectedNode.unreachable_peers.length > 0 && (
+                      <span className="badge badge-red">
+                        暂不可达对端：{selectedNode.unreachable_peers.join(', ')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="topo-inspector-meta">
+                    <span>
+                      节点标识：<code className="mono">{selectedNode.node_id}</code>
+                    </span>
+                    <span>
+                      访问地址：<code className="mono">{selectedNode.endpoint || '-'}</code>
+                    </span>
+                    <span>数据库：{driverLabel(selectedNode.driver)}</span>
+                    <span>变更捕获：{captureLabel(selectedNode.capture_mode)}</span>
+                    <span>链路模式：{transportLabel(selectedNode.transport_mode)}</span>
+                    <span>
+                      捕获 / 应用：
+                      <strong>↑ {selectedNode.outbox_seq.toLocaleString()}</strong> /{' '}
+                      <strong>↓ {selectedNode.applied_count.toLocaleString()}</strong>
+                    </span>
+                    {selectedNode.probe_rtt_ms && selectedNode.probe_rtt_ms > 0 ? (
+                      <span>
+                        探活 RTT：<strong>{formatLatencyMS(selectedNode.probe_rtt_ms)}</strong>
+                      </span>
+                    ) : null}
+                    <span>
+                      同步延迟：
+                      <strong>
+                        {selectedNode.latency_samples && selectedNode.latency_samples > 0
+                          ? selectedNode.avg_latency_ms > 0
+                            ? `${formatLatencyMS(selectedNode.avg_latency_ms)} (近 ${selectedNode.latency_samples} 条)`
+                            : `<1ms (近 ${selectedNode.latency_samples} 条)`
+                          : selectedNode.avg_latency_ms > 0
+                            ? formatLatencyMS(selectedNode.avg_latency_ms)
+                            : '--'}
+                      </strong>
+                    </span>
+                    {selectedNode.config_version > 0 && <span>配置版本：v{selectedNode.config_version}</span>}
+                    <span title={selectedNode.hlc || ''}>最近同步：{formatHLCString(selectedNode.hlc)}</span>
+                  </div>
+                  {selectedStatus === 'unreachable' && (
+                    <div
+                      style={{
+                        marginTop: 8,
+                        padding: '6px 10px',
+                        background: '#fef2f2',
+                        border: '1px solid #fecaca',
+                        borderRadius: 6,
+                        color: '#b91c1c',
+                        fontSize: 12,
+                      }}
+                      title={selectedNode.probe_error || ''}
+                    >
+                      <strong>连通性诊断：</strong>
+                      {formatProbeError(selectedNode.probe_error)}
+                      {selectedNode.probe_error && (
+                        <span className="mono" style={{ marginLeft: 6, fontSize: 11, color: '#991b1b', opacity: 0.85 }}>
+                          ({selectedNode.probe_error})
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                {selectedNode.level > 0 && (
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    {selectedStatus === 'unreachable' && (
+                      <button
+                        className="btn btn-sm btn-primary"
+                        disabled={busy || isProbing}
+                        onClick={() => handleProbe(selectedNode)}
+                      >
+                        <RefreshCw size={13} className={isProbing ? 'spin' : ''} />
+                        {isProbing ? '探测中...' : '重新检测连接'}
+                      </button>
+                    )}
+                    <button
+                      className={`btn btn-sm ${selectedConfiguredOnline ? 'btn-danger' : 'btn-success'}`}
+                      disabled={busy || isProbing}
+                      onClick={() => requestToggle(selectedNode)}
+                    >
+                      <Power size={13} />
+                      {selectedConfiguredOnline ? '暂停该节点同步' : '恢复节点上线并补齐'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )
+          })()}
+        </div>
+      </div>
+
       {overview?.failover_active && (
-        <div className="banner banner-warning">
+        <div className="banner banner-warning" style={{ alignItems: 'flex-start', flexDirection: 'column', gap: 6 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <AlertTriangle size={18} />
-            <strong>容灾旁路已激活：</strong>
-            检测到中间层（分公司）离线，集团节点已利用直连网络自动接管其下属站级同步，恢复上线后将自动补齐分公司数据！
+            <strong>容灾旁路已激活</strong>
           </div>
+          {bypassRoutes.length > 0 ? (
+            <ul style={{ margin: 0, paddingLeft: 26, maxHeight: 120, overflowY: 'auto' }}>
+              {bypassRoutes.map(({ key, message }) => <li key={key}>{message}</li>)}
+            </ul>
+          ) : (
+            <span>部分节点正在通过直连旁路同步。</span>
+          )}
+        </div>
+      )}
+
+      {openGapCount > 0 && (
+        <div className="banner banner-danger" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <AlertTriangle size={18} />
+              <strong>检测到 {openGapCount} 项持久化历史缺口（需对账重建）：</strong>
+              <span>部分节点发生 Binlog 过期截断或离线过久触发 Outbox 强制回收，增量追平可能遗漏窗口内变更。</span>
+            </div>
+            {onNavigate && (
+              <button className="btn btn-sm btn-primary" type="button" onClick={() => onNavigate('reconcile')}>
+                前往对账重建 <ArrowRight size={12} />
+              </button>
+            )}
+          </div>
+          {historyGaps.length > 0 && (
+            <div style={{ display: 'grid', gap: 6 }}>
+              {historyGaps.map((g) => {
+                const job = gapJobs[`${g.node_id}:${g.gap_id}`]
+                const doneTables = job?.completed_tables?.length ?? 0
+                const totalTables = job?.tables?.length ?? 0
+                const isRebuilding = rebuildingGapId === g.gap_id
+                return (
+                  <div
+                    key={`${g.node_id}-${g.gap_id}`}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      flexWrap: 'wrap',
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      background: 'rgba(255, 255, 255, 0.72)',
+                      border: '1px solid rgba(220, 38, 38, 0.25)',
+                      fontSize: 12.2,
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, flex: '1 1 320px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className="badge badge-red">
+                          {g.kind === 'BINLOG_PURGED' ? 'Binlog 截断' : 'Outbox 强清理'}
+                        </span>
+                        <strong>{g.node_id}</strong>
+                        {g.peer_id && (
+                          <span style={{ color: '#64748b' }}>
+                            对端：<code>{g.peer_id}</code>
+                          </span>
+                        )}
+                        <code className="mono" style={{ fontSize: 11.5 }}>
+                          {g.expected_pos} → {g.actual_pos}
+                        </code>
+                        {job && totalTables > 0 && (
+                          <span className="badge badge-amber">
+                            断点进度 {doneTables}/{totalTables} 表（{job.status === 'PAUSED' ? '可续跑' : job.status}）
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ color: '#7f1d1d' }}>{g.message}</div>
+                      {job?.error && (
+                        <div style={{ color: '#92400e', fontSize: 11.5 }}>最近重建提示：{job.error}</div>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        className="btn btn-sm btn-primary"
+                        type="button"
+                        disabled={isRebuilding || resolvingGapId === g.gap_id}
+                        onClick={() => handleRebuildGap(g)}
+                        title="按外键顺序逐表断点对账重建（安全双向模式 + 删除墓碑防复活），全部核对一致后自动核销"
+                      >
+                        {isRebuilding ? <Spinner size={12} color="#fff" /> : <RefreshCw size={12} />}{' '}
+                        {isRebuilding ? '重建核对中...' : job && doneTables > 0 ? '断点续跑重建' : '一键断点重建'}
+                      </button>
+                      <button
+                        className="btn btn-sm"
+                        type="button"
+                        disabled={isRebuilding || resolvingGapId === g.gap_id}
+                        onClick={() => handleResolveGap(g)}
+                        title="完成人工核对或快照重建后点击标记为已解决"
+                      >
+                        {resolvingGapId === g.gap_id ? <Spinner size={12} /> : <CheckCircle2 size={12} />}{' '}
+                        标记已解决
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -105,7 +604,7 @@ export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onN
         <div className="card-header" style={{ cursor: 'pointer' }} onClick={toggleGuide}>
           <div className="card-title">
             <Compass size={17} color="#2563eb" />
-            <span>快速上手：4 步接入新服务器与同步业务表</span>
+            <span>快速上手：4 步接入新服务器与配置单表 / 整库同步</span>
             <span className="badge badge-blue">操作指南</span>
           </div>
           <button
@@ -137,20 +636,22 @@ export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onN
                     <span>部署下级同步服务</span>
                   </div>
                   <div className="guide-step-desc" style={{ marginTop: 6 }}>
-                    在目标分公司或站级服务器上通过 Ferry 启动 <code>treesync-node</code>，配置好本机 MySQL 连接与相同集群密钥。
+                    在目标分公司或站级服务器上启动 <code>treesync-node</code>，配置本机 MySQL / PostgreSQL / SQLite 连接与相同集群密钥。
                   </div>
                 </div>
-                <span style={{ fontSize: 11.5, color: '#64748b' }}>默认监听数据面端口：27310</span>
+                <a className="btn btn-sm" href={getOnboardingDocsUrl()} target="_blank" rel="noreferrer">
+                  上线步骤与建库 SQL <ArrowRight size={12} />
+                </a>
               </div>
 
               <div className="guide-step">
                 <div>
                   <div className="guide-step-title">
                     <span className="guide-step-num">2</span>
-                    <span>登记节点与链路模式</span>
+                    <span>登记节点与一键整库初始化</span>
                   </div>
                   <div className="guide-step-desc" style={{ marginTop: 6 }}>
-                    填写新服务器名称、上级节点与访问地址（如 <code>http://IP:27310</code>），保存后自动下发全网并持久化。
+                    填写新服务器名称、上级节点与访问地址（<code>http://IP:27310</code>），新空库可直接点击「整库初始化」自动建表并灌数。
                   </div>
                 </div>
                 {onNavigate && (
@@ -164,10 +665,10 @@ export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onN
                 <div>
                   <div className="guide-step-title">
                     <span className="guide-step-num">3</span>
-                    <span>配置要同步的业务表</span>
+                    <span>配置单表或整库 (`*`) 规则</span>
                   </div>
                   <div className="guide-step-desc" style={{ marginTop: 6 }}>
-                    选择需要同步的表，设置按归属路由（如 <code>site_id</code> 映射各站）或全树广播、列排除、行过滤与冲突策略。
+                    支持单表精准同步与 <code>*</code> / <code>biz_*</code> 整库通配规则，自动探测单/联合主键并同步异构安全增表/增列 DDL。
                   </div>
                 </div>
                 {onNavigate && (
@@ -181,10 +682,10 @@ export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onN
                 <div>
                   <div className="guide-step-title">
                     <span className="guide-step-num">4</span>
-                    <span>实时验证与一致巡检</span>
+                    <span>实时验证与全库一致巡检</span>
                   </div>
                   <div className="guide-step-desc" style={{ marginTop: 6 }}>
-                    在多节点数据台同时查看各库实时数据，或在一致性对账页一键校验多台服务器数据是否 100% 一致。
+                    在多节点数据台同时比对各库实时行数据，或在一致性对账页一键执行单表 / 整库 Merkle 巡检与自动修复。
                   </div>
                 </div>
                 {onNavigate && (
@@ -203,9 +704,13 @@ export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onN
         )}
       </div>
 
-      {/* KPI Cards */}
+      {/* Clickable KPI Cards */}
       <div className="kpi-grid">
-        <div className="kpi-card">
+        <div
+          className="kpi-card kpi-card-clickable"
+          onClick={() => onNavigate?.('nodes')}
+          title="点击前往节点与网络配置"
+        >
           <div className="kpi-label">
             <span>在线节点 / 总节点</span>
             <Server size={16} color="#2563eb" />
@@ -213,28 +718,42 @@ export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onN
           <div className="kpi-value">
             {overview?.online_nodes ?? 0} / {overview?.total_nodes ?? 0}
           </div>
-          <div className="kpi-sub">支持无限多级树形动态扩展</div>
+          <div className="kpi-sub">支持无限多级树形动态扩展 →</div>
         </div>
 
-        <div className="kpi-card">
+        <div
+          className="kpi-card kpi-card-clickable"
+          onClick={() => onNavigate?.('events')}
+          title="点击查看实时同步流水"
+        >
           <div className="kpi-label">
             <span>累计成功同步事件</span>
             <Activity size={16} color="#059669" />
           </div>
           <div className="kpi-value">{overview?.total_applied ?? 0}</div>
-          <div className="kpi-sub">累计捕获变更记录：{overview?.total_outbox ?? 0} 条</div>
+          <div className="kpi-sub">累计捕获变更：{overview?.total_outbox ?? 0} 条 →</div>
         </div>
 
-        <div className="kpi-card">
+        <div
+          className="kpi-card kpi-card-clickable"
+          onClick={() => onNavigate?.('rules')}
+          title="点击前往同步规则与整库管理"
+        >
           <div className="kpi-label">
             <span>当前配置版本</span>
             <CheckCircle2 size={16} color="#7c3aed" />
           </div>
           <div className="kpi-value">v{overview?.config_version ?? 1}</div>
-          <div className="kpi-sub">修改即热生效，重启自动保留</div>
+          <div className="kpi-sub">
+            已纳管 {runtime?.active_synced_tables.length ?? 0} 张业务表 · 修改热生效 →
+          </div>
         </div>
 
-        <div className="kpi-card">
+        <div
+          className="kpi-card kpi-card-clickable"
+          onClick={() => onNavigate?.('conflicts')}
+          title="点击前往冲突仲裁中心"
+        >
           <div className="kpi-label">
             <span>待人工处理冲突</span>
             <AlertTriangle size={16} color={(overview?.pending_conflicts ?? 0) > 0 ? '#d97706' : '#64748b'} />
@@ -242,162 +761,261 @@ export const OverviewPage: React.FC<Props> = ({ overview, onRefresh, notify, onN
           <div className="kpi-value" style={{ color: (overview?.pending_conflicts ?? 0) > 0 ? '#d97706' : undefined }}>
             {overview?.pending_conflicts ?? 0}
           </div>
-          <div className="kpi-sub">支持 5 种自动/人工冲突策略</div>
+          <div className="kpi-sub">支持 5 种自动策略 + 逐字段手工合并 →</div>
         </div>
 
-        <div className="kpi-card">
+        <div
+          className="kpi-card kpi-card-clickable"
+          onClick={() => onNavigate?.('events')}
+          title="点击前往异常重试队列"
+        >
           <div className="kpi-label">
-            <span>异常重试队列</span>
+            <span>异常重试队列 (DLQ)</span>
             <Shield size={16} color={(overview?.pending_dlq ?? 0) > 0 ? '#dc2626' : '#64748b'} />
           </div>
           <div className="kpi-value" style={{ color: (overview?.pending_dlq ?? 0) > 0 ? '#dc2626' : undefined }}>
             {overview?.pending_dlq ?? 0}
           </div>
-          <div className="kpi-sub">异常单条隔离，不阻塞正常业务表</div>
+          <div className="kpi-sub">异常单条隔离，支持一键批量重试 →</div>
         </div>
       </div>
 
-      {/* Topology Canvas & Inspector */}
-      <div className="card">
-        <div className="card-header">
-          <div className="card-title">
-            <Network size={17} color="#2563eb" />
-            <span>多级树形实时同步拓扑图（点击任意节点查看运行详情）</span>
-          </div>
-          <button className="btn btn-sm" onClick={onRefresh}>
-            <RefreshCw size={13} /> 刷新拓扑
-          </button>
-        </div>
-        <div className="card-body">
-          {overview && (
-            <TopologyGraph
-              nodes={overview.nodes}
-              links={overview.links}
-              selectedId={selectedNode?.node_id ?? null}
-              onSelect={(n) => setSelectedId(n.node_id)}
-            />
-          )}
-
-          {selectedNode && (
-            <div
-              style={{
-                marginTop: 16,
-                padding: 14,
-                background: '#f8fafc',
-                border: '1px solid #e2e8f0',
-                borderRadius: 8,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: 14,
-              }}
-            >
-              <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
-                  <strong>{selectedNode.name}</strong>
-                  <span className={`badge ${levelBadgeClass(selectedNode.level)}`}>{levelLabel(selectedNode.level)}</span>
-                  <span className={`badge ${selectedNode.online ? 'badge-green' : 'badge-red'}`}>
-                    {selectedNode.online ? '在线运行' : '已暂停 / 离线'}
-                  </span>
-                  {selectedNode.failover_active && <span className="badge badge-amber">集团直连容灾旁路中</span>}
-                </div>
-                <div style={{ color: '#475569', fontSize: 12.5, display: 'flex', gap: 14, flexWrap: 'wrap' }}>
-                  <span>
-                    节点标识：<code className="mono">{selectedNode.node_id}</code>
-                  </span>
-                  <span>
-                    访问地址：<code className="mono">{selectedNode.endpoint || '-'}</code>
-                  </span>
-                  <span>变更捕获：{captureLabel(selectedNode.capture_mode)}</span>
-                  <span>链路模式：{transportLabel(selectedNode.transport_mode)}</span>
-                  <span title={selectedNode.hlc || ''}>最近同步时间：{formatHLCString(selectedNode.hlc)}</span>
-                </div>
-              </div>
-              {selectedNode.level > 0 && (
-                <button
-                  className={`btn btn-sm ${selectedNode.online ? 'btn-danger' : 'btn-success'}`}
-                  disabled={busy}
-                  onClick={() => handleToggle(selectedNode)}
-                >
-                  <Power size={13} />
-                  {selectedNode.online ? '暂停该节点同步（设为离线）' : '恢复节点上线并自动补齐'}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Asymmetric Network Reachability Matrix */}
-      {matrix && (
+      {/* Runtime Health, Active-Standby HA & Bounded 9-Table Sidecar GC Panel */}
+      {runtime && (
         <div className="card">
           <div className="card-header">
             <div className="card-title">
-              <Shield size={17} color="#059669" />
-              <span>跨级网络连通性策略矩阵（传输层自动适配）</span>
+              <HardDrive size={17} color="#059669" />
+              <span>运行健康 · 主备 HA 与 9 表有界存储 (GC) 状态</span>
+              <span className={`badge ${runtime.is_leader ? 'badge-green' : 'badge-amber'}`}>
+                {runtime.is_leader ? 'Leader 主节点活跃' : 'Standby 热备待命'}
+              </span>
+              {runtime.open_peers.length > 0 && (
+                <span className="badge badge-red">熔断节点：{runtime.open_peers.join(', ')}</span>
+              )}
             </div>
-            <span style={{ fontSize: 12, color: '#64748b' }}>
-              行 = 发起连接方，列 = 被连接目标方 — 通过“上级反拨隧道 / 上级定时拉推”自动绕开站级无法直连集团的限制
-            </span>
+            <button className="btn btn-sm" disabled={gcBusy} onClick={handleRunGC}>
+              {gcBusy ? <Spinner size={13} /> : <Sparkles size={13} />}{' '}
+              {gcBusy ? '正在清理边车...' : '立即执行有界 GC'}
+            </button>
           </div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>发起方 \ 目标方</th>
-                  {matrix.nodes.map((n) => (
-                    <th key={n.id} title={n.id}>
-                      <div>{n.name}</div>
-                      <div style={{ fontSize: 11, fontWeight: 400, color: '#64748b' }}>{levelLabel(n.level)}</div>
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {matrix.nodes.map((row) => (
-                  <tr key={row.id}>
-                    <td style={{ fontWeight: 600 }} title={row.id}>
-                      <div>{row.name}</div>
-                      <div style={{ fontSize: 11, fontWeight: 400, color: '#64748b' }}>{levelLabel(row.level)}</div>
-                    </td>
-                    {matrix.nodes.map((col) => {
-                      const c = cellMap.get(`${row.id}|${col.id}`)
-                      if (!c) return <td key={col.id}>-</td>
-                      if (row.id === col.id) {
-                        return (
-                          <td key={col.id}>
-                            <span className="badge badge-slate">本机</span>
-                          </td>
-                        )
-                      }
-                      if (c.allowed && !c.require_bastion) {
-                        return (
-                          <td key={col.id} title={c.reason}>
-                            <span className="badge badge-green">直连可达</span>
-                          </td>
-                        )
-                      }
-                      if (c.allowed && c.require_bastion) {
-                        return (
-                          <td key={col.id} title={c.reason}>
-                            <span className="badge badge-amber">需经跳板机</span>
-                          </td>
-                        )
-                      }
-                      return (
-                        <td key={col.id} title={c.reason}>
-                          <span className="badge badge-red">防火墙阻断</span>
-                        </td>
-                      )
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="card-body">
+            <div className="runtime-strip">
+              <div className="runtime-metric">
+                <div className="runtime-metric-label">累计安全回收边车记录</div>
+                <div className="runtime-metric-value" style={{ color: '#059669' }}>
+                  {gcTotalReclaimed}
+                </div>
+                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                  Outbox {gc?.outbox_deleted ?? 0} · 去重 {gc?.applied_deleted ?? 0} · 墓碑 {gc?.tombstones_deleted ?? 0}
+                </div>
+              </div>
+              <div className="runtime-metric">
+                <div className="runtime-metric-label">Outbox 待消费安全水位积压</div>
+                <div
+                  className="runtime-metric-value"
+                  style={{ color: (gc?.outbox_backlog_rows ?? 0) > 5000 ? '#d97706' : '#0f172a' }}
+                >
+                  {gc?.outbox_backlog_rows ?? 0}
+                </div>
+                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                  仅清理全部对端均已确认消费的旧事件
+                </div>
+              </div>
+              <div className="runtime-metric">
+                <div className="runtime-metric-label">已纳管业务表</div>
+                <div className="runtime-metric-value">{runtime.active_synced_tables.length}</div>
+                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                  无主键跳过 {runtime.skipped_no_pk_tables.length} · 自增告警 {runtime.auto_inc_warn_tables.length}
+                </div>
+              </div>
+              <div className="runtime-metric">
+                <div className="runtime-metric-label">反拨隧道推送帧 / 跳板回退</div>
+                <div className="runtime-metric-value">
+                  {runtime.ws_frames_sent} <span style={{ fontSize: 13, color: '#64748b' }}>/ {runtime.bastion_fallback_total}</span>
+                </div>
+                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                  后台对账累计发现漂移：{runtime.reconcile_drift_total} 次
+                </div>
+              </div>
+            </div>
+
+            {(runtime.skipped_no_pk_tables.length > 0 || runtime.auto_inc_warn_tables.length > 0) && (
+              <div className="banner banner-warning" style={{ marginTop: 12, marginBottom: 0, fontSize: 12.5 }}>
+                <div>
+                  {runtime.skipped_no_pk_tables.length > 0 && (
+                    <div>
+                      <strong>已自动跳过无主键表：</strong>
+                      <span className="mono">{runtime.skipped_no_pk_tables.join(', ')}</span>（为避免无确定标识的误覆盖，整库同步仅纳管带主键的业务表）
+                    </div>
+                  )}
+                  {runtime.auto_inc_warn_tables.length > 0 && (
+                    <div style={{ marginTop: runtime.skipped_no_pk_tables.length > 0 ? 4 : 0 }}>
+                      <strong>双写自增主键提示：</strong>
+                      <span className="mono">{runtime.auto_inc_warn_tables.join(', ')}</span>（建议多端同时写入时改用雪花 ID / UUID 或按节点分步长防撞号）
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
+
+      {/* Asymmetric Network Reachability Matrix */}
+      {matrix && (() => {
+        const nodeCount = matrix.nodes.length
+        const isLargeMatrix = nodeCount > 12
+        const expanded = matrixOpen !== null ? matrixOpen : !isLargeMatrix
+        const q = matrixSearch.trim().toLowerCase()
+        const filteredRows = q
+          ? matrix.nodes.filter(
+              (n) => n.name.toLowerCase().includes(q) || n.id.toLowerCase().includes(q),
+            )
+          : matrix.nodes
+        const safeMatrixPage = Math.min(
+          matrixPage,
+          Math.max(1, Math.ceil(filteredRows.length / matrixPageSize)),
+        )
+        const visibleRows = isLargeMatrix
+          ? filteredRows.slice((safeMatrixPage - 1) * matrixPageSize, safeMatrixPage * matrixPageSize)
+          : filteredRows
+
+        return (
+          <div className="card">
+            <div className="card-header">
+              <div className="card-title">
+                <Shield size={17} color="#059669" />
+                <span>
+                  跨级网络连通性策略矩阵（{nodeCount} × {nodeCount}，传输层自动适配）
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {expanded && isLargeMatrix && (
+                  <div className="search-box" style={{ minWidth: 190 }}>
+                    <Search size={13} />
+                    <input
+                      placeholder="筛选发起节点..."
+                      value={matrixSearch}
+                      onChange={(e) => {
+                        setMatrixSearch(e.target.value)
+                        setMatrixPage(1)
+                      }}
+                    />
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setMatrixOpen(!expanded)}
+                >
+                  {expanded ? (
+                    <>
+                      <ChevronUp size={13} /> 收起矩阵
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown size={13} /> 展开矩阵（{nodeCount}×{nodeCount}）
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+            {expanded ? (
+              <>
+                <div style={{ padding: '8px 16px', fontSize: 12, color: '#64748b', borderBottom: '1px solid #f1f5f9' }}>
+                  行 = 发起连接方，列 = 被连接目标方 — 通过“上级反拨隧道 / 上级定时拉推”自动绕开站级无法直连集团的限制
+                </div>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>发起方 \ 目标方</th>
+                        {matrix.nodes.map((n) => (
+                          <th key={n.id} title={n.id}>
+                            {n.name}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={nodeCount + 1} style={{ textAlign: 'center', color: '#94a3b8', padding: 18 }}>
+                            未找到匹配的发起节点
+                          </td>
+                        </tr>
+                      ) : (
+                        visibleRows.map((from) => (
+                          <tr key={from.id}>
+                            <td>
+                              <strong title={from.id}>{from.name}</strong>
+                            </td>
+                            {matrix.nodes.map((to) => {
+                              const c = cellMap.get(`${from.id}|${to.id}`)
+                              if (!c) return <td key={to.id}>-</td>
+                              if (from.id === to.id) {
+                                return (
+                                  <td key={to.id} style={{ color: '#94a3b8' }}>
+                                    本机
+                                  </td>
+                                )
+                              }
+                              return (
+                                <td key={to.id} title={c.reason}>
+                                  {c.allowed ? (
+                                    c.require_bastion ? (
+                                      <span className="badge badge-cyan">SSH 跳板隧道</span>
+                                    ) : (
+                                      <span className="badge badge-green">允许直连</span>
+                                    )
+                                  ) : (
+                                    <span className="badge badge-red">禁止直连</span>
+                                  )}
+                                </td>
+                              )
+                            })}
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                {isLargeMatrix && (
+                  <Pagination
+                    page={safeMatrixPage}
+                    pageSize={matrixPageSize}
+                    total={filteredRows.length}
+                    pageSizeOptions={[10, 15, 30, 50]}
+                    unitLabel="行"
+                    onPageChange={setMatrixPage}
+                    onPageSizeChange={(sz) => {
+                      setMatrixPageSize(sz)
+                      setMatrixPage(1)
+                    }}
+                  />
+                )}
+              </>
+            ) : (
+              <div style={{ padding: '12px 16px', fontSize: 12.5, color: '#64748b' }}>
+                当前集群共 {nodeCount} 个节点（{nodeCount * nodeCount} 组连通策略），为保证监控大屏流畅已默认折叠，点击右上角「展开矩阵」可按需分页检索。
+              </div>
+            )}
+          </div>
+        )
+      })()}
+
+      <ConfirmDialog
+        open={!!confirmState}
+        options={confirmState?.options || null}
+        busy={busy}
+        onCancel={() => setConfirmState(null)}
+        onConfirm={async () => {
+          if (!confirmState) return
+          await confirmState.action()
+          setConfirmState(null)
+        }}
+      />
     </div>
   )
-}
+})

@@ -5,14 +5,29 @@ export interface BastionConfig {
   username: string
   password?: string
   private_key_path?: string
+  known_hosts_path?: string
+  host_key_fingerprint?: string
+  has_password?: boolean
+  has_private_key?: boolean
+}
+
+export interface AuthStatus {
+  auth_required: boolean
+  authenticated: boolean
+  role: 'admin' | 'readonly' | ''
+  demo_endpoints?: boolean
+  version?: string
 }
 
 export interface DBConfig {
   driver: string
   dsn?: string
   schema?: string
+  meta_db?: string
   capture_mode: 'trigger_outbox' | 'mysql_binlog' | 'watermark_poll'
 }
+
+export type NodeStatus = 'online' | 'paused' | 'unreachable'
 
 export interface TopologyNode {
   id: string
@@ -27,6 +42,33 @@ export interface TopologyNode {
   allow_direct_failover: boolean
   db: DBConfig
   online: boolean
+  biz_codes?: string[]
+  configured_online?: boolean
+  reachable?: boolean
+  status?: NodeStatus
+  probe_error?: string
+}
+
+export interface NodeToggleResult {
+  node_id: string
+  online: boolean
+  configured_online: boolean
+  reachable: boolean
+  status: NodeStatus
+  probe_error?: string
+  config_version: number
+  propagate_errors?: Record<string, string>
+}
+
+export interface NodeProbeResult {
+  node_id: string
+  online: boolean
+  configured_online: boolean
+  reachable: boolean
+  status: NodeStatus
+  probe_error?: string
+  config_synced: boolean
+  config_version: number
 }
 
 export interface NodeRuntimeStats {
@@ -41,6 +83,10 @@ export interface NodeRuntimeStats {
   capture_mode: string
   transport_mode: string
   online: boolean
+  configured_online?: boolean
+  reachable?: boolean
+  status?: NodeStatus
+  probe_error?: string
   failover_active: boolean
   failover_via?: string
   config_version: number
@@ -48,9 +94,14 @@ export interface NodeRuntimeStats {
   applied_count: number
   pending_conflicts: number
   pending_dlq: number
+  open_history_gaps?: number
   avg_latency_ms: number
+  latency_samples?: number
+  probe_rtt_ms?: number
   last_sync_at: string
   hlc: string
+  unreachable_peers?: string[]
+  leader_active?: boolean
 }
 
 export interface TopologyLink {
@@ -71,9 +122,34 @@ export interface ClusterOverview {
   total_applied: number
   pending_conflicts: number
   pending_dlq: number
+  open_history_gaps?: number
   online_nodes: number
   total_nodes: number
   failover_active: boolean
+}
+
+export interface SidecarPruneReport {
+  outbox_deleted: number
+  applied_deleted: number
+  conflicts_deleted: number
+  dlq_deleted: number
+  tombstones_deleted: number
+  outbox_backlog_rows: number
+}
+
+export interface ClusterRuntimeInfo {
+  version: string
+  node_id: string
+  online: boolean
+  is_leader: boolean
+  open_peers: string[]
+  gc_stats: SidecarPruneReport
+  reconcile_drift_total: number
+  bastion_fallback_total: number
+  ws_frames_sent: number
+  active_synced_tables: string[]
+  skipped_no_pk_tables: string[]
+  auto_inc_warn_tables: string[]
 }
 
 export interface FilterCondition {
@@ -82,14 +158,26 @@ export interface FilterCondition {
   value: unknown
 }
 
+export type OwnerMode = 'AUTO_ORIGIN' | 'COLUMN' | 'LOOKUP'
+
+export interface OwnerLookupConfig {
+  table: string
+  key_column: string
+  value_column: string
+  cache_ttl_sec?: number
+}
+
 export interface SyncRule {
   id: string
   name: string
   table_name: string
+  exclude_tables?: string[]
   enabled: boolean
   primary_key: string
   scope_type: 'BROADCAST' | 'SUBTREE_ROUTED'
+  owner_mode?: OwnerMode
   owner_column?: string
+  owner_lookup?: OwnerLookupConfig
   owner_mapping?: Record<string, string>
   cascade_to_descendants: boolean
   direction: 'BIDIRECTIONAL' | 'UP_ONLY' | 'DOWN_ONLY'
@@ -98,6 +186,8 @@ export interface SyncRule {
   row_filters?: FilterCondition[]
   conflict_strategy: 'HLC_LWW' | 'HIGHER_LEVEL_WINS' | 'LOWER_LEVEL_WINS' | 'FIELD_MERGE' | 'MANUAL_REVIEW'
   schema_mismatch_policy: 'IGNORE_EXTRA_COLS' | 'SEND_TO_DLQ'
+  sync_ddl?: boolean
+  auto_discover?: boolean
   description?: string
 }
 
@@ -112,6 +202,100 @@ export interface NetworkCell {
 export interface TableMeta {
   name: string
   columns: string[]
+  primary_keys?: string[]
+  has_auto_inc_pk?: boolean
+  matched_rule_id?: string
+  matched_rule_name?: string
+  is_wildcard_match?: boolean
+}
+
+export interface SchemaDiscoveryReport {
+  node_id: string
+  discovered_tables?: string[]
+  added_columns?: Record<string, string[]>
+  ddl_events_emitted: number
+  skipped_no_pk_tables?: string[]
+  auto_inc_warn_tables?: string[]
+  active_synced_tables: string[]
+}
+
+export interface ColumnCompatibilityIssue {
+  column_name: string
+  kind: string
+  source_type: string
+  target_type: string
+  severity: 'error' | 'warning' | string
+  message: string
+}
+
+export interface WholeDBTableBootstrap {
+  table_name: string
+  table_created: boolean
+  columns_added: number
+  rows_applied: number
+  column_issues?: ColumnCompatibilityIssue[]
+  unsafe_changes?: string[]
+  error?: string
+}
+
+export interface WholeDBBootstrapReport {
+  source_node_id: string
+  target_node_id: string
+  rule_id?: string
+  config_version?: number
+  status?: 'SUCCESS' | 'PARTIAL_SUCCESS' | 'FAILED' | string
+  tables_requested?: number
+  tables_created: number
+  columns_added: number
+  tables_synced: number
+  tables_failed?: number
+  failed_tables?: string[]
+  total_rows_applied: number
+  skipped_no_pk_tables?: string[]
+  fk_has_cycle?: boolean
+  tables: WholeDBTableBootstrap[]
+  duration_ms: number
+}
+
+export interface BootstrapTablePreview {
+  table_name: string
+  will_sync_ddl: boolean
+  missing_table: boolean
+  added_columns?: string[]
+  column_issues?: ColumnCompatibilityIssue[]
+  unsafe_changes?: string[]
+  has_narrowing: boolean
+  precheck_error?: string
+}
+
+export interface WholeDBBootstrapPreview {
+  source_node_id: string
+  target_node_id: string
+  rule_id?: string
+  rule_name?: string
+  table_pattern?: string
+  config_version: number
+  tables: string[]
+  table_previews: BootstrapTablePreview[]
+  has_narrowing_risks: boolean
+  skipped_no_pk_tables?: string[]
+  fk_has_cycle?: boolean
+}
+
+export interface BootstrapOptions {
+  rule_id?: string
+  config_version?: number
+  tables?: string[]
+  allow_narrowing?: boolean
+}
+
+export interface WorkbenchQueryOptions {
+  after_pk?: string
+  limit?: number
+  pk?: string
+  q?: string
+  max_cell_len?: number
+  full?: boolean
 }
 
 export interface WorkbenchData {
@@ -120,6 +304,13 @@ export interface WorkbenchData {
   pk_col: string
   columns: string[]
   rows: Record<string, unknown>[]
+  owner_mode?: OwnerMode
+  row_owners?: Record<string, string>
+  has_more?: boolean
+  next_after_pk?: string
+  limit?: number
+  truncated_cols?: boolean
+  total_approx?: number
 }
 
 export interface ConflictItem {
@@ -146,6 +337,48 @@ export interface ConflictItem {
   resolved_at?: string
 }
 
+export interface HistoryGapRecord {
+  gap_id: string
+  node_id: string
+  kind: 'BINLOG_PURGED' | 'OUTBOX_FORCE_PRUNED' | string
+  peer_id?: string
+  expected_pos: string
+  actual_pos: string
+  affected_tables?: string[]
+  status: 'OPEN' | 'RESOLVED' | string
+  message: string
+  resolution_note?: string
+  history_complete?: boolean
+  detected_at: string
+  resolved_at?: string
+}
+
+export interface GapRecoveryJob {
+  source_capture_position?: string
+  table_applied_rows?: number
+  table_pending_rows?: number
+  job_id: string
+  gap_id: string
+  node_id: string
+  peer_id?: string
+  source_node_id: string
+  target_node_id: string
+  repair_mode: ReconcileRepairMode
+  tables: string[]
+  completed_tables?: string[]
+  current_table?: string
+  status: 'RUNNING' | 'PAUSED' | 'VERIFIED' | 'FAILED' | string
+  current_state_verified: boolean
+  history_complete: boolean
+  rows_repaired: number
+  rows_concurrent_skipped?: number
+  rows_tombstone_protected?: number
+  error?: string
+  started_at: string
+  updated_at: string
+  completed_at?: string
+}
+
 export interface AuditBucket {
   bucket_id: number
   row_count: number
@@ -165,6 +398,7 @@ export interface AuditReport {
   source_node_id: string
   target_node_id: string
   table_name: string
+  hash_version?: number
   checked_at: string
   consistent: boolean
   source_row_count: number
@@ -174,6 +408,175 @@ export interface AuditReport {
   extra_on_target: AuditRowDiff[]
   mismatched_rows: AuditRowDiff[]
   buckets: AuditBucket[]
+}
+
+export interface NodePublishStatus {
+  node_id: string
+  node_name?: string
+  status: 'applied' | 'failed' | 'offline' | 'pending' | string
+  active_version?: number
+  persisted_version?: number
+  config_digest?: string
+  activated_at?: string
+  error?: string
+}
+
+export interface ConfigPublishResult {
+  config_version: number
+  config_digest?: string
+  published_at: string
+  total_nodes: number
+  applied_nodes: number
+  persist_error?: string
+  failed_nodes: number
+  nodes: NodePublishStatus[]
+  propagate_errors?: Record<string, string>
+}
+
+export interface RuleImpactPreview {
+  config_version: number
+  catalog_node_id: string
+  draft: SyncRule
+  replaces_rule_id?: string
+  tables: { table_name: string; previous_rule_id?: string; next_rule_id?: string }[]
+  skipped_no_pk_tables?: string[]
+  possible_receiver_ids: string[]
+}
+
+export type RuleUpsertResponse = SyncRule & {
+  config_version?: number
+  publish?: ConfigPublishResult
+  propagate_errors?: Record<string, string>
+}
+
+export interface RuleDeleteResponse {
+  deleted: string
+  config_version?: number
+  publish?: ConfigPublishResult
+  propagate_errors?: Record<string, string>
+}
+
+export type ReconcileRepairMode = 'MERGE_KEEP_SOURCE' | 'MERGE_KEEP_TARGET' | 'SOURCE_WINS'
+
+export interface ReconcileRepairResult {
+  verified_count?: number
+  rows?: { event_id: string; node_id: string; pk_value: string; status: string; verified: boolean }[]
+  repair_id?: string
+  planned_count?: number
+  repaired_count: number
+  applied_count?: number
+  skipped_count?: number
+  concurrent_skipped_count?: number
+  tombstone_protected_count?: number
+  dlq_count?: number
+  to_target_count?: number
+  to_source_count?: number
+  deleted_count?: number
+  repair_mode?: ReconcileRepairMode
+  verified?: boolean
+  verify_status?: 'CONSISTENT' | 'DRIFT_REMAINING' | 'VERIFY_FAILED' | 'NOOP' | string
+  verify_error?: string
+  report: AuditReport
+}
+
+export interface WholeDBReconcileReport {
+  total_verified_rows?: number
+  repair_id?: string
+  source_node_id: string
+  target_node_id: string
+  repair_mode?: ReconcileRepairMode
+  consistent: boolean
+  verified?: boolean
+  verify_status?: 'CONSISTENT' | 'DRIFT_REMAINING' | 'VERIFY_FAILED' | 'NOOP' | string
+  verify_error?: string
+  total_tables: number
+  drifted_tables: number
+  total_matched_rows: number
+  total_planned_rows?: number
+  total_repaired_rows: number
+  total_applied_rows?: number
+  total_skipped_rows?: number
+  total_concurrent_skipped?: number
+  total_tombstone_protected?: number
+  total_dlq_rows?: number
+  total_to_target_rows?: number
+  total_to_source_rows?: number
+  total_deleted_rows?: number
+  reports: AuditReport[]
+  duration_ms: number
+}
+
+export interface ConflictQueryOptions {
+  status?: string
+  node_id?: string
+  q?: string
+  page?: number
+  page_size?: number
+}
+
+export interface NodeQueryStatus {
+  node_id: string
+  node_name?: string
+  status: 'ok' | 'offline' | 'timeout' | 'failed' | string
+  error?: string
+}
+
+export interface QueryCoverage {
+  scope: 'all' | 'single' | string
+  requested_nodes: number
+  queried_nodes: number
+  missing_nodes?: string[]
+  complete: boolean
+  count_scope: 'all_requested_nodes' | 'reachable_nodes_only' | 'no_reachable_nodes' | string
+  nodes: NodeQueryStatus[]
+}
+
+export interface ConflictPageResponse {
+  conflicts: ConflictItem[]
+  total: number
+  pending_total: number
+  page: number
+  page_size: number
+  has_more: boolean
+  coverage?: QueryCoverage
+}
+
+export interface DLQQueryOptions {
+  status?: string
+  node_id?: string
+  q?: string
+  page?: number
+  page_size?: number
+  include_payload?: boolean
+}
+
+export interface DLQPageResponse {
+  items: DLQItem[]
+  total: number
+  pending_total: number
+  page: number
+  page_size: number
+  has_more: boolean
+  coverage?: QueryCoverage
+}
+
+export interface EventQueryOptions {
+  node_id?: string
+  op?: string
+  q?: string
+  page?: number
+  page_size?: number
+  limit?: number
+  include_payload?: boolean
+}
+
+export interface EventPageResponse {
+  events: EventItem[]
+  total: number
+  page: number
+  page_size: number
+  has_more: boolean
+  coverage?: QueryCoverage
 }
 
 export interface EventItem {
@@ -191,6 +594,7 @@ export interface EventItem {
   hops?: string[]
   hlc: { physical_ms: number; logical: number; node_id: string }
   changed_cols?: string[]
+  before_data?: Record<string, unknown>
   after_data?: Record<string, unknown>
   created_at: string
 }
@@ -205,7 +609,7 @@ export interface DLQItem {
   retry_count: number
   status: string
   created_at: string
-  payload: Record<string, unknown>
+  payload?: Record<string, unknown>
 }
 
 declare global {
@@ -213,8 +617,60 @@ declare global {
     __TREESYNC_CONFIG__?: {
       apiBase?: string
       docsUrl?: string
+      onboardingDocsUrl?: string
+      implDocsUrl?: string
     }
   }
+}
+
+const TOKEN_STORAGE_KEY = 'treesync_console_token'
+
+let onUnauthorizedCb: (() => void) | null = null
+
+export function setOnUnauthorized(cb: (() => void) | null) {
+  onUnauthorizedCb = cb
+}
+
+export function getConsoleToken(): string {
+  if (typeof window === 'undefined') return ''
+  try {
+    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+export function setConsoleToken(token: string) {
+  if (typeof window === 'undefined') return
+  try {
+    const trimmed = token.trim()
+    if (trimmed) {
+      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed)
+    } else {
+      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY)
+    }
+  } catch {
+    // ignore storage errors in private browsing modes
+  }
+}
+
+export function clearConsoleToken() {
+  setConsoleToken('')
+}
+
+function sanitizeHref(raw: string | undefined, fallback: string): string {
+  const val = (raw || '').trim()
+  if (!val) return fallback
+  if (val.startsWith('/') && !val.startsWith('//')) return val
+  try {
+    const u = new URL(val)
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return val
+    }
+  } catch {
+    // fall through to safe default
+  }
+  return fallback
 }
 
 export function getApiBase(): string {
@@ -226,30 +682,107 @@ export function getApiBase(): string {
 
 export function getMetricsUrl(): string {
   const base = getApiBase()
-  return `${base}/metrics`
+  const tok = getConsoleToken()
+  const raw = tok ? `${base}/metrics?token=${encodeURIComponent(tok)}` : `${base}/metrics`
+  return sanitizeHref(raw, '/metrics')
 }
 
 export function getDocsUrl(): string {
   const runtimeDocs = typeof window !== 'undefined' ? window.__TREESYNC_CONFIG__?.docsUrl : undefined
-  return runtimeDocs || '/docs/index.html'
+  return sanitizeHref(runtimeDocs, '/docs/index.html')
+}
+
+export function getOnboardingDocsUrl(): string {
+  const runtimeOnboarding =
+    typeof window !== 'undefined' ? window.__TREESYNC_CONFIG__?.onboardingDocsUrl : undefined
+  if (runtimeOnboarding) return sanitizeHref(runtimeOnboarding, '/docs/onboarding.html')
+  const docs = getDocsUrl()
+  if (docs.endsWith('/index.html')) {
+    return sanitizeHref(docs.replace(/\/index\.html$/, '/onboarding.html'), '/docs/onboarding.html')
+  }
+  return '/docs/onboarding.html'
+}
+
+export function getImplDocsUrl(): string {
+  const runtimeImpl = typeof window !== 'undefined' ? window.__TREESYNC_CONFIG__?.implDocsUrl : undefined
+  if (runtimeImpl) return sanitizeHref(runtimeImpl, '/docs/implementation.html')
+  const docs = getDocsUrl()
+  if (docs.endsWith('/index.html')) {
+    return sanitizeHref(docs.replace(/\/index\.html$/, '/implementation.html'), '/docs/implementation.html')
+  }
+  return '/docs/implementation.html'
+}
+
+const inFlightGets = new Map<string, Promise<unknown>>()
+
+export class APIError extends Error {
+  constructor(public readonly status: number, message: string) {
+    super(message)
+    this.name = 'APIError'
+  }
 }
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase()
   const base = getApiBase()
-  const res = await fetch(`${base}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
-  })
-  const text = await res.text()
-  const data = text ? JSON.parse(text) : {}
-  if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`)
+  const token = getConsoleToken()
+  const dedupeKey = method === 'GET' ? `${base}${path}|${token}` : ''
+
+  if (dedupeKey) {
+    const pending = inFlightGets.get(dedupeKey)
+    if (pending) return pending as Promise<T>
   }
-  return data as T
+
+  const exec = (async (): Promise<T> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...((init?.headers as Record<string, string>) || {}),
+    }
+    if (token && !headers.Authorization) {
+      headers.Authorization = `Bearer ${token}`
+    }
+    const res = await fetch(`${base}${path}`, {
+      ...init,
+      headers,
+    })
+    const text = await res.text()
+    let data: Record<string, unknown> = {}
+    if (text) {
+      try {
+        data = JSON.parse(text)
+      } catch {
+        if (!res.ok) throw new APIError(res.status, `HTTP ${res.status}: ${text.slice(0, 120)}`)
+      }
+    }
+    if (res.status === 401 && onUnauthorizedCb) {
+      onUnauthorizedCb()
+    }
+    if (!res.ok) {
+      throw new APIError(res.status, String(data.error || `HTTP ${res.status}`))
+    }
+    return data as T
+  })()
+
+  if (dedupeKey) {
+    inFlightGets.set(dedupeKey, exec)
+    exec.finally(() => {
+      if (inFlightGets.get(dedupeKey) === exec) {
+        inFlightGets.delete(dedupeKey)
+      }
+    })
+  }
+  return exec
 }
 
 export const api = {
+  authStatus: () => req<AuthStatus>('/api/v1/auth/status'),
   overview: () => req<ClusterOverview>('/api/v1/cluster/overview'),
+  clusterRuntime: () => req<ClusterRuntimeInfo>('/api/v1/cluster/runtime'),
+  runGC: (node_id?: string) =>
+    req<{ node_id: string; report: SidecarPruneReport; cumulative: SidecarPruneReport }>('/api/v1/gc/run', {
+      method: 'POST',
+      body: JSON.stringify(node_id ? { node_id } : {}),
+    }),
   listNodes: () => req<{ version: number; nodes: TopologyNode[] }>('/api/v1/topology/nodes'),
   addNode: (node: Partial<TopologyNode>) =>
     req<TopologyNode>('/api/v1/topology/nodes', { method: 'POST', body: JSON.stringify(node) }),
@@ -261,32 +794,88 @@ export const api = {
   deleteNode: (id: string) =>
     req<{ deleted: string }>(`/api/v1/topology/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   toggleNode: (id: string, online: boolean) =>
-    req<{ node_id: string; online: boolean }>(`/api/v1/topology/nodes/${encodeURIComponent(id)}/toggle`, {
+    req<NodeToggleResult>(`/api/v1/topology/nodes/${encodeURIComponent(id)}/toggle`, {
       method: 'POST',
       body: JSON.stringify({ online }),
     }),
-  syncConfig: () =>
-    req<{ status: string; config_version: number; errors: Record<string, string> }>('/api/v1/topology/config/sync', {
+  probeNode: (id: string) =>
+    req<NodeProbeResult>(`/api/v1/topology/nodes/${encodeURIComponent(id)}/probe`, {
       method: 'POST',
     }),
+  syncConfig: () =>
+    req<{ status: string; config_version: number; errors: Record<string, string>; publish?: ConfigPublishResult }>(
+      '/api/v1/topology/config/sync',
+      { method: 'POST' },
+    ),
+  configPublishStatus: () => req<{ publish: ConfigPublishResult | null }>('/api/v1/topology/config/publish-status'),
   networkMatrix: () => req<{ nodes: TopologyNode[]; matrix: NetworkCell[] }>('/api/v1/topology/network-matrix'),
 
   listRules: () => req<{ version: number; rules: SyncRule[] }>('/api/v1/rules'),
-  upsertRule: (rule: SyncRule) =>
-    req<SyncRule>('/api/v1/rules', { method: 'POST', body: JSON.stringify(rule) }),
+  previewRule: (rule: SyncRule) =>
+    req<RuleImpactPreview>('/api/v1/rules/preview', { method: 'POST', body: JSON.stringify(rule) }),
+  upsertRule: (rule: SyncRule, expectedVersion?: number) => {
+    const query = expectedVersion === undefined ? '' : `?expected_config_version=${expectedVersion}`
+    return req<RuleUpsertResponse>(`/api/v1/rules${query}`, { method: 'POST', body: JSON.stringify(rule) })
+  },
   deleteRule: (id: string) =>
-    req<{ deleted: string }>(`/api/v1/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    req<RuleDeleteResponse>(`/api/v1/rules/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listTables: () => req<{ tables: TableMeta[] }>('/api/v1/tables'),
 
-  triggerSync: () => req<{ status: string; overview: ClusterOverview }>('/api/v1/sync/trigger', { method: 'POST' }),
+  triggerSync: () =>
+    req<{ status: string; errors?: Record<string, string>; overview: ClusterOverview }>('/api/v1/sync/trigger', {
+      method: 'POST',
+    }),
   triggerSnapshot: (table_name: string, source_node_id: string, target_node_id: string) =>
     req<{ applied_rows: number }>('/api/v1/sync/snapshot', {
       method: 'POST',
       body: JSON.stringify({ table_name, source_node_id, target_node_id }),
     }),
+  previewBootstrap: (
+    source_node_id: string,
+    target_node_id: string,
+    sync_ddl = true,
+    opts?: BootstrapOptions,
+  ) =>
+    req<WholeDBBootstrapPreview>('/api/v1/sync/bootstrap-preview', {
+      method: 'POST',
+      body: JSON.stringify({ source_node_id, target_node_id, sync_ddl, ...(opts || {}) }),
+    }),
+  bootstrapWholeDB: (
+    source_node_id: string,
+    target_node_id: string,
+    sync_ddl = true,
+    opts?: BootstrapOptions,
+  ) =>
+    req<WholeDBBootstrapReport>('/api/v1/sync/bootstrap-db', {
+      method: 'POST',
+      body: JSON.stringify({ source_node_id, target_node_id, sync_ddl, ...(opts || {}) }),
+    }),
+  discoverSchema: (node_id?: string) =>
+    req<{ reports: SchemaDiscoveryReport[] }>('/api/v1/schema/discover', {
+      method: 'POST',
+      body: JSON.stringify(node_id ? { node_id } : {}),
+    }),
 
-  workbenchQuery: (nodeId: string, table: string) =>
-    req<WorkbenchData>(`/api/v1/workbench/${encodeURIComponent(nodeId)}/tables/${encodeURIComponent(table)}/rows`),
+  workbenchQuery: (nodeId: string, table: string, opts?: WorkbenchQueryOptions) => {
+    const qs = new URLSearchParams()
+    if (opts?.after_pk) qs.set('after_pk', opts.after_pk)
+    if (opts?.limit && opts.limit > 0) qs.set('limit', String(opts.limit))
+    if (opts?.pk) qs.set('pk', opts.pk)
+    if (opts?.q) qs.set('q', opts.q)
+    if (opts?.full) qs.set('full', '1')
+    else if (typeof opts?.max_cell_len === 'number') qs.set('max_cell_len', String(opts.max_cell_len))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return req<WorkbenchData>(
+      `/api/v1/workbench/${encodeURIComponent(nodeId)}/tables/${encodeURIComponent(table)}/rows${suffix}`,
+    )
+  },
+  workbenchGetRow: async (nodeId: string, table: string, pk: string) => {
+    const qs = new URLSearchParams({ pk, limit: '1', full: '1' })
+    const res = await req<WorkbenchData>(
+      `/api/v1/workbench/${encodeURIComponent(nodeId)}/tables/${encodeURIComponent(table)}/rows?${qs.toString()}`,
+    )
+    return res.rows?.[0] ?? null
+  },
   workbenchUpsert: (nodeId: string, table: string, row: Record<string, unknown>, sync = true) =>
     req<{ status: string }>(
       `/api/v1/workbench/${encodeURIComponent(nodeId)}/tables/${encodeURIComponent(table)}/rows?sync=${sync}`,
@@ -307,9 +896,36 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ target_node_id, table_name }),
     }),
+  assignRowOwner: (payload: {
+    node_id?: string
+    table_name: string
+    pk_value: string
+    owner_node_id: string
+    sync?: boolean
+  }) =>
+    req<{
+      status: string
+      node_id: string
+      table_name: string
+      pk_value: string
+      owner_node_id: string
+      event_id: string
+    }>('/api/v1/ownership/assign', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
-  listConflicts: (status = 'ALL') =>
-    req<{ conflicts: ConflictItem[] }>(`/api/v1/conflicts?status=${encodeURIComponent(status)}`),
+  listConflicts: (opts?: string | ConflictQueryOptions) => {
+    const o: ConflictQueryOptions = typeof opts === 'string' ? { status: opts } : opts || {}
+    const qs = new URLSearchParams()
+    if (o.status) qs.set('status', o.status)
+    if (o.node_id && o.node_id !== 'ALL') qs.set('node_id', o.node_id)
+    if (o.q && o.q.trim()) qs.set('q', o.q.trim())
+    if (o.page && o.page > 0) qs.set('page', String(o.page))
+    if (o.page_size && o.page_size > 0) qs.set('page_size', String(o.page_size))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return req<ConflictPageResponse>(`/api/v1/conflicts${suffix}`)
+  },
   resolveConflict: (
     nodeId: string,
     conflictId: string,
@@ -326,15 +942,71 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ source_node_id, target_node_id, table_name }),
     }),
-  reconcileRepair: (source_node_id: string, target_node_id: string, table_name: string) =>
-    req<{ repaired_count: number; report: AuditReport }>('/api/v1/reconcile/repair', {
+  reconcileRepair: (
+    source_node_id: string,
+    target_node_id: string,
+    table_name: string,
+    repair_mode: ReconcileRepairMode = 'MERGE_KEEP_SOURCE',
+    repair_id?: string,
+  ) =>
+    req<ReconcileRepairResult>('/api/v1/reconcile/repair', {
       method: 'POST',
-      body: JSON.stringify({ source_node_id, target_node_id, table_name }),
+      body: JSON.stringify({ source_node_id, target_node_id, table_name, repair_mode, ...(repair_id ? { repair_id } : {}) }),
+    }),
+  reconcileCompareDB: (source_node_id: string, target_node_id: string) =>
+    req<WholeDBReconcileReport>('/api/v1/reconcile/compare-db', {
+      method: 'POST',
+      body: JSON.stringify({ source_node_id, target_node_id }),
+    }),
+  reconcileRepairDB: (
+    source_node_id: string,
+    target_node_id: string,
+    repair_mode: ReconcileRepairMode = 'MERGE_KEEP_SOURCE',
+    repair_id?: string,
+  ) =>
+    req<WholeDBReconcileReport>('/api/v1/reconcile/repair-db', {
+      method: 'POST',
+      body: JSON.stringify({ source_node_id, target_node_id, repair_mode, ...(repair_id ? { repair_id } : {}) }),
     }),
 
-  listEvents: (nodeId = 'ALL', limit = 80) =>
-    req<{ events: EventItem[] }>(`/api/v1/events?node_id=${encodeURIComponent(nodeId)}&limit=${limit}`),
-  listDLQ: (status = 'ALL') => req<{ items: DLQItem[] }>(`/api/v1/dlq?status=${encodeURIComponent(status)}`),
+  listEvents: (opts?: string | EventQueryOptions, legacyLimit?: number) => {
+    const o: EventQueryOptions =
+      typeof opts === 'string' ? { node_id: opts, limit: legacyLimit } : opts || {}
+    const qs = new URLSearchParams()
+    if (o.node_id && o.node_id !== 'ALL') qs.set('node_id', o.node_id)
+    if (o.op && o.op !== 'ALL') qs.set('op', o.op)
+    if (o.q && o.q.trim()) qs.set('q', o.q.trim())
+    if (o.page && o.page > 0) qs.set('page', String(o.page))
+    if (o.page_size && o.page_size > 0) qs.set('page_size', String(o.page_size))
+    else if (o.limit && o.limit > 0) qs.set('limit', String(o.limit))
+    if (o.include_payload === false) qs.set('include_payload', '0')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return req<EventPageResponse>(`/api/v1/events${suffix}`)
+  },
+  getEventDetail: (nodeId: string, eventId: string) =>
+    req<{ event: EventItem }>(
+      `/api/v1/events/${encodeURIComponent(nodeId)}/${encodeURIComponent(eventId)}`,
+    ),
+  listDLQ: (opts?: string | DLQQueryOptions) => {
+    const o: DLQQueryOptions = typeof opts === 'string' ? { status: opts } : opts || {}
+    const qs = new URLSearchParams()
+    if (o.status) qs.set('status', o.status)
+    if (o.node_id && o.node_id !== 'ALL') qs.set('node_id', o.node_id)
+    if (o.q && o.q.trim()) qs.set('q', o.q.trim())
+    if (o.page && o.page > 0) qs.set('page', String(o.page))
+    if (o.page_size && o.page_size > 0) qs.set('page_size', String(o.page_size))
+    if (o.include_payload === false) qs.set('include_payload', '0')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return req<DLQPageResponse>(`/api/v1/dlq${suffix}`)
+  },
+  getDLQDetail: (nodeId: string, dlqId: string) =>
+    req<{ item: DLQItem }>(
+      `/api/v1/dlq/${encodeURIComponent(nodeId)}/${encodeURIComponent(dlqId)}`,
+    ),
+  retryAllDLQ: () =>
+    req<{ total_pending: number; retried: number; errors?: string[] }>('/api/v1/dlq/retry-all', {
+      method: 'POST',
+    }),
   retryDLQ: (nodeId: string, dlqId: string) =>
     req<{ status: string }>(`/api/v1/dlq/${encodeURIComponent(nodeId)}/${encodeURIComponent(dlqId)}/retry`, {
       method: 'POST',
@@ -343,4 +1015,29 @@ export const api = {
     req<{ status: string }>(`/api/v1/dlq/${encodeURIComponent(nodeId)}/${encodeURIComponent(dlqId)}/dismiss`, {
       method: 'POST',
     }),
+  listHistoryGaps: (nodeId?: string) => {
+    const qs = nodeId && nodeId !== 'ALL' ? `?node_id=${encodeURIComponent(nodeId)}` : ''
+    return req<{ gaps: HistoryGapRecord[]; open_count: number }>(`/api/v1/cluster/gaps${qs}`)
+  },
+  listGapRecoveryJobs: () => req<{ jobs: GapRecoveryJob[] }>('/api/v1/cluster/gaps/jobs'),
+  rebuildHistoryGap: (
+    nodeId: string,
+    gapId: string,
+    opts?: {
+      source_node_id?: string
+      target_node_id?: string
+      repair_mode?: ReconcileRepairMode
+      max_tables_per_run?: number
+      max_pages_per_run?: number
+    },
+  ) =>
+    req<{ job: GapRecoveryJob; error?: string }>(
+      `/api/v1/cluster/gaps/${encodeURIComponent(nodeId)}/${encodeURIComponent(gapId)}/rebuild`,
+      { method: 'POST', body: JSON.stringify(opts || {}) },
+    ),
+  resolveHistoryGap: (nodeId: string, gapId: string, note?: string) =>
+    req<{ resolved: boolean; node_id: string; gap_id: string }>(
+      `/api/v1/cluster/gaps/${encodeURIComponent(nodeId)}/${encodeURIComponent(gapId)}/resolve`,
+      { method: 'POST', ...(note ? { body: JSON.stringify({ note }) } : {}) },
+    ),
 }

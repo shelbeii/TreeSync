@@ -6,4 +6,6 @@
 window.__TREESYNC_CONFIG__ = {
   apiBase: '',
   docsUrl: '/docs/index.html',
+  onboardingDocsUrl: '/docs/onboarding.html',
+  implDocsUrl: '/docs/implementation.html',
 }
