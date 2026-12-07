@@ -19,16 +19,26 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// SQLiteAdapter implements DBAdapter using pure-Go modernc.org/sqlite (zero CGO).
-type SQLiteAdapter struct {
-	db *sql.DB
-	mu sync.Mutex // Serializes writes and session-guarded transactions cleanly for SQLite
+func init() {
+	factory := func(opts AdapterOptions) (DBAdapter, error) {
+		return NewSQLiteAdapter(opts.DSN)
+	}
+	RegisterDriver("sqlite", factory)
+	RegisterDriver("sqlite3", factory)
 }
 
-// NewSQLiteAdapter opens a SQLite database configured for concurrent WAL access.
+// SQLiteAdapter implements DBAdapter using pure-Go modernc.org/sqlite (zero CGO).
+type SQLiteAdapter struct {
+	db          *sql.DB
+	mu          sync.Mutex // Serializes writes and session-guarded transactions cleanly for SQLite
+	pkTypeCache map[string]map[string]LogicalType
+}
+
+// NewSQLiteAdapter opens a SQLite database configured for concurrent WAL access and incremental space reclamation.
 func NewSQLiteAdapter(dsn string) (*SQLiteAdapter, error) {
 	if !strings.Contains(dsn, "?") {
-		dsn += "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+		// auto_vacuum(INCREMENTAL) MUST precede journal_mode(WAL) so freshly created DBs initialize page 1 in incremental mode.
+		dsn += "?_pragma=auto_vacuum(INCREMENTAL)&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -44,6 +54,9 @@ func NewSQLiteAdapter(dsn string) (*SQLiteAdapter, error) {
 
 func (a *SQLiteAdapter) DriverName() string { return "sqlite" }
 func (a *SQLiteAdapter) Close() error       { return a.db.Close() }
+
+// DBStats exposes live Go database/sql connection pool telemetry for Prometheus observability.
+func (a *SQLiteAdapter) DBStats() sql.DBStats { return a.db.Stats() }
 
 func (a *SQLiteAdapter) InitSystemTables(ctx context.Context) error {
 	a.mu.Lock()
@@ -89,6 +102,7 @@ func (a *SQLiteAdapter) InitSystemTables(ctx context.Context) error {
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_sync_outbox_table ON _sync_outbox(table_name);`,
+		`CREATE INDEX IF NOT EXISTS idx_sync_outbox_created ON _sync_outbox(created_at);`,
 		`CREATE TABLE IF NOT EXISTS _sync_applied_events (
 			event_id TEXT PRIMARY KEY,
 			table_name TEXT NOT NULL,
@@ -98,6 +112,7 @@ func (a *SQLiteAdapter) InitSystemTables(ctx context.Context) error {
 			status TEXT NOT NULL DEFAULT 'APPLIED',
 			applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
+		`CREATE INDEX IF NOT EXISTS idx_sync_applied_at ON _sync_applied_events(applied_at);`,
 		`CREATE TABLE IF NOT EXISTS _sync_row_meta (
 			table_name TEXT NOT NULL,
 			pk_value TEXT NOT NULL,
@@ -106,9 +121,11 @@ func (a *SQLiteAdapter) InitSystemTables(ctx context.Context) error {
 			last_origin_level INTEGER NOT NULL DEFAULT 0,
 			last_event_id TEXT NOT NULL,
 			col_stamps_json TEXT DEFAULT '{}',
+			owner_node_id TEXT NOT NULL DEFAULT '',
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			PRIMARY KEY (table_name, pk_value)
 		);`,
+		`CREATE INDEX IF NOT EXISTS idx_sync_row_meta_updated ON _sync_row_meta(updated_at);`,
 		`CREATE TABLE IF NOT EXISTS _sync_checkpoints (
 			peer_node_id TEXT NOT NULL,
 			direction TEXT NOT NULL,
@@ -138,6 +155,7 @@ func (a *SQLiteAdapter) InitSystemTables(ctx context.Context) error {
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			resolved_at DATETIME
 		);`,
+		`CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status_time ON _sync_conflicts(status, resolved_at, created_at);`,
 		`CREATE TABLE IF NOT EXISTS _sync_dlq (
 			dlq_id TEXT PRIMARY KEY,
 			event_id TEXT NOT NULL,
@@ -149,10 +167,23 @@ func (a *SQLiteAdapter) InitSystemTables(ctx context.Context) error {
 			status TEXT NOT NULL DEFAULT 'PENDING',
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
+		`CREATE INDEX IF NOT EXISTS idx_sync_dlq_status_time ON _sync_dlq(status, created_at);`,
 		`CREATE TABLE IF NOT EXISTS _sync_config_store (
 			config_key TEXT PRIMARY KEY,
 			version INTEGER NOT NULL DEFAULT 0,
 			payload_json TEXT NOT NULL,
+			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS _sync_schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS _sync_leader_lease (
+			lease_key TEXT PRIMARY KEY,
+			holder_id TEXT NOT NULL DEFAULT '',
+			fencing_term INTEGER NOT NULL DEFAULT 0,
+			expires_at_ms INTEGER NOT NULL DEFAULT 0,
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
 	}
@@ -162,13 +193,82 @@ func (a *SQLiteAdapter) InitSystemTables(ctx context.Context) error {
 			return fmt.Errorf("init sqlite system table: %w", err)
 		}
 	}
+	if err := a.runSQLiteMigrationsLocked(ctx); err != nil {
+		return fmt.Errorf("run sqlite sidecar migrations: %w", err)
+	}
+	return nil
+}
+
+func (a *SQLiteAdapter) runSQLiteMigrationsLocked(ctx context.Context) error {
+	var applied int
+	// Migration 1: Add indexed is_deleted column on _sync_row_meta to replace full-table LIKE tombstone GC!
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM _sync_schema_migrations WHERE version = 1`).Scan(&applied); err == nil && applied == 0 {
+		// Check if is_deleted column already exists
+		rows, err := a.db.QueryContext(ctx, `PRAGMA table_info("_sync_row_meta")`)
+		if err != nil {
+			return err
+		}
+		hasCol := false
+		for rows.Next() {
+			var cid, notnull, pk int
+			var name, ctype string
+			var dflt sql.NullString
+			if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr == nil && name == "is_deleted" {
+				hasCol = true
+			}
+		}
+		rows.Close()
+		if !hasCol {
+			if _, err := a.db.ExecContext(ctx, `ALTER TABLE _sync_row_meta ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return err
+			}
+		}
+		if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_sync_row_meta_deleted_updated ON _sync_row_meta(is_deleted, updated_at)`); err != nil {
+			return err
+		}
+		tombPattern := `%"` + conflict.DeletedMetaSentinel + `"%`
+		_, _ = a.db.ExecContext(ctx, `UPDATE _sync_row_meta SET is_deleted = 1 WHERE col_stamps_json LIKE ?`, tombPattern)
+		if _, err := a.db.ExecContext(ctx, `INSERT OR IGNORE INTO _sync_schema_migrations(version, name) VALUES (1, 'row_meta_is_deleted_index')`); err != nil {
+			return err
+		}
+	}
+	// Migration 2: Add indexed owner_node_id column on _sync_row_meta for zero-intrusion TreeSync-managed row ownership.
+	applied = 0
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM _sync_schema_migrations WHERE version = 2`).Scan(&applied); err == nil && applied == 0 {
+		rows, err := a.db.QueryContext(ctx, `PRAGMA table_info("_sync_row_meta")`)
+		if err != nil {
+			return err
+		}
+		hasOwner := false
+		for rows.Next() {
+			var cid, notnull, pk int
+			var name, ctype string
+			var dflt sql.NullString
+			if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr == nil && name == "owner_node_id" {
+				hasOwner = true
+			}
+		}
+		rows.Close()
+		if !hasOwner {
+			if _, err := a.db.ExecContext(ctx, `ALTER TABLE _sync_row_meta ADD COLUMN owner_node_id TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+		if _, err := a.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_sync_row_meta_owner ON _sync_row_meta(table_name, owner_node_id)`); err != nil {
+			return err
+		}
+		if _, err := a.db.ExecContext(ctx, `INSERT OR IGNORE INTO _sync_schema_migrations(version, name) VALUES (2, 'row_meta_owner_node_id')`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 func (a *SQLiteAdapter) ExecDDL(ctx context.Context, ddl string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, ddl)
+	_, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", ddl)
+	a.pkTypeCache = nil
 	return err
 }
 
@@ -176,7 +276,7 @@ func (a *SQLiteAdapter) ListTables(ctx context.Context) ([]string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	rows, err := a.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '_sync_%' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	rows, err := a.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE '\_sync\_%' ESCAPE '\' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -221,11 +321,43 @@ func (a *SQLiteAdapter) getTableColumnsLocked(ctx context.Context, tableName str
 	return cols, rows.Err()
 }
 
+func sqlitePKExpr(prefix string, pkCols []string) string {
+	ref := func(c string) string {
+		if prefix != "" {
+			return fmt.Sprintf(`CAST(%s."%s" AS TEXT)`, prefix, c)
+		}
+		return fmt.Sprintf(`CAST("%s" AS TEXT)`, c)
+	}
+	if len(pkCols) == 1 {
+		return ref(pkCols[0])
+	}
+	parts := make([]string, len(pkCols))
+	for i, c := range pkCols {
+		parts[i] = ref(c)
+	}
+	return strings.Join(parts, fmt.Sprintf(" || '%s' || ", CompositePKSep))
+}
+
+func sqlitePKWhere(pkCols []string, pkVal string) (string, []any, error) {
+	vals, err := SplitPKValue(pkVal, pkCols)
+	if err != nil {
+		return "", nil, err
+	}
+	conds := make([]string, len(pkCols))
+	args := make([]any, len(pkCols))
+	for i, c := range pkCols {
+		conds[i] = fmt.Sprintf(`CAST("%s" AS TEXT) = ?`, c)
+		args[i] = vals[i]
+	}
+	return strings.Join(conds, " AND "), args, nil
+}
+
 func (a *SQLiteAdapter) EnsureTriggers(ctx context.Context, rule *rules.SyncRule) error {
 	if err := ValidateIdentifier(rule.TableName); err != nil {
 		return err
 	}
-	if err := ValidateIdentifier(rule.PrimaryKey); err != nil {
+	pkCols, err := ParsePrimaryKeys(rule.PrimaryKey)
+	if err != nil {
 		return err
 	}
 	a.mu.Lock()
@@ -249,38 +381,102 @@ func (a *SQLiteAdapter) EnsureTriggers(ctx context.Context, rule *rules.SyncRule
 
 	newExpr := buildJSONExpr("NEW")
 	oldExpr := buildJSONExpr("OLD")
+	newPKExpr := sqlitePKExpr("NEW", pkCols)
+	oldPKExpr := sqlitePKExpr("OLD", pkCols)
 	tbl := rule.TableName
-	pk := rule.PrimaryKey
 
-	ddls := []string{
-		fmt.Sprintf(`DROP TRIGGER IF EXISTS _sync_trg_%s_ai`, tbl),
-		fmt.Sprintf(`DROP TRIGGER IF EXISTS _sync_trg_%s_au`, tbl),
-		fmt.Sprintf(`DROP TRIGGER IF EXISTS _sync_trg_%s_ad`, tbl),
-		fmt.Sprintf(`CREATE TRIGGER _sync_trg_%s_ai AFTER INSERT ON "%s"
+	type sqliteTriggerSpec struct {
+		name string
+		sql  string
+	}
+	specs := []sqliteTriggerSpec{
+		{
+			name: fmt.Sprintf(`_sync_trg_%s_ai`, tbl),
+			sql: fmt.Sprintf(`CREATE TRIGGER _sync_trg_%s_ai AFTER INSERT ON "%s"
 			WHEN (SELECT applying FROM _sync_session_guard WHERE id = 1) = 0
 			BEGIN
 				INSERT INTO _sync_raw_capture(table_name, op, pk_value, before_json, after_json)
-				VALUES ('%s', 'INSERT', CAST(NEW."%s" AS TEXT), '', %s);
-			END;`, tbl, tbl, tbl, pk, newExpr),
-		fmt.Sprintf(`CREATE TRIGGER _sync_trg_%s_au AFTER UPDATE ON "%s"
+				VALUES ('%s', 'INSERT', %s, '', %s);
+			END`, tbl, tbl, tbl, newPKExpr, newExpr),
+		},
+		{
+			name: fmt.Sprintf(`_sync_trg_%s_au`, tbl),
+			sql: fmt.Sprintf(`CREATE TRIGGER _sync_trg_%s_au AFTER UPDATE ON "%s"
 			WHEN (SELECT applying FROM _sync_session_guard WHERE id = 1) = 0
 			BEGIN
 				INSERT INTO _sync_raw_capture(table_name, op, pk_value, before_json, after_json)
-				VALUES ('%s', 'UPDATE', CAST(NEW."%s" AS TEXT), %s, %s);
-			END;`, tbl, tbl, tbl, pk, oldExpr, newExpr),
-		fmt.Sprintf(`CREATE TRIGGER _sync_trg_%s_ad AFTER DELETE ON "%s"
+				VALUES ('%s', 'UPDATE', %s, %s, %s);
+			END`, tbl, tbl, tbl, newPKExpr, oldExpr, newExpr),
+		},
+		{
+			name: fmt.Sprintf(`_sync_trg_%s_ad`, tbl),
+			sql: fmt.Sprintf(`CREATE TRIGGER _sync_trg_%s_ad AFTER DELETE ON "%s"
 			WHEN (SELECT applying FROM _sync_session_guard WHERE id = 1) = 0
 			BEGIN
 				INSERT INTO _sync_raw_capture(table_name, op, pk_value, before_json, after_json)
-				VALUES ('%s', 'DELETE', CAST(OLD."%s" AS TEXT), %s, '');
-			END;`, tbl, tbl, tbl, pk, oldExpr),
+				VALUES ('%s', 'DELETE', %s, %s, '');
+			END`, tbl, tbl, tbl, oldPKExpr, oldExpr),
+		},
 	}
 
-	for _, ddl := range ddls {
-		if _, err := a.db.ExecContext(ctx, ddl); err != nil {
+	// Inspect live sqlite_master trigger definitions: skip recreating triggers whose definition is unchanged.
+	installed := make(map[string]string, 3)
+	rows, qErr := a.db.QueryContext(ctx, `
+		SELECT name, COALESCE(sql, '')
+		FROM sqlite_master
+		WHERE type = 'trigger' AND tbl_name = ? AND name IN (?, ?, ?)`,
+		tbl, specs[0].name, specs[1].name, specs[2].name)
+	if qErr != nil {
+		return fmt.Errorf("inspect sqlite triggers on %s: %w", tbl, qErr)
+	}
+	for rows.Next() {
+		var name, sqlText string
+		if sErr := rows.Scan(&name, &sqlText); sErr != nil {
+			rows.Close()
+			return fmt.Errorf("scan sqlite triggers on %s: %w", tbl, sErr)
+		}
+		installed[name] = sqlText
+	}
+	if rErr := rows.Err(); rErr != nil {
+		rows.Close()
+		return fmt.Errorf("iterate sqlite triggers on %s: %w", tbl, rErr)
+	}
+	rows.Close()
+
+	var toReplace []sqliteTriggerSpec
+	for _, sp := range specs {
+		existingSQL, ok := installed[sp.name]
+		if ok && normalizeTriggerSQL(strings.TrimSuffix(strings.TrimSpace(existingSQL), ";")) == normalizeTriggerSQL(sp.sql) {
+			continue
+		}
+		toReplace = append(toReplace, sp)
+	}
+	if len(toReplace) == 0 {
+		return nil
+	}
+
+	// Replace changed triggers atomically inside a single SQLite transaction so any failure rolls back cleanly.
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin sqlite trigger tx on %s: %w", tbl, err)
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	for _, sp := range toReplace {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TRIGGER IF EXISTS "%s"`, sp.name)); err != nil {
+			return fmt.Errorf("drop sqlite trigger %s on %s: %w", sp.name, tbl, err)
+		}
+		if _, err := tx.ExecContext(ctx, sp.sql+";"); err != nil {
 			return fmt.Errorf("ensure trigger on %s: %w", tbl, err)
 		}
 	}
+	if err := commitLeaderWrite(ctx, tx, "_sync_leader_lease", "sqlite"); err != nil {
+		return fmt.Errorf("commit sqlite trigger tx on %s: %w", tbl, err)
+	}
+	tx = nil
 	return nil
 }
 
@@ -291,7 +487,7 @@ func (a *SQLiteAdapter) DropTriggers(ctx context.Context, tableName string) erro
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, suffix := range []string{"ai", "au", "ad"} {
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`DROP TRIGGER IF EXISTS _sync_trg_%s_%s`, tableName, suffix)); err != nil {
+		if _, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", fmt.Sprintf(`DROP TRIGGER IF EXISTS _sync_trg_%s_%s`, tableName, suffix)); err != nil {
 			return err
 		}
 	}
@@ -335,7 +531,7 @@ func (a *SQLiteAdapter) FetchRawChanges(ctx context.Context, afterID int64, limi
 func (a *SQLiteAdapter) DeleteRawChangesUpTo(ctx context.Context, maxID int64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, `DELETE FROM _sync_raw_capture WHERE raw_id <= ?`, maxID)
+	_, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `DELETE FROM _sync_raw_capture WHERE raw_id <= ?`, maxID)
 	return err
 }
 
@@ -344,13 +540,14 @@ func scanDynamicRows(rows *sql.Rows) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Reuse scan buffers across all rows in the result set (eliminates 2 slice allocations per row).
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
 	var result []map[string]any
 	for rows.Next() {
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
 		if err := rows.Scan(ptrs...); err != nil {
 			return nil, err
 		}
@@ -361,7 +558,11 @@ func scanDynamicRows(rows *sql.Rows) ([]map[string]any, error) {
 			case []byte:
 				m[c] = string(x)
 			case time.Time:
-				m[c] = x.Format("2006-01-02 15:04:05")
+				if x.Nanosecond() != 0 {
+					m[c] = strings.TrimRight(x.Format("2006-01-02 15:04:05.000000"), "0")
+				} else {
+					m[c] = x.Format("2006-01-02 15:04:05")
+				}
 			default:
 				m[c] = v
 			}
@@ -371,29 +572,51 @@ func scanDynamicRows(rows *sql.Rows) ([]map[string]any, error) {
 	return result, rows.Err()
 }
 
+var _ TablePageQueryAdapter = (*SQLiteAdapter)(nil)
+
+func quoteSQLiteIdent(c string) string { return `"` + c + `"` }
+func sqlitePlaceholder(_ int) string   { return "?" }
+
 func (a *SQLiteAdapter) QueryRows(ctx context.Context, tableName string, pkCol string, afterPK string, limit int) ([]map[string]any, error) {
 	if err := ValidateIdentifier(tableName); err != nil {
 		return nil, err
 	}
-	if err := ValidateIdentifier(pkCol); err != nil {
+	pkCols, err := ParsePrimaryKeys(pkCol)
+	if err != nil {
 		return nil, err
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
 	if limit <= 0 {
 		limit = 500
 	}
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	var colTypes map[string]LogicalType
 	if afterPK != "" {
-		rows, err = a.db.QueryContext(ctx,
-			fmt.Sprintf(`SELECT * FROM "%s" WHERE CAST("%s" AS TEXT) > ? ORDER BY CAST("%s" AS TEXT) ASC LIMIT ?`, tableName, pkCol, pkCol),
-			afterPK, limit)
+		// Resolve schema BEFORE acquiring a.mu to avoid re-entrant lock on SQLiteAdapter.
+		colTypes = resolvePKColumnTypes(ctx, a, tableName)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	orderBy := BuildNativePKOrderClause(quoteSQLiteIdent, pkCols)
+	var rows *sql.Rows
+	if afterPK != "" {
+		if vals, splitErr := SplitPKValue(afterPK, pkCols); splitErr == nil {
+			if coerced, ok := CoercePKValues(pkCols, vals, colTypes); ok {
+				where := BuildNativePKCursorWhere(quoteSQLiteIdent, sqlitePlaceholder, pkCols, 1)
+				args := append(coerced, limit)
+				rows, err = a.db.QueryContext(ctx,
+					fmt.Sprintf(`SELECT * FROM "%s" WHERE %s ORDER BY %s LIMIT ?`, tableName, where, orderBy),
+					args...)
+			}
+		}
+		if rows == nil && err == nil {
+			pkExpr := sqlitePKExpr("", pkCols)
+			rows, err = a.db.QueryContext(ctx,
+				fmt.Sprintf(`SELECT * FROM "%s" WHERE %s > ? ORDER BY %s ASC LIMIT ?`, tableName, pkExpr, pkExpr),
+				afterPK, limit)
+		}
 	} else {
 		rows, err = a.db.QueryContext(ctx,
-			fmt.Sprintf(`SELECT * FROM "%s" ORDER BY CAST("%s" AS TEXT) ASC LIMIT ?`, tableName, pkCol),
+			fmt.Sprintf(`SELECT * FROM "%s" ORDER BY %s LIMIT ?`, tableName, orderBy),
 			limit)
 	}
 	if err != nil {
@@ -403,16 +626,134 @@ func (a *SQLiteAdapter) QueryRows(ctx context.Context, tableName string, pkCol s
 	return scanDynamicRows(rows)
 }
 
+func (a *SQLiteAdapter) QueryTablePage(ctx context.Context, q TablePageQuery) (*TablePageResult, error) {
+	if err := ValidateIdentifier(q.TableName); err != nil {
+		return nil, err
+	}
+	pkCols, err := ParsePrimaryKeys(q.PKCol)
+	if err != nil {
+		return nil, err
+	}
+	limit := NormalizePageLimit(q.Limit)
+
+	// Resolve schema/columns before taking a.mu to avoid re-entrant locking.
+	var colTypes map[string]LogicalType
+	if q.PKExact != "" || q.AfterPK != "" {
+		colTypes = resolvePKColumnTypes(ctx, a, q.TableName)
+	}
+	cols := q.Columns
+	if q.Search != "" && len(cols) == 0 {
+		cols, _ = a.GetTableColumns(ctx, q.TableName)
+	}
+
+	// 1. Exact primary-key lookup: O(log N) native PK index seek!
+	if q.PKExact != "" {
+		vals, splitErr := SplitPKValue(q.PKExact, pkCols)
+		if splitErr != nil {
+			return &TablePageResult{Rows: []map[string]any{}, Limit: limit}, nil
+		}
+		coerced, ok := CoercePKValues(pkCols, vals, colTypes)
+		if !ok {
+			return &TablePageResult{Rows: []map[string]any{}, Limit: limit}, nil
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		where := BuildNativePKEqualWhere(quoteSQLiteIdent, sqlitePlaceholder, pkCols, 1)
+		rows, qErr := a.db.QueryContext(ctx,
+			fmt.Sprintf(`SELECT * FROM "%s" WHERE %s LIMIT 1`, q.TableName, where),
+			coerced...)
+		if qErr != nil {
+			return nil, qErr
+		}
+		defer rows.Close()
+		list, scanErr := scanDynamicRows(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if list == nil {
+			list = []map[string]any{}
+		}
+		return &TablePageResult{Rows: list, HasMore: false, Limit: limit}, nil
+	}
+
+	// 2. Server-side keyword search with strict query timeout and PK-ordered pagination.
+	if q.Search != "" {
+		searchCtx := ctx
+		var cancel context.CancelFunc
+		if dl, hasDL := ctx.Deadline(); !hasDL || time.Until(dl) > WorkbenchSearchTimeout {
+			searchCtx, cancel = context.WithTimeout(ctx, WorkbenchSearchTimeout)
+			defer cancel()
+		}
+		searchSQL, searchArgs := BuildSearchWhereClause("sqlite", cols, 1, q.Search)
+		if searchSQL == "" {
+			return &TablePageResult{Rows: []map[string]any{}, Limit: limit}, nil
+		}
+		var whereParts []string
+		var args []any
+		if q.AfterPK != "" {
+			if vals, splitErr := SplitPKValue(q.AfterPK, pkCols); splitErr == nil {
+				if coerced, ok := CoercePKValues(pkCols, vals, colTypes); ok {
+					whereParts = append(whereParts, BuildNativePKCursorWhere(quoteSQLiteIdent, sqlitePlaceholder, pkCols, 1))
+					args = append(args, coerced...)
+				}
+			}
+		}
+		whereParts = append(whereParts, searchSQL)
+		args = append(args, searchArgs...)
+		args = append(args, limit+1)
+		orderBy := BuildNativePKOrderClause(quoteSQLiteIdent, pkCols)
+
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		rows, qErr := a.db.QueryContext(searchCtx,
+			fmt.Sprintf(`SELECT * FROM "%s" WHERE %s ORDER BY %s LIMIT ?`, q.TableName, strings.Join(whereParts, " AND "), orderBy),
+			args...)
+		if qErr != nil {
+			return nil, qErr
+		}
+		defer rows.Close()
+		list, scanErr := scanDynamicRows(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		pageRows, hasMore, nextCursor := slicePageRows(list, pkCols, limit)
+		return &TablePageResult{
+			Rows:        pageRows,
+			HasMore:     hasMore,
+			NextAfterPK: nextCursor,
+			Limit:       limit,
+		}, nil
+	}
+
+	// 3. Normal keyset-paginated browse using native PK index order.
+	list, err := a.QueryRows(ctx, q.TableName, q.PKCol, q.AfterPK, limit+1)
+	if err != nil {
+		return nil, err
+	}
+	pageRows, hasMore, nextCursor := slicePageRows(list, pkCols, limit)
+	return &TablePageResult{
+		Rows:        pageRows,
+		HasMore:     hasMore,
+		NextAfterPK: nextCursor,
+		Limit:       limit,
+	}, nil
+}
+
 func (a *SQLiteAdapter) GetRowByPK(ctx context.Context, tableName string, pkCol string, pkVal string) (map[string]any, error) {
 	if err := ValidateIdentifier(tableName); err != nil {
 		return nil, err
 	}
-	if err := ValidateIdentifier(pkCol); err != nil {
+	pkCols, err := ParsePrimaryKeys(pkCol)
+	if err != nil {
+		return nil, err
+	}
+	where, args, err := sqlitePKWhere(pkCols, pkVal)
+	if err != nil {
 		return nil, err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`SELECT * FROM "%s" WHERE CAST("%s" AS TEXT) = ? LIMIT 1`, tableName, pkCol), pkVal)
+	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`SELECT * FROM "%s" WHERE %s LIMIT 1`, tableName, where), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -428,24 +769,31 @@ func (a *SQLiteAdapter) DirectUpsertRow(ctx context.Context, tableName string, p
 	if err := ValidateIdentifier(tableName); err != nil {
 		return err
 	}
-	if err := ValidateIdentifier(pkCol); err != nil {
+	if _, err := ParsePrimaryKeys(pkCol); err != nil {
 		return err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.upsertRowExec(ctx, a.db, tableName, pkCol, row)
+	return withLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", func(exec sqlExecer) error {
+		return a.upsertRowExec(ctx, exec, tableName, pkCol, row)
+	})
 }
 
 func (a *SQLiteAdapter) DirectDeleteRow(ctx context.Context, tableName string, pkCol string, pkVal string) error {
 	if err := ValidateIdentifier(tableName); err != nil {
 		return err
 	}
-	if err := ValidateIdentifier(pkCol); err != nil {
+	pkCols, err := ParsePrimaryKeys(pkCol)
+	if err != nil {
+		return err
+	}
+	where, args, err := sqlitePKWhere(pkCols, pkVal)
+	if err != nil {
 		return err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`DELETE FROM "%s" WHERE CAST("%s" AS TEXT) = ?`, tableName, pkCol), pkVal)
+	_, err = execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", fmt.Sprintf(`DELETE FROM "%s" WHERE %s`, tableName, where), args...)
 	return err
 }
 
@@ -457,6 +805,18 @@ func (a *SQLiteAdapter) upsertRowExec(ctx context.Context, exec sqlExecer, table
 	if len(row) == 0 {
 		return errors.New("cannot upsert empty row")
 	}
+	pkCols, err := ParsePrimaryKeys(pkCol)
+	if err != nil {
+		return err
+	}
+	pkSet := make(map[string]bool, len(pkCols))
+	quotedPKs := make([]string, len(pkCols))
+	for i, p := range pkCols {
+		pkSet[p] = true
+		quotedPKs[i] = fmt.Sprintf(`"%s"`, p)
+	}
+	conflictTarget := strings.Join(quotedPKs, ", ")
+
 	cols := make([]string, 0, len(row))
 	for c := range row {
 		if err := ValidateIdentifier(c); err != nil {
@@ -473,21 +833,21 @@ func (a *SQLiteAdapter) upsertRowExec(ctx context.Context, exec sqlExecer, table
 	for i, c := range cols {
 		quotedCols[i] = fmt.Sprintf(`"%s"`, c)
 		placeholders[i] = "?"
-		args[i] = row[c]
-		if c != pkCol {
+		args[i] = CoerceSQLiteValue(row[c])
+		if !pkSet[c] {
 			updates = append(updates, fmt.Sprintf(`"%s" = excluded."%s"`, c, c))
 		}
 	}
 
 	var q string
 	if len(updates) > 0 {
-		q = fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s) ON CONFLICT("%s") DO UPDATE SET %s`,
-			tableName, strings.Join(quotedCols, ", "), strings.Join(placeholders, ", "), pkCol, strings.Join(updates, ", "))
+		q = fmt.Sprintf(`INSERT INTO "%s" (%s) VALUES (%s) ON CONFLICT(%s) DO UPDATE SET %s`,
+			tableName, strings.Join(quotedCols, ", "), strings.Join(placeholders, ", "), conflictTarget, strings.Join(updates, ", "))
 	} else {
 		q = fmt.Sprintf(`INSERT OR IGNORE INTO "%s" (%s) VALUES (%s)`,
 			tableName, strings.Join(quotedCols, ", "), strings.Join(placeholders, ", "))
 	}
-	_, err := exec.ExecContext(ctx, q, args...)
+	_, err = exec.ExecContext(ctx, q, args...)
 	return err
 }
 
@@ -506,7 +866,8 @@ func (a *SQLiteAdapter) ApplyRemoteEventTx(ctx context.Context, evt model.SyncEv
 	if err := ValidateIdentifier(evt.TableName); err != nil {
 		return false, err
 	}
-	if err := ValidateIdentifier(evt.PKColumn); err != nil {
+	pkCols, err := ParsePrimaryKeys(evt.PKColumn)
+	if err != nil {
 		return false, err
 	}
 
@@ -543,7 +904,11 @@ func (a *SQLiteAdapter) ApplyRemoteEventTx(ctx context.Context, evt model.SyncEv
 	if action == string(conflict.ActionApplyRemote) || action == string(conflict.ActionApplyMerged) {
 		switch evt.Op {
 		case model.OpDelete, model.OpRevokeDelete:
-			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM "%s" WHERE CAST("%s" AS TEXT) = ?`, evt.TableName, evt.PKColumn), evt.PKValue); err != nil {
+			where, args, wErr := sqlitePKWhere(pkCols, evt.PKValue)
+			if wErr != nil {
+				return false, wErr
+			}
+			if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM "%s" WHERE %s`, evt.TableName, where), args...); err != nil {
 				return false, err
 			}
 		default:
@@ -570,24 +935,30 @@ func (a *SQLiteAdapter) ApplyRemoteEventTx(ctx context.Context, evt model.SyncEv
 
 	// Update sidecar row metadata (if provided)
 	if newMeta != nil {
+		isDel := 0
+		if conflict.IsDeletedRowMeta(newMeta) {
+			isDel = 1
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO _sync_row_meta(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, col_stamps_json, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+			INSERT INTO _sync_row_meta(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 			ON CONFLICT(table_name, pk_value) DO UPDATE SET
 				last_hlc = excluded.last_hlc,
 				last_origin_node = excluded.last_origin_node,
 				last_origin_level = excluded.last_origin_level,
 				last_event_id = excluded.last_event_id,
+				owner_node_id = CASE WHEN excluded.owner_node_id != '' THEN excluded.owner_node_id ELSE _sync_row_meta.owner_node_id END,
 				col_stamps_json = excluded.col_stamps_json,
+				is_deleted = excluded.is_deleted,
 				updated_at = CURRENT_TIMESTAMP`,
 			newMeta.TableName, newMeta.PKValue, newMeta.LastHLC.String(),
 			newMeta.LastOriginNode, newMeta.LastOriginLevel, newMeta.LastEventID,
-			marshalJSON(newMeta.ColStamps)); err != nil {
+			newMeta.OwnerNodeID, marshalJSON(newMeta.ColStamps), isDel); err != nil {
 			return false, err
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := commitLeaderWrite(ctx, tx, "_sync_leader_lease", "sqlite"); err != nil {
 		return false, err
 	}
 	tx = nil
@@ -597,7 +968,7 @@ func (a *SQLiteAdapter) ApplyRemoteEventTx(ctx context.Context, evt model.SyncEv
 func (a *SQLiteAdapter) MarkEventApplied(ctx context.Context, evt model.SyncEvent, status string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, `
+	_, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `
 		INSERT OR IGNORE INTO _sync_applied_events(event_id, table_name, pk_value, origin_node_id, hlc, status)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		evt.EventID, evt.TableName, evt.PKValue, evt.OriginNodeID, evt.HLC.String(), status)
@@ -607,12 +978,12 @@ func (a *SQLiteAdapter) MarkEventApplied(ctx context.Context, evt model.SyncEven
 func (a *SQLiteAdapter) GetRowMeta(ctx context.Context, tableName, pkVal string) (*conflict.RowMeta, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var lastHLC, originNode, eventID, colJSON string
+	var lastHLC, originNode, eventID, ownerNode, colJSON string
 	var originLevel int
 	err := a.db.QueryRowContext(ctx, `
-		SELECT last_hlc, last_origin_node, last_origin_level, last_event_id, COALESCE(col_stamps_json,'{}')
+		SELECT last_hlc, last_origin_node, last_origin_level, last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
 		FROM _sync_row_meta WHERE table_name = ? AND pk_value = ?`, tableName, pkVal).
-		Scan(&lastHLC, &originNode, &originLevel, &eventID, &colJSON)
+		Scan(&lastHLC, &originNode, &originLevel, &eventID, &ownerNode, &colJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -629,6 +1000,7 @@ func (a *SQLiteAdapter) GetRowMeta(ctx context.Context, tableName, pkVal string)
 		LastOriginNode:  originNode,
 		LastOriginLevel: originLevel,
 		LastEventID:     eventID,
+		OwnerNodeID:     ownerNode,
 		ColStamps:       stamps,
 	}, nil
 }
@@ -636,26 +1008,32 @@ func (a *SQLiteAdapter) GetRowMeta(ctx context.Context, tableName, pkVal string)
 func (a *SQLiteAdapter) UpsertRowMeta(ctx context.Context, meta *conflict.RowMeta) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	isDel := 0
+	if conflict.IsDeletedRowMeta(meta) {
+		isDel = 1
+	}
 	_, err := a.db.ExecContext(ctx, `
-		INSERT INTO _sync_row_meta(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, col_stamps_json, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		INSERT INTO _sync_row_meta(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(table_name, pk_value) DO UPDATE SET
 			last_hlc = excluded.last_hlc,
 			last_origin_node = excluded.last_origin_node,
 			last_origin_level = excluded.last_origin_level,
 			last_event_id = excluded.last_event_id,
+			owner_node_id = CASE WHEN excluded.owner_node_id != '' THEN excluded.owner_node_id ELSE _sync_row_meta.owner_node_id END,
 			col_stamps_json = excluded.col_stamps_json,
+			is_deleted = excluded.is_deleted,
 			updated_at = CURRENT_TIMESTAMP`,
 		meta.TableName, meta.PKValue, meta.LastHLC.String(),
 		meta.LastOriginNode, meta.LastOriginLevel, meta.LastEventID,
-		marshalJSON(meta.ColStamps))
+		meta.OwnerNodeID, marshalJSON(meta.ColStamps), isDel)
 	return err
 }
 
 func (a *SQLiteAdapter) AppendOutbox(ctx context.Context, evt *model.SyncEvent) (int64, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	res, err := a.db.ExecContext(ctx, `
+	res, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `
 		INSERT OR IGNORE INTO _sync_outbox(
 			event_id, table_name, op, pk_column, pk_value, owner_node_id, old_owner_node_id,
 			target_nodes_json, origin_node_id, origin_level, received_from, hops_json,
@@ -668,6 +1046,10 @@ func (a *SQLiteAdapter) AppendOutbox(ctx context.Context, evt *model.SyncEvent) 
 		marshalJSON(evt.BeforeData), marshalJSON(evt.AfterData), marshalJSON(evt.ChangedCols), evt.ConfigVersion)
 	if err != nil {
 		return 0, err
+	}
+	if ra, _ := res.RowsAffected(); ra == 0 {
+		evt.SeqID = 0
+		return 0, nil
 	}
 	id, _ := res.LastInsertId()
 	evt.SeqID = id
@@ -716,6 +1098,23 @@ func (a *SQLiteAdapter) FetchOutboxAfter(ctx context.Context, afterSeq int64, li
 		       hlc_ts, hlc_logical, hlc_node, base_hlc,
 		       before_json, after_json, changed_cols_json, config_version, created_at
 		FROM _sync_outbox WHERE seq_id > ? ORDER BY seq_id ASC LIMIT ?`, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanOutboxRows(rows)
+}
+
+func (a *SQLiteAdapter) FetchOutboxRange(ctx context.Context, afterSeq, maxSeq int64) ([]model.SyncEvent, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rows, err := a.db.QueryContext(ctx, `
+		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
+		       owner_node_id, old_owner_node_id, target_nodes_json,
+		       origin_node_id, origin_level, received_from, hops_json,
+		       hlc_ts, hlc_logical, hlc_node, base_hlc,
+		       before_json, after_json, changed_cols_json, config_version, created_at
+		FROM _sync_outbox WHERE seq_id > ? AND seq_id <= ? ORDER BY seq_id ASC`, afterSeq, maxSeq)
 	if err != nil {
 		return nil, err
 	}
@@ -775,7 +1174,7 @@ func (a *SQLiteAdapter) GetCheckpoint(ctx context.Context, peerID, direction str
 func (a *SQLiteAdapter) SetCheckpoint(ctx context.Context, peerID, direction string, seq int64) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, `
+	_, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `
 		INSERT INTO _sync_checkpoints(peer_node_id, direction, last_seq_id, updated_at)
 		VALUES (?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(peer_node_id, direction) DO UPDATE SET last_seq_id = excluded.last_seq_id, updated_at = CURRENT_TIMESTAMP`,
@@ -783,10 +1182,21 @@ func (a *SQLiteAdapter) SetCheckpoint(ctx context.Context, peerID, direction str
 	return err
 }
 
+func formatSQLiteUTC(t time.Time) string {
+	if t.IsZero() {
+		t = time.Now()
+	}
+	return t.UTC().Format("2006-01-02 15:04:05")
+}
+
 func (a *SQLiteAdapter) SaveConflict(ctx context.Context, rec model.ConflictRecord) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, `
+	var resolvedVal any
+	if rec.ResolvedAt != nil && !rec.ResolvedAt.IsZero() {
+		resolvedVal = formatSQLiteUTC(*rec.ResolvedAt)
+	}
+	_, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `
 		INSERT OR REPLACE INTO _sync_conflicts(
 			conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
 			local_json, remote_json, merged_json, local_hlc, remote_hlc, local_node, remote_node, remote_level,
@@ -796,7 +1206,7 @@ func (a *SQLiteAdapter) SaveConflict(ctx context.Context, rec model.ConflictReco
 		string(rec.Strategy), rec.Status,
 		marshalJSON(rec.LocalData), marshalJSON(rec.RemoteData), marshalJSON(rec.MergedData),
 		rec.LocalHLC, rec.RemoteHLC, rec.LocalNode, rec.RemoteNode, rec.RemoteLevel,
-		rec.Resolution, rec.Summary, rec.CreatedAt, rec.ResolvedAt)
+		rec.Resolution, rec.Summary, formatSQLiteUTC(rec.CreatedAt), resolvedVal)
 	return err
 }
 
@@ -883,7 +1293,7 @@ func (a *SQLiteAdapter) GetConflict(ctx context.Context, conflictID string) (*mo
 func (a *SQLiteAdapter) UpdateConflictResolution(ctx context.Context, conflictID, status, resolution string, mergedData map[string]any) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, `
+	_, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `
 		UPDATE _sync_conflicts SET status = ?, resolution = ?, merged_json = ?, resolved_at = CURRENT_TIMESTAMP
 		WHERE conflict_id = ?`, status, resolution, marshalJSON(mergedData), conflictID)
 	return err
@@ -900,10 +1310,10 @@ func (a *SQLiteAdapter) CountPendingConflicts(ctx context.Context) (int64, error
 func (a *SQLiteAdapter) SaveDLQ(ctx context.Context, rec model.DLQRecord) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, `
+	_, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `
 		INSERT OR REPLACE INTO _sync_dlq(dlq_id, event_id, table_name, pk_value, payload_json, error_msg, retry_count, status, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		rec.DLQID, rec.EventID, rec.TableName, rec.PKValue, marshalJSON(rec.Payload), rec.ErrorMsg, rec.RetryCount, rec.Status, rec.CreatedAt)
+		rec.DLQID, rec.EventID, rec.TableName, rec.PKValue, marshalJSON(rec.Payload), rec.ErrorMsg, rec.RetryCount, rec.Status, formatSQLiteUTC(rec.CreatedAt))
 	return err
 }
 
@@ -965,7 +1375,7 @@ func (a *SQLiteAdapter) GetDLQ(ctx context.Context, dlqID string) (*model.DLQRec
 func (a *SQLiteAdapter) UpdateDLQStatus(ctx context.Context, dlqID, status string, retryCount int, errMsg string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, `UPDATE _sync_dlq SET status = ?, retry_count = ?, error_msg = ? WHERE dlq_id = ?`, status, retryCount, errMsg, dlqID)
+	_, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `UPDATE _sync_dlq SET status = ?, retry_count = ?, error_msg = ? WHERE dlq_id = ?`, status, retryCount, errMsg, dlqID)
 	return err
 }
 
@@ -980,7 +1390,7 @@ func (a *SQLiteAdapter) CountPendingDLQ(ctx context.Context) (int64, error) {
 func (a *SQLiteAdapter) SaveConfig(ctx context.Context, key string, version int64, payload []byte) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, err := a.db.ExecContext(ctx, `
+	_, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `
 		INSERT INTO _sync_config_store(config_key, version, payload_json, updated_at)
 		VALUES (?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(config_key) DO UPDATE SET version = excluded.version, payload_json = excluded.payload_json, updated_at = CURRENT_TIMESTAMP`,
@@ -1001,4 +1411,189 @@ func (a *SQLiteAdapter) LoadConfig(ctx context.Context, key string) (int64, []by
 		return 0, nil, false, err
 	}
 	return version, []byte(payload), true, nil
+}
+
+var _ ExtendedPruneAdapter = (*SQLiteAdapter)(nil)
+
+func (a *SQLiteAdapter) sqliteExecChunkedDelete(ctx context.Context, chunkSize int, query string, args ...any) (int64, error) {
+	var total int64
+	fullArgs := append(append([]any(nil), args...), chunkSize)
+	for {
+		if ctx.Err() != nil {
+			return total, ctx.Err()
+		}
+		a.mu.Lock()
+		res, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", query, fullArgs...)
+		a.mu.Unlock()
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n < int64(chunkSize) {
+			break
+		}
+	}
+	return total, nil
+}
+
+// PruneSidecar performs rowid-chunked cleanup across all bounded sidecar history & tombstone tables,
+// comparing UTC ISO timestamps directly on indexed columns (no datetime() wrapper that defeats B-Tree indexes!)
+// and using the indexed is_deleted column on _sync_row_meta (zero LIKE scans on active rows!).
+func (a *SQLiteAdapter) PruneSidecar(ctx context.Context, policy SidecarPrunePolicy) (SidecarPruneReport, error) {
+	var rep SidecarPruneReport
+	chunk := normalizeGCChunkSize(policy.ChunkSize)
+
+	if policy.MaxOutboxSeq > 0 && !policy.OutboxBefore.IsZero() {
+		n, err := a.sqliteExecChunkedDelete(ctx, chunk,
+			`DELETE FROM _sync_outbox WHERE rowid IN (SELECT rowid FROM _sync_outbox WHERE seq_id <= ? AND created_at < ? LIMIT ?)`,
+			policy.MaxOutboxSeq, formatSQLiteUTC(policy.OutboxBefore))
+		if err != nil {
+			return rep, err
+		}
+		rep.OutboxDeleted += n
+	}
+	if !policy.ForceOutboxBefore.IsZero() {
+		n, err := pruneExpiredOutbox(ctx, a.db, "sqlite", "_sync_leader_lease", "_sync_outbox", "_sync_config_store", formatSQLiteUTC(policy.ForceOutboxBefore), min(chunk, 500), policy.BuildOutboxGaps)
+		if err != nil {
+			return rep, err
+		}
+		rep.OutboxDeleted += n
+	}
+	if !policy.AppliedBefore.IsZero() {
+		n, err := a.sqliteExecChunkedDelete(ctx, chunk,
+			`DELETE FROM _sync_applied_events WHERE rowid IN (SELECT rowid FROM _sync_applied_events WHERE applied_at < ? LIMIT ?)`,
+			formatSQLiteUTC(policy.AppliedBefore))
+		if err != nil {
+			return rep, err
+		}
+		rep.AppliedDeleted = n
+	}
+	if !policy.ConflictBefore.IsZero() {
+		cutoff := formatSQLiteUTC(policy.ConflictBefore)
+		n, err := a.sqliteExecChunkedDelete(ctx, chunk,
+			`DELETE FROM _sync_conflicts WHERE rowid IN (SELECT rowid FROM _sync_conflicts WHERE status IN ('AUTO_RESOLVED', 'RESOLVED') AND ((resolved_at IS NOT NULL AND resolved_at < ?) OR (resolved_at IS NULL AND created_at < ?)) LIMIT ?)`,
+			cutoff, cutoff)
+		if err != nil {
+			return rep, err
+		}
+		rep.ConflictsDeleted = n
+	}
+	if !policy.DLQBefore.IsZero() {
+		n, err := a.sqliteExecChunkedDelete(ctx, chunk,
+			`DELETE FROM _sync_dlq WHERE rowid IN (SELECT rowid FROM _sync_dlq WHERE status IN ('RETRIED', 'DISMISSED') AND created_at < ? LIMIT ?)`,
+			formatSQLiteUTC(policy.DLQBefore))
+		if err != nil {
+			return rep, err
+		}
+		rep.DLQDeleted = n
+	}
+	if !policy.TombstoneBefore.IsZero() {
+		n, err := a.sqliteExecChunkedDelete(ctx, chunk,
+			`DELETE FROM _sync_row_meta WHERE rowid IN (SELECT rowid FROM _sync_row_meta WHERE is_deleted = 1 AND updated_at < ? LIMIT ?)`,
+			formatSQLiteUTC(policy.TombstoneBefore))
+		if err != nil {
+			return rep, err
+		}
+		rep.TombstonesDeleted = n
+	}
+
+	a.mu.Lock()
+	_ = a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM _sync_outbox`).Scan(&rep.OutboxBacklogRows)
+	if policy.ReclaimSpace && rep.TotalDeleted() > 0 {
+		_, _ = a.db.ExecContext(ctx, `PRAGMA incremental_vacuum(256)`)
+	}
+	a.mu.Unlock()
+	return rep, nil
+}
+
+var _ LeaseStoreAdapter = (*SQLiteAdapter)(nil)
+
+func (a *SQLiteAdapter) PingDB(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.db.PingContext(ctx)
+}
+
+func (a *SQLiteAdapter) TryAcquireOrRenewLeaseAt(ctx context.Context, leaseKey, holderID string, nowMs, ttlMs int64) (bool, int64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if nowMs <= 0 {
+		if err := a.db.QueryRowContext(ctx, `SELECT CAST(strftime('%s','now') AS INTEGER) * 1000`).Scan(&nowMs); err != nil {
+			nowMs = time.Now().UnixMilli()
+		}
+	}
+	expiresAt := nowMs + ttlMs
+
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, 0, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	res, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO _sync_leader_lease(lease_key, holder_id, fencing_term, expires_at_ms, updated_at)
+		VALUES (?, ?, 1, ?, CURRENT_TIMESTAMP)`, leaseKey, holderID, expiresAt)
+	if err != nil {
+		return false, 0, err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		if err := tx.Commit(); err != nil {
+			return false, 0, err
+		}
+		tx = nil
+		return true, 1, nil
+	}
+
+	res, err = tx.ExecContext(ctx, `
+		UPDATE _sync_leader_lease
+		SET fencing_term = CASE WHEN holder_id = ? THEN fencing_term ELSE fencing_term + 1 END,
+		    holder_id = ?,
+		    expires_at_ms = ?,
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE lease_key = ?
+		  AND (holder_id = ? OR holder_id = '' OR expires_at_ms <= ?)`,
+		holderID, holderID, expiresAt, leaseKey, holderID, nowMs)
+	if err != nil {
+		return false, 0, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		_ = tx.Rollback()
+		tx = nil
+		return false, 0, nil
+	}
+	var term int64
+	if err := tx.QueryRowContext(ctx, `SELECT fencing_term FROM _sync_leader_lease WHERE lease_key = ? AND holder_id = ?`, leaseKey, holderID).Scan(&term); err != nil {
+		return false, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, 0, err
+	}
+	tx = nil
+	return true, term, nil
+}
+
+func (a *SQLiteAdapter) ReleaseLease(ctx context.Context, leaseKey, holderID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, err := a.db.ExecContext(ctx, `
+		UPDATE _sync_leader_lease
+		SET holder_id = '', expires_at_ms = 0, updated_at = CURRENT_TIMESTAMP
+		WHERE lease_key = ? AND holder_id = ?`, leaseKey, holderID)
+	return err
+}
+
+func (a *SQLiteAdapter) PruneHistory(ctx context.Context, maxOutboxSeq int64, outboxBefore, appliedBefore time.Time) (int64, int64, error) {
+	rep, err := a.PruneSidecar(ctx, SidecarPrunePolicy{
+		MaxOutboxSeq:  maxOutboxSeq,
+		OutboxBefore:  outboxBefore,
+		AppliedBefore: appliedBefore,
+	})
+	return rep.OutboxDeleted, rep.AppliedDeleted, err
 }

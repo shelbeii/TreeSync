@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -40,44 +41,117 @@ const (
 // DSN is intentionally excluded from JSON serialization so database credentials
 // are never exposed over Control Plane APIs, propagated to peers, or stored in _sync_config.
 type DBConfig struct {
-	Driver      string      `json:"driver" yaml:"driver"` // "mysql" or "sqlite"
+	Driver      string      `json:"driver" yaml:"driver"`                       // "mysql" or "sqlite"
 	DSN         string      `json:"-" yaml:"dsn"`
 	Schema      string      `json:"schema,omitempty" yaml:"schema,omitempty"`
+	MetaDB      string      `json:"meta_db,omitempty" yaml:"meta_db,omitempty"` // Optional dedicated metadata DB on same MySQL instance (e.g. "treesync_meta")
 	CaptureMode CaptureMode `json:"capture_mode" yaml:"capture_mode"`
 }
 
 // BastionConfig holds optional SSH jump-host credentials for TransportSSHBastion.
+// Password and PrivateKeyPEM are strictly excluded from outbound JSON serialization so SSH secrets
+// are NEVER leaked over Control Plane APIs, propagated to unrelated peers, or persisted to _sync_config.
 type BastionConfig struct {
-	Enabled        bool   `json:"enabled" yaml:"enabled"`
-	Host           string `json:"host" yaml:"host"`
-	Port           int    `json:"port" yaml:"port"`
-	Username       string `json:"username" yaml:"username"`
-	Password       string `json:"password,omitempty" yaml:"password,omitempty"`
-	PrivateKeyPath string `json:"private_key_path,omitempty" yaml:"private_key_path,omitempty"`
-	PrivateKeyPEM  string `json:"private_key_pem,omitempty" yaml:"private_key_pem,omitempty"`
+	Enabled            bool   `json:"enabled" yaml:"enabled"`
+	Host               string `json:"host" yaml:"host"`
+	Port               int    `json:"port" yaml:"port"`
+	Username           string `json:"username" yaml:"username"`
+	Password           string `json:"password,omitempty" yaml:"password,omitempty"`
+	PrivateKeyPath     string `json:"private_key_path,omitempty" yaml:"private_key_path,omitempty"`
+	PrivateKeyPEM      string `json:"private_key_pem,omitempty" yaml:"private_key_pem,omitempty"`
+	KnownHostsPath     string `json:"known_hosts_path,omitempty" yaml:"known_hosts_path,omitempty"`
+	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty" yaml:"host_key_fingerprint,omitempty"`
+	HasPassword        bool   `json:"has_password,omitempty" yaml:"-"`
+	HasPrivateKey      bool   `json:"has_private_key,omitempty" yaml:"-"`
+}
+
+// MarshalJSON populates read-only credential presence flags while keeping secret values redacted.
+func (b BastionConfig) MarshalJSON() ([]byte, error) {
+	type wireBastion struct {
+		Enabled            bool   `json:"enabled"`
+		Host               string `json:"host"`
+		Port               int    `json:"port"`
+		Username           string `json:"username"`
+		PrivateKeyPath     string `json:"private_key_path,omitempty"`
+		KnownHostsPath     string `json:"known_hosts_path,omitempty"`
+		HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
+		HasPassword        bool   `json:"has_password,omitempty"`
+		HasPrivateKey      bool   `json:"has_private_key,omitempty"`
+	}
+	return json.Marshal(wireBastion{
+		Enabled:            b.Enabled,
+		Host:               b.Host,
+		Port:               b.Port,
+		Username:           b.Username,
+		PrivateKeyPath:     b.PrivateKeyPath,
+		KnownHostsPath:     b.KnownHostsPath,
+		HostKeyFingerprint: b.HostKeyFingerprint,
+		HasPassword:        b.HasPassword || b.Password != "",
+		HasPrivateKey:      b.HasPrivateKey || b.PrivateKeyPEM != "" || b.PrivateKeyPath != "",
+	})
 }
 
 // Node represents any node in the N-level hierarchical tree (Group, Branch, Station, Sub-Station, etc.).
 type Node struct {
-	ID                   string        `json:"id" yaml:"id"`
-	Name                 string        `json:"name" yaml:"name"`
-	Role                 string        `json:"role" yaml:"role"` // e.g., "group", "branch", "station", "sub_station"
-	ParentID             string        `json:"parent_id" yaml:"parent_id"`
-	Level                int           `json:"level" yaml:"level"`
-	Path                 string        `json:"path" yaml:"path"`
-	Endpoint             string        `json:"endpoint" yaml:"endpoint"` // e.g., "http://127.0.0.1:18081"
-	TransportMode        TransportMode `json:"transport_mode" yaml:"transport_mode"`
-	Bastion              BastionConfig `json:"bastion" yaml:"bastion"`
-	AllowDirectFailover  bool          `json:"allow_direct_failover" yaml:"allow_direct_failover"`
-	DB                   DBConfig      `json:"db" yaml:"db"`
-	Online               bool          `json:"online" yaml:"online"`
-	Tags                 []string      `json:"tags,omitempty" yaml:"tags,omitempty"`
+	ID                  string        `json:"id" yaml:"id"`
+	Name                string        `json:"name" yaml:"name"`
+	Role                string        `json:"role" yaml:"role"` // e.g., "group", "branch", "station", "sub_station"
+	ParentID            string        `json:"parent_id" yaml:"parent_id"`
+	Level               int           `json:"level" yaml:"level"`
+	Path                string        `json:"path" yaml:"path"`
+	Endpoint            string        `json:"endpoint" yaml:"endpoint"` // e.g., "http://127.0.0.1:18081"
+	TransportMode       TransportMode `json:"transport_mode" yaml:"transport_mode"`
+	Bastion             BastionConfig `json:"bastion" yaml:"bastion"`
+	AllowDirectFailover bool          `json:"allow_direct_failover" yaml:"allow_direct_failover"`
+	DB                  DBConfig      `json:"db" yaml:"db"`
+	Online              bool          `json:"online" yaml:"online"`
+	Tags                []string      `json:"tags,omitempty" yaml:"tags,omitempty"`
+	BizCodes            []string      `json:"biz_codes,omitempty" yaml:"biz_codes,omitempty"` // Business org/dept/section codes owned by this node (e.g. ["3313", "325"])
+}
+
+// ValidateNodeID rejects characters that would corrupt materialized paths ("/") or HMAC canonicalization ("|").
+func ValidateNodeID(id string) error {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return errors.New("topology node id cannot be empty")
+	}
+	if strings.ContainsAny(trimmed, "/|\\ \t\r\n") {
+		return fmt.Errorf("topology node id %q contains forbidden characters ('/', '|', '\\', or whitespace)", id)
+	}
+	return nil
 }
 
 // Topology manages an arbitrary-depth tree of nodes and validates reachability constraints.
 type Topology struct {
-	Version int64            `json:"version" yaml:"version"`
-	Nodes   map[string]*Node `json:"nodes" yaml:"nodes"`
+	Version      int64              `json:"version" yaml:"version"`
+	Nodes        map[string]*Node   `json:"nodes" yaml:"nodes"`
+	rootID       string             // precomputed by Recompute() for O(1) Root()
+	childrenByID map[string][]*Node // precomputed adjacency index by Recompute() for O(1) ChildrenOf()
+	bizCodeIndex map[string]string  // precomputed biz_code -> nodeID index by Recompute() for O(1) lookup
+}
+
+// NormalizeBizCodes trims whitespace, drops empty entries, and deduplicates preserving order.
+func NormalizeBizCodes(codes []string) []string {
+	if len(codes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(codes))
+	out := make([]string, 0, len(codes))
+	for _, raw := range codes {
+		c := strings.TrimSpace(raw)
+		if c == "" {
+			continue
+		}
+		if _, ok := seen[c]; ok {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // NewTopology builds a validated Topology from a slice of nodes.
@@ -87,13 +161,20 @@ func NewTopology(version int64, nodes []*Node) (*Topology, error) {
 		Nodes:   make(map[string]*Node, len(nodes)),
 	}
 	for _, n := range nodes {
-		if n == nil || strings.TrimSpace(n.ID) == "" {
-			return nil, errors.New("topology node id cannot be empty")
+		if n == nil {
+			return nil, errors.New("topology node cannot be nil")
+		}
+		if err := ValidateNodeID(n.ID); err != nil {
+			return nil, err
 		}
 		if _, exists := t.Nodes[n.ID]; exists {
 			return nil, fmt.Errorf("duplicate topology node id: %s", n.ID)
 		}
 		cp := *n
+		if len(n.Tags) > 0 {
+			cp.Tags = append([]string(nil), n.Tags...)
+		}
+		cp.BizCodes = NormalizeBizCodes(n.BizCodes)
 		if cp.TransportMode == "" && cp.ParentID != "" {
 			cp.TransportMode = TransportParentPullPush
 		}
@@ -122,18 +203,86 @@ func (t *Topology) Clone() *Topology {
 		if len(n.Tags) > 0 {
 			nc.Tags = append([]string(nil), n.Tags...)
 		}
+		if len(n.BizCodes) > 0 {
+			nc.BizCodes = NormalizeBizCodes(n.BizCodes)
+		}
 		cp.Nodes[id] = &nc
 	}
+	cp.rebuildIndexes()
 	return cp
 }
 
-// Recompute validates tree acyclicity, single root, parent references, and computes Level and Path.
+func (t *Topology) rebuildIndexes() {
+	t.rootID = ""
+	t.childrenByID = make(map[string][]*Node, len(t.Nodes))
+	t.bizCodeIndex = make(map[string]string)
+	ids := make([]string, 0, len(t.Nodes))
+	for id := range t.Nodes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		n := t.Nodes[id]
+		if n.ParentID == "" {
+			t.rootID = n.ID
+		} else {
+			t.childrenByID[n.ParentID] = append(t.childrenByID[n.ParentID], n)
+		}
+		n.BizCodes = NormalizeBizCodes(n.BizCodes)
+		for _, code := range n.BizCodes {
+			if _, exists := t.bizCodeIndex[code]; !exists {
+				t.bizCodeIndex[code] = n.ID
+			}
+		}
+	}
+	for pid := range t.childrenByID {
+		kids := t.childrenByID[pid]
+		sort.Slice(kids, func(i, j int) bool { return kids[i].ID < kids[j].ID })
+	}
+}
+
+// ResolveNodeByBizCode maps a business org/dept/section code (configured on Node.BizCodes)
+// to its topology Node ID in O(1) time.
+func (t *Topology) ResolveNodeByBizCode(code string) (string, bool) {
+	if t == nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(code)
+	if trimmed == "" {
+		return "", false
+	}
+	if t.bizCodeIndex != nil {
+		id, ok := t.bizCodeIndex[trimmed]
+		return id, ok
+	}
+	// Fallback when Topology was deserialized directly without Recompute()
+	ids := make([]string, 0, len(t.Nodes))
+	for id := range t.Nodes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		for _, c := range t.Nodes[id].BizCodes {
+			if strings.TrimSpace(c) == trimmed {
+				return id, true
+			}
+		}
+	}
+	return "", false
+}
+
+// Recompute validates tree acyclicity, single root, parent references, and computes Level, Path, and adjacency indexes.
 func (t *Topology) Recompute() error {
 	if len(t.Nodes) == 0 {
+		t.rootID = ""
+		t.childrenByID = nil
 		return nil
 	}
 	roots := 0
 	for _, n := range t.Nodes {
+		if err := ValidateNodeID(n.ID); err != nil {
+			return err
+		}
 		if n.ParentID == "" {
 			roots++
 		} else {
@@ -172,11 +321,17 @@ func (t *Topology) Recompute() error {
 		n.Level = len(chain) - 1
 		n.Path = "/" + strings.Join(chain, "/") + "/"
 	}
+	t.rebuildIndexes()
 	return nil
 }
 
 // Root returns the level-0 root node (e.g., Group HQ).
 func (t *Topology) Root() *Node {
+	if t.rootID != "" {
+		if n, ok := t.Nodes[t.rootID]; ok && n.ParentID == "" {
+			return n
+		}
+	}
 	for _, n := range t.Nodes {
 		if n.ParentID == "" {
 			return n
@@ -220,6 +375,15 @@ func (t *Topology) ParentOf(nodeID string) *Node {
 
 // ChildrenOf returns the immediate children of nodeID sorted by ID.
 func (t *Topology) ChildrenOf(nodeID string) []*Node {
+	if t.childrenByID != nil {
+		kids := t.childrenByID[nodeID]
+		if len(kids) == 0 {
+			return nil
+		}
+		out := make([]*Node, len(kids))
+		copy(out, kids)
+		return out
+	}
 	var children []*Node
 	for _, n := range t.Nodes {
 		if n.ParentID == nodeID {

@@ -1,7 +1,10 @@
 package rules
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
+	"path"
 	"strconv"
 	"strings"
 
@@ -17,6 +20,30 @@ const (
 	// ScopeSubtreeRouted routes each row to its owner node + all ancestors (+ optional descendants).
 	ScopeSubtreeRouted ScopeType = "SUBTREE_ROUTED"
 )
+
+// OwnerMode defines how TreeSync determines the owning topology node for a SUBTREE_ROUTED row.
+type OwnerMode string
+
+const (
+	// OwnerModeAutoOrigin tracks row ownership automatically in TreeSync's sidecar _sync_row_meta.owner_node_id
+	// with ZERO columns or changes required on business tables.
+	OwnerModeAutoOrigin OwnerMode = "AUTO_ORIGIN"
+	// OwnerModeColumn reads an existing column on the business table (OwnerColumn) and maps it via
+	// OwnerMapping -> Node.BizCodes -> direct Node ID.
+	OwnerModeColumn OwnerMode = "COLUMN"
+	// OwnerModeLookup dynamically looks up a high-cardinality business key (OwnerColumn, e.g. wt_plan.site_id)
+	// in a local dimension table (OwnerLookup.Table, e.g. tnl_site.id -> dept_id) and maps the result via
+	// OwnerMapping -> Node.BizCodes -> direct Node ID, with safe sidecar fallback when unmapped.
+	OwnerModeLookup OwnerMode = "LOOKUP"
+)
+
+// OwnerLookupConfig configures dynamic dimension-table ownership resolution for OwnerModeLookup.
+type OwnerLookupConfig struct {
+	Table       string `json:"table" yaml:"table"`                                     // Dimension/mapping table (e.g., "tnl_site" or "tnl_dept_site")
+	KeyColumn   string `json:"key_column" yaml:"key_column"`                           // Lookup key column on dimension table (e.g., "id" or "site_id")
+	ValueColumn string `json:"value_column" yaml:"value_column"`                       // Target org/dept/node code column (e.g., "dept_id" or "section_id")
+	CacheTTLSec int    `json:"cache_ttl_sec,omitempty" yaml:"cache_ttl_sec,omitempty"` // Optional cache TTL in seconds (default 60)
+}
 
 // Direction restricts allowed replication flow relative to the hierarchy.
 type Direction string
@@ -53,15 +80,19 @@ type FilterCondition struct {
 	Value  any    `json:"value" yaml:"value"`
 }
 
-// SyncRule configures selective synchronization for a single business table.
+// SyncRule configures selective or whole-database synchronization for a business table or glob pattern (e.g. "*", "biz_*").
 type SyncRule struct {
+	DeclaredRuleID       string               `json:"-" yaml:"-"` // Source declaration of a concrete wildcard expansion.
 	ID                   string               `json:"id" yaml:"id"`
 	Name                 string               `json:"name" yaml:"name"`
-	TableName            string               `json:"table_name" yaml:"table_name"`
+	TableName            string               `json:"table_name" yaml:"table_name"`                             // Concrete table name or glob pattern ("*", "biz_*")
+	ExcludeTables        []string             `json:"exclude_tables,omitempty" yaml:"exclude_tables,omitempty"` // Glob blacklist when TableName is a wildcard
 	Enabled              bool                 `json:"enabled" yaml:"enabled"`
-	PrimaryKey           string               `json:"primary_key" yaml:"primary_key"` // single PK or logical sync key column
+	PrimaryKey           string               `json:"primary_key" yaml:"primary_key"` // Single/composite PK, or empty on wildcard rules for auto-detection
 	ScopeType            ScopeType            `json:"scope_type" yaml:"scope_type"`
+	OwnerMode            OwnerMode            `json:"owner_mode,omitempty" yaml:"owner_mode,omitempty"`
 	OwnerColumn          string               `json:"owner_column,omitempty" yaml:"owner_column,omitempty"`
+	OwnerLookup          *OwnerLookupConfig   `json:"owner_lookup,omitempty" yaml:"owner_lookup,omitempty"`
 	OwnerMapping         map[string]string    `json:"owner_mapping,omitempty" yaml:"owner_mapping,omitempty"`
 	CascadeToDescendants bool                 `json:"cascade_to_descendants" yaml:"cascade_to_descendants"`
 	Direction            Direction            `json:"direction" yaml:"direction"`
@@ -70,16 +101,127 @@ type SyncRule struct {
 	RowFilters           []FilterCondition    `json:"row_filters,omitempty" yaml:"row_filters,omitempty"`
 	ConflictStrategy     ConflictStrategy     `json:"conflict_strategy" yaml:"conflict_strategy"`
 	SchemaMismatchPolicy SchemaMismatchPolicy `json:"schema_mismatch_policy" yaml:"schema_mismatch_policy"`
+	SyncDDL              bool                 `json:"sync_ddl,omitempty" yaml:"sync_ddl,omitempty"`           // Propagate safe additive DDL (CREATE TABLE / ADD COLUMN) across DBs
+	AutoDiscover         bool                 `json:"auto_discover,omitempty" yaml:"auto_discover,omitempty"` // Automatically discover newly created tables & added columns at runtime
 	Description          string               `json:"description,omitempty" yaml:"description,omitempty"`
 }
 
+// IsWildcard reports whether TableName contains glob wildcards (e.g. "*", "biz_*").
+func (r *SyncRule) IsWildcard() bool {
+	return strings.ContainsAny(r.TableName, "*?[")
+}
+
+// MatchesTable reports whether tableName matches this rule (always rejecting _sync_* and sqlite_* internal tables
+// and honoring ExcludeTables glob patterns).
+func (r *SyncRule) MatchesTable(tableName string) bool {
+	if r == nil || !r.Enabled || tableName == "" {
+		return false
+	}
+	lower := strings.ToLower(tableName)
+	if strings.HasPrefix(lower, "_sync_") || strings.HasPrefix(lower, "sqlite_") {
+		return false
+	}
+	for _, ex := range r.ExcludeTables {
+		ex = strings.TrimSpace(ex)
+		if ex == "" {
+			continue
+		}
+		if ex == tableName {
+			return false
+		}
+		if matched, err := path.Match(ex, tableName); err == nil && matched {
+			return false
+		}
+	}
+	if !r.IsWildcard() {
+		return r.TableName == tableName
+	}
+	matched, err := path.Match(r.TableName, tableName)
+	return err == nil && matched
+}
+
+// DeepCopy returns an isolated copy of SyncRule with cloned slices and maps so hot reloads
+// never share mutable references across goroutines.
+func (r *SyncRule) DeepCopy() *SyncRule {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if len(r.ExcludeTables) > 0 {
+		cp.ExcludeTables = append([]string(nil), r.ExcludeTables...)
+	}
+	if r.OwnerLookup != nil {
+		lcp := *r.OwnerLookup
+		cp.OwnerLookup = &lcp
+	}
+	if len(r.OwnerMapping) > 0 {
+		cp.OwnerMapping = make(map[string]string, len(r.OwnerMapping))
+		for k, v := range r.OwnerMapping {
+			cp.OwnerMapping[k] = v
+		}
+	}
+	if len(r.IncludeColumns) > 0 {
+		cp.IncludeColumns = append([]string(nil), r.IncludeColumns...)
+	}
+	if len(r.ExcludeColumns) > 0 {
+		cp.ExcludeColumns = append([]string(nil), r.ExcludeColumns...)
+	}
+	if len(r.RowFilters) > 0 {
+		cp.RowFilters = append([]FilterCondition(nil), r.RowFilters...)
+	}
+	return &cp
+}
+
+// EffectiveOwnerMode resolves the active ownership mode for a SUBTREE_ROUTED rule,
+// preserving 100% backward compatibility with legacy rules that omit owner_mode.
+func (r *SyncRule) EffectiveOwnerMode() OwnerMode {
+	if r == nil || r.ScopeType != ScopeSubtreeRouted {
+		return ""
+	}
+	switch OwnerMode(strings.ToUpper(strings.TrimSpace(string(r.OwnerMode)))) {
+	case OwnerModeAutoOrigin:
+		return OwnerModeAutoOrigin
+	case OwnerModeLookup:
+		return OwnerModeLookup
+	case OwnerModeColumn:
+		return OwnerModeColumn
+	default:
+		if r.OwnerLookup != nil && strings.TrimSpace(r.OwnerLookup.Table) != "" {
+			return OwnerModeLookup
+		}
+		if strings.TrimSpace(r.OwnerColumn) != "" {
+			return OwnerModeColumn
+		}
+		return OwnerModeAutoOrigin
+	}
+}
+
 // Normalize fills sensible defaults on a SyncRule.
+// Wildcard rules intentionally keep PrimaryKey empty so each discovered table auto-detects its real PK.
 func (r *SyncRule) Normalize() {
-	if r.PrimaryKey == "" {
+	if r.PrimaryKey == "" && !r.IsWildcard() {
 		r.PrimaryKey = "id"
 	}
+	r.OwnerColumn = strings.TrimSpace(r.OwnerColumn)
+	if r.OwnerLookup != nil {
+		r.OwnerLookup.Table = strings.TrimSpace(r.OwnerLookup.Table)
+		r.OwnerLookup.KeyColumn = strings.TrimSpace(r.OwnerLookup.KeyColumn)
+		r.OwnerLookup.ValueColumn = strings.TrimSpace(r.OwnerLookup.ValueColumn)
+		if r.OwnerLookup.Table == "" && r.OwnerLookup.KeyColumn == "" && r.OwnerLookup.ValueColumn == "" {
+			r.OwnerLookup = nil
+		}
+	}
 	if r.ScopeType == "" {
-		r.ScopeType = ScopeSubtreeRouted
+		if r.IsWildcard() && r.OwnerColumn == "" && r.OwnerMode == "" && r.OwnerLookup == nil {
+			r.ScopeType = ScopeBroadcast
+		} else {
+			r.ScopeType = ScopeSubtreeRouted
+		}
+	}
+	if r.ScopeType == ScopeSubtreeRouted {
+		r.OwnerMode = r.EffectiveOwnerMode()
+	} else {
+		r.OwnerMode = ""
 	}
 	if r.Direction == "" {
 		r.Direction = DirectionBidirectional
@@ -98,25 +240,117 @@ func (r *SyncRule) MatchesRow(row map[string]any) bool {
 		return true
 	}
 	for _, cond := range r.RowFilters {
+		normOp := strings.ToLower(strings.TrimSpace(cond.Op))
 		val, exists := row[cond.Column]
+		if normOp == "is_null" {
+			if !exists || val == nil {
+				continue
+			}
+			return false
+		}
+		if normOp == "is_not_null" {
+			if exists && val != nil {
+				continue
+			}
+			return false
+		}
 		if !exists {
 			return false
 		}
-		if !evalCondition(val, cond.Op, cond.Value) {
+		if !evalCondition(val, normOp, cond.Value) {
 			return false
 		}
 	}
 	return true
 }
 
-func evalCondition(actual any, op string, expected any) bool {
-	aStr := fmt.Sprint(actual)
-	eStr := fmt.Sprint(expected)
+func canonicalFilterScalar(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case []byte:
+		return string(x)
+	case string:
+		return x
+	case json.Number:
+		return x.String()
+	case bool:
+		if x {
+			return "1"
+		}
+		return "0"
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case int32:
+		return strconv.FormatInt(int64(x), 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case uint32:
+		return strconv.FormatUint(uint64(x), 10)
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x >= math.MinInt64 && x <= float64(math.MaxInt64-1024) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case float32:
+		f := float64(x)
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f {
+			return strconv.FormatInt(int64(f), 10)
+		}
+		return strconv.FormatFloat(f, 'f', -1, 32)
+	default:
+		return fmt.Sprint(x)
+	}
+}
 
-	switch strings.ToLower(strings.TrimSpace(op)) {
+func evalCondition(actual any, op string, expected any) bool {
+	normOp := strings.ToLower(strings.TrimSpace(op))
+
+	// Explicit SQL NULL handling: NULL never satisfies ordering, contains, or equality with non-NULL values!
+	if actual == nil {
+		switch normOp {
+		case "is_null":
+			return true
+		case "is_not_null":
+			return false
+		case "=", "==":
+			return expected == nil
+		case "!=", "<>":
+			return expected != nil
+		default:
+			return false
+		}
+	}
+	if expected == nil {
+		switch normOp {
+		case "=", "==":
+			return false
+		case "!=", "<>":
+			return true
+		default:
+			return false
+		}
+	}
+
+	aStr := canonicalFilterScalar(actual)
+	eStr := canonicalFilterScalar(expected)
+
+	switch normOp {
 	case "=", "==":
+		if ai, aok := toInt64Exact(actual); aok {
+			if ei, eok := toInt64Exact(expected); eok {
+				return ai == ei
+			}
+		}
 		return aStr == eStr
 	case "!=", "<>":
+		if ai, aok := toInt64Exact(actual); aok {
+			if ei, eok := toInt64Exact(expected); eok {
+				return ai != ei
+			}
+		}
 		return aStr != eStr
 	case "contains":
 		return strings.Contains(aStr, eStr)
@@ -125,12 +359,17 @@ func evalCondition(actual any, op string, expected any) bool {
 	case "not_in":
 		return !inList(aStr, expected)
 	case ">", ">=", "<", "<=":
+		if ai, aok := toInt64Exact(actual); aok {
+			if ei, eok := toInt64Exact(expected); eok {
+				return compareInt64Ordered(ai, ei, normOp)
+			}
+		}
 		af, aOk := toFloat64(actual)
 		ef, eOk := toFloat64(expected)
 		if aOk && eOk {
-			return compareOrdered(af, ef, op)
+			return compareOrdered(af, ef, normOp)
 		}
-		return compareStringOrdered(aStr, eStr, op)
+		return compareStringOrdered(aStr, eStr, normOp)
 	default:
 		return false
 	}
@@ -140,7 +379,7 @@ func inList(val string, expected any) bool {
 	switch list := expected.(type) {
 	case []any:
 		for _, item := range list {
-			if fmt.Sprint(item) == val {
+			if item != nil && canonicalFilterScalar(item) == val {
 				return true
 			}
 		}
@@ -160,24 +399,100 @@ func inList(val string, expected any) bool {
 	return false
 }
 
+func toInt64Exact(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case int32:
+		return int64(x), true
+	case int16:
+		return int64(x), true
+	case int8:
+		return int64(x), true
+	case uint:
+		if uint64(x) <= math.MaxInt64 {
+			return int64(x), true
+		}
+		return 0, false
+	case uint64:
+		if x <= math.MaxInt64 {
+			return int64(x), true
+		}
+		return 0, false
+	case uint32:
+		return int64(x), true
+	case json.Number:
+		i, err := x.Int64()
+		return i, err == nil
+	case []byte:
+		i, err := strconv.ParseInt(strings.TrimSpace(string(x)), 10, 64)
+		return i, err == nil
+	case string:
+		i, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return i, err == nil
+	case float64:
+		if !math.IsNaN(x) && !math.IsInf(x, 0) && math.Trunc(x) == x && x >= -9007199254740992 && x <= 9007199254740992 {
+			return int64(x), true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
 func toFloat64(v any) (float64, bool) {
 	switch x := v.(type) {
+	case nil:
+		return 0, false
 	case int:
 		return float64(x), true
 	case int64:
 		return float64(x), true
 	case int32:
 		return float64(x), true
+	case uint64:
+		return float64(x), true
+	case uint32:
+		return float64(x), true
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0, false
+		}
 		return x, true
 	case float32:
-		return float64(x), true
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	case []byte:
+		f, err := strconv.ParseFloat(strings.TrimSpace(string(x)), 64)
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 	case string:
 		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return f, err == nil
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 	default:
-		f, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(v)), 64)
-		return f, err == nil
+		return 0, false
+	}
+}
+
+func compareInt64Ordered(a, b int64, op string) bool {
+	switch op {
+	case ">":
+		return a > b
+	case ">=":
+		return a >= b
+	case "<":
+		return a < b
+	case "<=":
+		return a <= b
+	default:
+		return false
 	}
 }
 
@@ -211,22 +526,58 @@ func compareStringOrdered(a, b string, op string) bool {
 	}
 }
 
+// PrimaryKeyColumns returns the ordered list of primary key column names
+// (supports both single PK "order_id" and composite PK "tenant_id,order_id").
+func (r *SyncRule) PrimaryKeyColumns() []string {
+	parts := strings.Split(r.PrimaryKey, ",")
+	cols := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if c := strings.TrimSpace(p); c != "" {
+			cols = append(cols, c)
+		}
+	}
+	if len(cols) == 0 {
+		return []string{"id"}
+	}
+	return cols
+}
+
 // ProjectColumns filters row columns according to IncludeColumns / ExcludeColumns,
-// always preserving PrimaryKey and OwnerColumn so routing & apply remain valid.
+// always preserving PrimaryKey columns, OwnerColumn, and RowFilters columns so downstream
+// routing, filtering, and Merkle reconciliation never false-drift.
 func (r *SyncRule) ProjectColumns(row map[string]any) map[string]any {
 	if row == nil {
 		return nil
 	}
+	// Fast-path: 90%+ rules sync all columns (zero IncludeColumns & zero ExcludeColumns).
+	if len(r.IncludeColumns) == 0 && len(r.ExcludeColumns) == 0 {
+		out := make(map[string]any, len(row))
+		for k, v := range row {
+			out[k] = v
+		}
+		return out
+	}
 	out := make(map[string]any, len(row))
+	mandatory := make(map[string]bool, 4+len(r.RowFilters))
+	for _, c := range r.PrimaryKeyColumns() {
+		mandatory[c] = true
+	}
+	if r.OwnerColumn != "" {
+		mandatory[r.OwnerColumn] = true
+	}
+	for _, f := range r.RowFilters {
+		if f.Column != "" {
+			mandatory[f.Column] = true
+		}
+	}
 
 	if len(r.IncludeColumns) > 0 {
-		allow := make(map[string]bool, len(r.IncludeColumns)+2)
+		allow := make(map[string]bool, len(r.IncludeColumns)+len(mandatory))
 		for _, c := range r.IncludeColumns {
 			allow[c] = true
 		}
-		allow[r.PrimaryKey] = true
-		if r.OwnerColumn != "" {
-			allow[r.OwnerColumn] = true
+		for c := range mandatory {
+			allow[c] = true
 		}
 		for k, v := range row {
 			if allow[k] {
@@ -238,7 +589,7 @@ func (r *SyncRule) ProjectColumns(row map[string]any) map[string]any {
 
 	exclude := make(map[string]bool, len(r.ExcludeColumns))
 	for _, c := range r.ExcludeColumns {
-		if c != r.PrimaryKey && c != r.OwnerColumn {
+		if !mandatory[c] {
 			exclude[c] = true
 		}
 	}
@@ -250,25 +601,58 @@ func (r *SyncRule) ProjectColumns(row map[string]any) map[string]any {
 	return out
 }
 
-// ResolveOwnerNode resolves the topology node ID owning a row based on OwnerColumn & OwnerMapping.
-func (r *SyncRule) ResolveOwnerNode(row map[string]any) string {
-	if r.ScopeType == ScopeBroadcast || r.OwnerColumn == "" || row == nil {
+// ExtractOwnerKey returns the canonical trimmed string value of OwnerColumn from a business row.
+func (r *SyncRule) ExtractOwnerKey(row map[string]any) string {
+	if r == nil || r.OwnerColumn == "" || row == nil {
 		return ""
 	}
 	raw, ok := row[r.OwnerColumn]
 	if !ok || raw == nil {
 		return ""
 	}
-	val := strings.TrimSpace(fmt.Sprint(raw))
+	return strings.TrimSpace(canonicalFilterScalar(raw))
+}
+
+// ResolveOwnerCode maps a raw business code (from OwnerColumn or OwnerLookup ValueColumn)
+// to a topology node ID using precedence: rule.OwnerMapping -> Topology Node.BizCodes -> raw code.
+func (r *SyncRule) ResolveOwnerCode(code string, topo *topology.Topology) string {
+	val := strings.TrimSpace(code)
 	if val == "" {
 		return ""
 	}
-	if r.OwnerMapping != nil {
+	if r != nil && r.OwnerMapping != nil {
 		if mapped, exists := r.OwnerMapping[val]; exists {
 			return mapped
 		}
 	}
+	if topo != nil {
+		if nodeID, ok := topo.ResolveNodeByBizCode(val); ok {
+			return nodeID
+		}
+	}
 	return val
+}
+
+// ResolveOwnerNode resolves the topology node ID owning a row based on OwnerColumn & OwnerMapping.
+// For full 3-mode resolution (including Node.BizCodes, LOOKUP dimension tables, and AUTO_ORIGIN sidecar),
+// use NodeEngine.ResolveRowOwner.
+func (r *SyncRule) ResolveOwnerNode(row map[string]any) string {
+	return r.ResolveOwnerNodeWithTopo(row, nil)
+}
+
+// ResolveOwnerNodeWithTopo resolves column-based row ownership with rule OwnerMapping and Topology Node.BizCodes.
+func (r *SyncRule) ResolveOwnerNodeWithTopo(row map[string]any, topo *topology.Topology) string {
+	if r == nil || r.ScopeType == ScopeBroadcast || r.OwnerColumn == "" || row == nil {
+		return ""
+	}
+	if r.EffectiveOwnerMode() == OwnerModeAutoOrigin {
+		return ""
+	}
+	val := r.ExtractOwnerKey(row)
+	if val == "" {
+		return ""
+	}
+	return r.ResolveOwnerCode(val, topo)
 }
 
 // ComputeTargetScope returns the exact set of topology node IDs that MUST hold a copy of the row.
@@ -331,6 +715,204 @@ func (r *SyncRule) AllowDirection(topo *topology.Topology, originNodeID, targetN
 	}
 }
 
+// IsNodeInRawScope tests in O(1) time with ZERO allocations whether nodeID belongs to ComputeTargetScope(topo, ownerNodeID).
+func (r *SyncRule) IsNodeInRawScope(topo *topology.Topology, nodeID, ownerNodeID string) bool {
+	if topo == nil || r == nil || nodeID == "" {
+		return false
+	}
+	if _, ok := topo.Get(nodeID); !ok {
+		return false
+	}
+	if r.ScopeType == ScopeBroadcast {
+		return true
+	}
+	if ownerNodeID == "" {
+		root := topo.Root()
+		return root != nil && root.ID == nodeID
+	}
+	if _, ok := topo.Get(ownerNodeID); !ok {
+		root := topo.Root()
+		return root != nil && root.ID == nodeID
+	}
+	if nodeID == ownerNodeID || topo.IsAncestor(nodeID, ownerNodeID) {
+		return true
+	}
+	return r.CascadeToDescendants && topo.IsAncestor(ownerNodeID, nodeID)
+}
+
+// IsNodeInEffectiveScope tests in O(1) time with ZERO allocations whether nodeID belongs to
+// EffectiveTargetScope(topo, ownerNodeID, originNodeID).
+func (r *SyncRule) IsNodeInEffectiveScope(topo *topology.Topology, nodeID, ownerNodeID, originNodeID string) bool {
+	if !r.IsNodeInRawScope(topo, nodeID, ownerNodeID) {
+		return false
+	}
+	return nodeID == originNodeID || r.AllowDirection(topo, originNodeID, nodeID)
+}
+
+// NodeInEventScope tests with ZERO allocations whether nodeID belongs to an event's effective target scope.
+func NodeInEventScope(topo *topology.Topology, rule *SyncRule, nodeID, op, ownerNodeID, originNodeID string, targetNodes []string) bool {
+	if topo == nil || nodeID == "" {
+		return false
+	}
+	if len(targetNodes) > 0 {
+		for _, id := range targetNodes {
+			if id == nodeID {
+				return true
+			}
+		}
+		return false
+	}
+	if op == "DDL" {
+		_, ok := topo.Get(nodeID)
+		return ok
+	}
+	if rule == nil || !rule.Enabled {
+		return false
+	}
+	return rule.IsNodeInEffectiveScope(topo, nodeID, ownerNodeID, originNodeID)
+}
+
+// ShouldRouteEventToNeighbor evaluates the N-level loop-free tree routing theorem + hop/TTL guards
+// in O(1) time with ZERO heap allocations (100% mathematically equivalent to ComputeEventTargetScope + ShouldRouteToNeighborWithHops).
+// Exploits materialized path prefix checks and the upward-closure invariant of rawScope in a tree.
+func ShouldRouteEventToNeighbor(
+	topo *topology.Topology,
+	rule *SyncRule,
+	currentNodeID, neighborID, op, ownerNodeID, originNodeID, receivedFrom string,
+	targetNodes, hops []string,
+) bool {
+	if topo == nil || neighborID == "" || neighborID == currentNodeID || neighborID == originNodeID || neighborID == receivedFrom {
+		return false
+	}
+	if len(hops) > 0 {
+		maxHops := len(topo.Nodes) + 4
+		if len(hops) >= maxHops {
+			return false
+		}
+		for _, h := range hops {
+			if h == neighborID {
+				return false
+			}
+		}
+	}
+
+	goingDown := topo.IsAncestor(currentNodeID, neighborID)
+	goingUp := !goingDown && topo.IsAncestor(neighborID, currentNodeID)
+	if !goingDown && !goingUp {
+		return false
+	}
+
+	// Explicit target list (e.g. REVOKE_DELETE / targeted repair)
+	if len(targetNodes) > 0 {
+		if goingDown {
+			for _, t := range targetNodes {
+				if topo.IsInSubtree(neighborID, t) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, t := range targetNodes {
+			if !topo.IsInSubtree(currentNodeID, t) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Schema DDL broadcasts to all topology nodes: neighborID is always a valid in-tree node
+	// inside Subtree(neighborID) when goingDown, and outside Subtree(currentNodeID) when goingUp.
+	if op == "DDL" {
+		return true
+	}
+
+	if rule == nil || !rule.Enabled {
+		return false
+	}
+
+	dir := rule.Direction
+	if originNodeID == "" {
+		dir = DirectionBidirectional
+	}
+
+	if rule.ScopeType == ScopeBroadcast {
+		switch dir {
+		case DirectionUpOnly:
+			if _, ok := topo.Get(originNodeID); !ok {
+				return false
+			}
+			if goingDown {
+				return topo.IsInSubtree(neighborID, originNodeID)
+			}
+			return true // root is in AncestorsAndSelf(origin) and strictly outside Subtree(currentNodeID)
+		case DirectionDownOnly:
+			if _, ok := topo.Get(originNodeID); !ok {
+				return false
+			}
+			if goingDown {
+				return topo.IsInSubtree(originNodeID, neighborID) || topo.IsInSubtree(neighborID, originNodeID)
+			}
+			return !topo.IsInSubtree(currentNodeID, originNodeID)
+		default: // BIDIRECTIONAL / ""
+			return true
+		}
+	}
+
+	// ScopeSubtreeRouted: rawScope is upward-closed (contains root whenever non-empty).
+	root := topo.Root()
+	if root == nil {
+		return false
+	}
+	_, ownerExists := topo.Get(ownerNodeID)
+	if ownerNodeID == "" || !ownerExists {
+		// rawScope = {root.ID}
+		if root.ID != originNodeID && !rule.AllowDirection(topo, originNodeID, root.ID) {
+			return false
+		}
+		if goingDown {
+			return topo.IsInSubtree(neighborID, root.ID)
+		}
+		return !topo.IsInSubtree(currentNodeID, root.ID)
+	}
+
+	switch dir {
+	case DirectionUpOnly:
+		if _, ok := topo.Get(originNodeID); !ok {
+			return false
+		}
+		if goingDown {
+			// Upward-closure theorem: Subtree(neighbor) ∩ AncestorsAndSelf(origin) ∩ rawScope != ∅
+			// iff origin ∈ Subtree(neighbor) AND neighbor ∈ rawScope.
+			return topo.IsInSubtree(neighborID, originNodeID) && rule.IsNodeInRawScope(topo, neighborID, ownerNodeID)
+		}
+		return true // root ∈ rawScope ∩ AncestorsAndSelf(origin) and root ∉ Subtree(currentNodeID)
+	case DirectionDownOnly:
+		if _, ok := topo.Get(originNodeID); !ok {
+			return false
+		}
+		if goingDown {
+			if topo.IsInSubtree(originNodeID, neighborID) {
+				return rule.IsNodeInRawScope(topo, neighborID, ownerNodeID)
+			}
+			if topo.IsInSubtree(neighborID, originNodeID) {
+				return rule.IsNodeInRawScope(topo, originNodeID, ownerNodeID)
+			}
+			return false
+		}
+		// Upward-closure theorem: (Subtree(origin) ∩ rawScope) \ Subtree(current) != ∅
+		// iff origin ∉ Subtree(current) AND origin ∈ rawScope.
+		return !topo.IsInSubtree(currentNodeID, originNodeID) && rule.IsNodeInRawScope(topo, originNodeID, ownerNodeID)
+	default: // BIDIRECTIONAL / ""
+		if goingDown {
+			if topo.IsInSubtree(neighborID, ownerNodeID) {
+				return true
+			}
+			return rule.CascadeToDescendants && topo.IsInSubtree(ownerNodeID, neighborID)
+		}
+		return true // root ∈ rawScope and root ∉ Subtree(currentNodeID)
+	}
+}
+
 // EffectiveTargetScope applies Direction filtering on top of ComputeTargetScope.
 func (r *SyncRule) EffectiveTargetScope(topo *topology.Topology, ownerNodeID, originNodeID string) map[string]bool {
 	raw := r.ComputeTargetScope(topo, ownerNodeID)
@@ -341,6 +923,23 @@ func (r *SyncRule) EffectiveTargetScope(topo *topology.Topology, ownerNodeID, or
 		}
 	}
 	return out
+}
+
+// ShouldRouteToNeighborWithHops enforces both the loop-free tree routing theorem and explicit
+// hop-chain cycle / TTL protection (critical during triangle failover bypasses & topology reparenting).
+func ShouldRouteToNeighborWithHops(topo *topology.Topology, currentNodeID, neighborID, originNodeID, receivedFrom string, hops []string, targetScope map[string]bool) bool {
+	if topo != nil && len(hops) > 0 {
+		maxHops := len(topo.Nodes) + 4
+		if len(hops) >= maxHops {
+			return false
+		}
+		for _, h := range hops {
+			if h == neighborID {
+				return false
+			}
+		}
+	}
+	return ShouldRouteToNeighbor(topo, currentNodeID, neighborID, originNodeID, receivedFrom, targetScope)
 }
 
 // ShouldRouteToNeighbor implements the loop-free N-level tree relay routing theorem:

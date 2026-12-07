@@ -2,11 +2,13 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/treesync/treesync/internal/conflict"
 	"github.com/treesync/treesync/internal/model"
@@ -23,7 +25,7 @@ func ValidateIdentifier(ident string) error {
 	return nil
 }
 
-// DBAdapter is the pluggable storage dialect abstraction (MySQL 8.0, SQLite, extensible to PG/DM8).
+// DBAdapter is the pluggable storage dialect abstraction (MySQL 5.6~9.x, MariaDB, PostgreSQL 10+, SQLite).
 type DBAdapter interface {
 	DriverName() string
 	Close() error
@@ -85,18 +87,45 @@ type DBAdapter interface {
 	// Config persistence
 	SaveConfig(ctx context.Context, key string, version int64, payload []byte) error
 	LoadConfig(ctx context.Context, key string) (version int64, payload []byte, found bool, err error)
+
+	// Safe watermark-bounded history retention GC (never deletes outbox events above min peer checkpoint)
+	PruneHistory(ctx context.Context, maxOutboxSeq int64, outboxBefore, appliedBefore time.Time) (outboxDeleted int64, appliedDeleted int64, err error)
 }
 
-// OpenAdapter creates a DBAdapter for the given driver ("mysql" or "sqlite").
+// DBPoolStatsAdapter is optionally implemented by sql.DB-backed storage adapters to expose
+// live connection-pool utilization metrics (open/in-use/idle/wait_count) to Prometheus /metrics.
+type DBPoolStatsAdapter interface {
+	DBStats() sql.DBStats
+}
+
+// OpenAdapter creates a DBAdapter for any registered driver ("mysql", "mariadb", "postgres", "sqlite", or custom).
 func OpenAdapter(driver, dsn string) (DBAdapter, error) {
-	switch strings.ToLower(strings.TrimSpace(driver)) {
-	case "sqlite", "sqlite3":
-		return NewSQLiteAdapter(dsn)
-	case "mysql":
-		return NewMySQLAdapter(dsn)
-	default:
-		return nil, fmt.Errorf("unsupported database driver: %q (supported: mysql, sqlite)", driver)
+	return OpenAdapterWithConfig(driver, dsn, "", "")
+}
+
+// OpenAdapterWithOptions creates a DBAdapter with an optional dedicated metadata database/schema
+// (metaDB is used by MySQL/MariaDB as a dedicated sidecar database and by PostgreSQL as a dedicated
+// sidecar schema while preserving single-instance cross-schema ACID transactions).
+func OpenAdapterWithOptions(driver, dsn, metaDB string) (DBAdapter, error) {
+	return OpenAdapterWithConfig(driver, dsn, "", metaDB)
+}
+
+// OpenAdapterWithConfig creates a DBAdapter with optional business schema (PostgreSQL) and dedicated metadata DB/schema.
+func OpenAdapterWithConfig(driver, dsn, bizSchema, metaDB string) (DBAdapter, error) {
+	return OpenAdapterWithAdapterOptions(driver, AdapterOptions{
+		DSN:       dsn,
+		BizSchema: bizSchema,
+		MetaDB:    metaDB,
+	})
+}
+
+// OpenAdapterWithAdapterOptions resolves a DBAdapter from the dynamic driver registry with full pool & schema options.
+func OpenAdapterWithAdapterOptions(driver string, opts AdapterOptions) (DBAdapter, error) {
+	fn, ok := lookupDriverFactory(driver)
+	if !ok {
+		return nil, fmt.Errorf("unsupported database driver: %q (registered: %s)", driver, strings.Join(SupportedDrivers(), ", "))
 	}
+	return fn(opts)
 }
 
 // FilterColumnsForTarget filters row columns against existing target table columns
@@ -129,6 +158,16 @@ func marshalJSON(v any) string {
 	if v == nil {
 		return ""
 	}
+	switch x := v.(type) {
+	case []string:
+		if len(x) == 0 {
+			return ""
+		}
+	case map[string]any:
+		if len(x) == 0 {
+			return ""
+		}
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return ""
@@ -137,18 +176,28 @@ func marshalJSON(v any) string {
 }
 
 func unmarshalMap(s string) map[string]any {
-	if strings.TrimSpace(s) == "" {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "{}" || s == "null" {
 		return nil
 	}
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
 	var m map[string]any
-	if err := json.Unmarshal([]byte(s), &m); err != nil {
+	if err := dec.Decode(&m); err != nil {
 		return nil
 	}
+	model.NormalizeJSONMap(m)
 	return m
 }
 
+// normalizeJSONNumberMap delegates to model.NormalizeJSONMap (preserving int64 and >15-digit decimals without wasted map writes).
+func normalizeJSONNumberMap(m map[string]any) {
+	model.NormalizeJSONMap(m)
+}
+
 func unmarshalStrings(s string) []string {
-	if strings.TrimSpace(s) == "" {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "[]" || s == "null" {
 		return nil
 	}
 	var arr []string

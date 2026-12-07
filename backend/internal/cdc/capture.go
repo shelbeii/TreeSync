@@ -2,8 +2,15 @@ package cdc
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/treesync/treesync/internal/model"
@@ -14,14 +21,33 @@ import (
 
 // CapturePlugin is the pluggable Change Data Capture interface.
 // Built-in implementations:
-//   - trigger_outbox (default, transactional, MySQL & SQLite)
-//   - mysql_binlog   (MySQL ROW binlog streaming contract with _sync_tx_marker loop filter)
+//   - trigger_outbox (default, transactional, MySQL / MariaDB / PostgreSQL / SQLite)
+//   - mysql_binlog   (native MySQL/MariaDB ROW binlog streaming with _sync_tx_marker loop filter)
 //   - watermark_poll (zero-DDL polling fallback)
+//
+// Plugins holding background streams (such as MySQLBinlogCapture) may additionally implement io.Closer.
 type CapturePlugin interface {
 	Mode() topology.CaptureMode
 	Configure(ctx context.Context, db storage.DBAdapter, activeRules []*rules.SyncRule) error
 	Poll(ctx context.Context, db storage.DBAdapter, limit int) ([]model.RawChange, error)
 	Ack(ctx context.Context, db storage.DBAdapter, upToID int64) error
+}
+
+// PendingTriggerHealer is optionally implemented by capture plugins (e.g., TriggerOutboxCapture)
+// that defer trigger installation for configured tables absent from the local DB during Configure().
+// When those tables are created later (e.g., manually via SQL), EnsurePendingTables auto-installs triggers.
+type PendingTriggerHealer interface {
+	HasPendingTables() bool
+	EnsurePendingTables(ctx context.Context, db storage.DBAdapter) ([]string, error)
+}
+
+// HACaptureController is optionally implemented by streaming capture plugins (e.g., MySQLBinlogCapture)
+// to support Active-Standby HA gating: a warm standby must not open a binlog stream or buffer stale T0 events,
+// and on leadership transitions must discard stale buffered state and resume from the latest persisted checkpoint.
+type HACaptureController interface {
+	SetStandby(standby bool)
+	PauseForStandby() error
+	ResumeAsLeader(ctx context.Context, db storage.DBAdapter, activeRules []*rules.SyncRule) error
 }
 
 // Factory constructs a CapturePlugin instance.
@@ -60,17 +86,26 @@ func Create(mode topology.CaptureMode) CapturePlugin {
 type TriggerOutboxCapture struct {
 	mu              sync.Mutex
 	installedTables map[string]bool
+	pendingTables   map[string]*rules.SyncRule // enabled rule tables absent from DB at Configure() time
+	hasPending      atomic.Bool                // lock-free O(1) indicator so steady state has zero overhead
 	lastRawID       int64
 }
+
+var _ PendingTriggerHealer = (*TriggerOutboxCapture)(nil)
 
 func NewTriggerOutboxCapture() *TriggerOutboxCapture {
 	return &TriggerOutboxCapture{
 		installedTables: make(map[string]bool),
+		pendingTables:   make(map[string]*rules.SyncRule),
 	}
 }
 
 func (c *TriggerOutboxCapture) Mode() topology.CaptureMode {
 	return topology.CaptureTriggerOutbox
+}
+
+func (c *TriggerOutboxCapture) HasPendingTables() bool {
+	return c.hasPending.Load()
 }
 
 func (c *TriggerOutboxCapture) Configure(ctx context.Context, db storage.DBAdapter, activeRules []*rules.SyncRule) error {
@@ -79,20 +114,27 @@ func (c *TriggerOutboxCapture) Configure(ctx context.Context, db storage.DBAdapt
 
 	wanted := make(map[string]*rules.SyncRule)
 	for _, r := range activeRules {
-		if r.Enabled {
-			wanted[r.TableName] = r
+		if r != nil && r.Enabled {
+			wanted[r.TableName] = r.DeepCopy()
 		}
 	}
 
-	// Drop triggers for tables no longer enabled
+	var firstErr error
+	// Drop triggers for tables no longer enabled.
 	for tbl := range c.installedTables {
 		if _, ok := wanted[tbl]; !ok {
-			_ = db.DropTriggers(ctx, tbl)
+			if err := db.DropTriggers(ctx, tbl); err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("drop triggers for %s: %w", tbl, err)
+				}
+				continue
+			}
 			delete(c.installedTables, tbl)
 		}
 	}
 
-	// Ensure triggers for all enabled tables that currently exist in this DB
+	// Ensure triggers for all enabled tables that currently exist in this DB;
+	// track absent tables in pendingTables so late manual CREATE TABLE self-heals automatically.
 	existingTables, err := db.ListTables(ctx)
 	if err != nil {
 		return err
@@ -102,16 +144,77 @@ func (c *TriggerOutboxCapture) Configure(ctx context.Context, db storage.DBAdapt
 		tableSet[t] = true
 	}
 
-	for tbl, r := range wanted {
+	wantedNames := make([]string, 0, len(wanted))
+	for tbl := range wanted {
+		wantedNames = append(wantedNames, tbl)
+	}
+	sort.Strings(wantedNames)
+
+	nextPending := make(map[string]*rules.SyncRule)
+	for _, tbl := range wantedNames {
+		r := wanted[tbl]
+		if !tableSet[tbl] {
+			delete(c.installedTables, tbl)
+			nextPending[tbl] = r
+			continue
+		}
+		if err := db.EnsureTriggers(ctx, r); err != nil {
+			// Keep failed table (and any remaining tables that fail) in pendingTables so EnsurePendingTables
+			// or the next Configure() cleanly recovers after a mid-way failure!
+			nextPending[tbl] = r
+			if firstErr == nil {
+				firstErr = fmt.Errorf("configure triggers for %s: %w", tbl, err)
+			}
+			continue
+		}
+		c.installedTables[tbl] = true
+	}
+	c.pendingTables = nextPending
+	c.hasPending.Store(len(nextPending) > 0)
+	return firstErr
+}
+
+// EnsurePendingTables checks whether any deferred rule tables have since been created in the local DB,
+// automatically installs their CDC triggers, and removes healed tables from the pending set.
+func (c *TriggerOutboxCapture) EnsurePendingTables(ctx context.Context, db storage.DBAdapter) ([]string, error) {
+	if !c.hasPending.Load() {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.pendingTables) == 0 {
+		c.hasPending.Store(false)
+		return nil, nil
+	}
+
+	existingTables, err := db.ListTables(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tableSet := make(map[string]bool, len(existingTables))
+	for _, t := range existingTables {
+		tableSet[t] = true
+	}
+
+	var healed []string
+	var firstErr error
+	for tbl, r := range c.pendingTables {
 		if !tableSet[tbl] {
 			continue
 		}
 		if err := db.EnsureTriggers(ctx, r); err != nil {
-			return fmt.Errorf("configure triggers for %s: %w", tbl, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("auto-install triggers for late-created table %s: %w", tbl, err)
+			}
+			continue
 		}
 		c.installedTables[tbl] = true
+		delete(c.pendingTables, tbl)
+		healed = append(healed, tbl)
 	}
-	return nil
+	c.hasPending.Store(len(c.pendingTables) > 0)
+	sort.Strings(healed)
+	return healed, firstErr
 }
 
 func (c *TriggerOutboxCapture) Poll(ctx context.Context, db storage.DBAdapter, limit int) ([]model.RawChange, error) {
@@ -125,31 +228,75 @@ func (c *TriggerOutboxCapture) Ack(ctx context.Context, db storage.DBAdapter, up
 	if upToID <= 0 {
 		return nil
 	}
+	if err := db.DeleteRawChangesUpTo(ctx, upToID); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	if upToID > c.lastRawID {
 		c.lastRawID = upToID
 	}
 	c.mu.Unlock()
-	return db.DeleteRawChangesUpTo(ctx, upToID)
+	return nil
 }
 
 // --- 2. WatermarkPollCapture (Zero-DDL Legacy DB Fallback Plugin) ---
 
-type WatermarkPollCapture struct {
-	mu           sync.Mutex
-	watermarkCol string
-	rules        []*rules.SyncRule
-	lastSnapshot map[string]map[string]string // table -> pk -> watermark value
-	seqCounter   int64
+const (
+	watermarkCheckpointKey = "watermark_poll_checkpoint"
+	watermarkPendingKey    = "watermark_poll_pending"
+)
+
+type watermarkPendingEntry struct {
+	RawID      int64
+	TableName  string
+	PKValue    string
+	Watermark  string
+	CursorNext string // keyset cursor position after this row (or "" if wrapped to table end)
+	Change     model.RawChange
 }
+
+type watermarkPendingBatch struct {
+	Entries     []watermarkPendingEntry `json:"entries"`
+	CursorAfter map[string]string       `json:"cursor_after"`
+}
+
+// WatermarkScanError identifies failed tables in a poll that may also have staged healthy-table rows.
+type WatermarkScanError struct{ Cause error }
+
+func (e *WatermarkScanError) Error() string { return e.Cause.Error() }
+func (e *WatermarkScanError) Unwrap() error { return e.Cause }
+
+type persistedWatermarkCheckpoint struct {
+	WatermarkCol string                       `json:"watermark_col"`
+	Snapshot     map[string]map[string]string `json:"snapshot"`
+	ScanCursor   map[string]string            `json:"scan_cursor"`
+	SeqCounter   int64                        `json:"seq_counter"`
+}
+
+type WatermarkPollCapture struct {
+	mu                sync.Mutex
+	watermarkCol      string
+	rules             []*rules.SyncRule
+	confirmedSnapshot map[string]map[string]string // table -> pk -> confirmed watermark
+	confirmedCursor   map[string]string            // table -> confirmed keyset scan cursor
+	confirmedVersion  int64                        // monotonic checkpoint save version
+	inFlight          *watermarkPendingBatch       // unacknowledged batch awaiting Outbox commit + Ack
+	seqCounter        int64
+	nextRule          int
+	loadedFromDB      bool
+	standby           bool
+}
+
+var _ HACaptureController = (*WatermarkPollCapture)(nil)
 
 func NewWatermarkPollCapture(watermarkCol string) *WatermarkPollCapture {
 	if watermarkCol == "" {
 		watermarkCol = "updated_at"
 	}
 	return &WatermarkPollCapture{
-		watermarkCol: watermarkCol,
-		lastSnapshot: make(map[string]map[string]string),
+		watermarkCol:      watermarkCol,
+		confirmedSnapshot: make(map[string]map[string]string),
+		confirmedCursor:   make(map[string]string),
 	}
 }
 
@@ -157,146 +304,368 @@ func (c *WatermarkPollCapture) Mode() topology.CaptureMode {
 	return topology.CaptureWatermarkPoll
 }
 
-func (c *WatermarkPollCapture) Configure(_ context.Context, _ storage.DBAdapter, activeRules []*rules.SyncRule) error {
+func (c *WatermarkPollCapture) SetStandby(standby bool) {
+	c.mu.Lock()
+	c.standby = standby
+	if standby {
+		c.inFlight = nil
+		c.loadedFromDB = false
+	}
+	c.mu.Unlock()
+}
+
+func (c *WatermarkPollCapture) PauseForStandby() error {
+	c.SetStandby(true)
+	return nil
+}
+
+func (c *WatermarkPollCapture) ResumeAsLeader(ctx context.Context, db storage.DBAdapter, activeRules []*rules.SyncRule) error {
+	c.mu.Lock()
+	c.standby = false
+	c.inFlight = nil
+	c.loadedFromDB = false
+	c.mu.Unlock()
+	return c.Configure(ctx, db, activeRules)
+}
+
+func (c *WatermarkPollCapture) loadCheckpointLocked(ctx context.Context, db storage.DBAdapter) error {
+	if c.loadedFromDB || db == nil {
+		return nil
+	}
+	ver, payload, found, err := db.LoadConfig(ctx, watermarkCheckpointKey)
+	if err != nil {
+		return fmt.Errorf("load watermark_poll checkpoint: %w", err)
+	}
+	cp := persistedWatermarkCheckpoint{
+		Snapshot:   make(map[string]map[string]string),
+		ScanCursor: make(map[string]string),
+	}
+	if found && len(payload) > 0 {
+		if err := json.Unmarshal(payload, &cp); err != nil {
+			return fmt.Errorf("decode watermark_poll checkpoint: %w", err)
+		}
+	}
+	_, payload, found, err = db.LoadConfig(ctx, watermarkPendingKey)
+	if err != nil {
+		return fmt.Errorf("load watermark_poll pending batch: %w", err)
+	}
+	var pending watermarkPendingBatch
+	if found && len(payload) > 0 {
+		if err := model.DecodeJSONPreserveNumbers(payload, &pending); err != nil {
+			return fmt.Errorf("decode watermark_poll pending batch: %w", err)
+		}
+	}
+	// ACK is written first, so a surviving pending record can include already confirmed entries.
+	seq := cp.SeqCounter
+	firstUnacked := len(pending.Entries)
+	for i, entry := range pending.Entries {
+		if entry.RawID > seq {
+			seq = entry.RawID
+			if i < firstUnacked {
+				firstUnacked = i
+			}
+		}
+	}
+	c.confirmedSnapshot = cp.Snapshot
+	c.confirmedCursor = cp.ScanCursor
+	c.confirmedVersion = ver
+	c.seqCounter = seq
+	c.inFlight = nil
+	if firstUnacked < len(pending.Entries) {
+		pending.Entries = pending.Entries[firstUnacked:]
+		c.inFlight = &pending
+	}
+	c.loadedFromDB = true
+	return nil
+}
+
+func (c *WatermarkPollCapture) Configure(ctx context.Context, db storage.DBAdapter, activeRules []*rules.SyncRule) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.rules = append([]*rules.SyncRule(nil), activeRules...)
+	c.rules = make([]*rules.SyncRule, 0, len(activeRules))
+	c.nextRule = 0
+	for _, r := range activeRules {
+		if r != nil {
+			c.rules = append(c.rules, r.DeepCopy())
+		}
+	}
+	if db != nil && !c.standby {
+		// Best-effort initial load; if DB is not initialized yet, Poll() will retry and propagate errors.
+		_ = c.loadCheckpointLocked(ctx, db)
+	}
 	return nil
+}
+
+func extractWatermarkPK(row map[string]any, pkCols []string) string {
+	if len(pkCols) <= 1 {
+		if len(pkCols) == 0 {
+			return ""
+		}
+		return formatExactPKVal(row[pkCols[0]])
+	}
+	parts := make([]string, len(pkCols))
+	for i, col := range pkCols {
+		parts[i] = formatExactPKVal(row[col])
+	}
+	return storage.EncodePKValues(parts)
+}
+
+func formatWatermarkValue(v any) string {
+	if v == nil {
+		return ""
+	}
+	if t, ok := v.(time.Time); ok {
+		return t.UTC().Format(time.RFC3339Nano)
+	}
+	return formatExactPKVal(v)
+}
+
+func buildWatermarkSourceKey(tableName, op, pk, wm string, seq int64) string {
+	sum := sha256.Sum256([]byte(tableName + "\x00" + op + "\x00" + pk + "\x00" + wm + "\x00" + strconv.FormatInt(seq, 10)))
+	return "wm2:" + hex.EncodeToString(sum[:12])
+}
+
+func cloneRawChange(rc model.RawChange) model.RawChange {
+	cp := rc
+	if rc.BeforeData != nil {
+		cp.BeforeData = make(map[string]any, len(rc.BeforeData))
+		for k, v := range rc.BeforeData {
+			cp.BeforeData[k] = v
+		}
+	}
+	if rc.AfterData != nil {
+		cp.AfterData = make(map[string]any, len(rc.AfterData))
+		for k, v := range rc.AfterData {
+			cp.AfterData[k] = v
+		}
+	}
+	return cp
 }
 
 func (c *WatermarkPollCapture) Poll(ctx context.Context, db storage.DBAdapter, limit int) ([]model.RawChange, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var changes []model.RawChange
-	for _, r := range c.rules {
-		if !r.Enabled {
-			continue
-		}
-		rows, err := db.QueryRows(ctx, r.TableName, r.PrimaryKey, "", limit)
-		if err != nil {
-			continue
-		}
-		seen, ok := c.lastSnapshot[r.TableName]
-		if !ok {
-			seen = make(map[string]string)
-			c.lastSnapshot[r.TableName] = seen
-		}
-		for _, row := range rows {
-			pk := fmt.Sprint(row[r.PrimaryKey])
-			wm := fmt.Sprint(row[c.watermarkCol])
-			prev, exists := seen[pk]
-			if !exists {
-				seen[pk] = wm
-				c.seqCounter++
-				changes = append(changes, model.RawChange{
-					RawID:      c.seqCounter,
-					TableName:  r.TableName,
-					Op:         model.OpInsert,
-					PKValue:    pk,
-					AfterData:  row,
-					CapturedAt: time.Now(),
-				})
-			} else if prev != wm {
-				seen[pk] = wm
-				c.seqCounter++
-				changes = append(changes, model.RawChange{
-					RawID:      c.seqCounter,
-					TableName:  r.TableName,
-					Op:         model.OpUpdate,
-					PKValue:    pk,
-					AfterData:  row,
-					CapturedAt: time.Now(),
-				})
-			}
-		}
+	if c.standby {
+		return nil, nil
 	}
-	return changes, nil
-}
-
-func (c *WatermarkPollCapture) Ack(_ context.Context, _ storage.DBAdapter, _ int64) error {
-	return nil
-}
-
-// --- 3. MySQLBinlogCapture (Production Binlog Contract + Graceful Raw Fallback) ---
-
-// MySQLBinlogCapture verifies MySQL ROW-format binlog readiness and reads binlog coordinates.
-// When an external/custom binlog stream feeder injects decoded ROW events via PushBinlogChange,
-// it skips transactions tagged with _sync_tx_marker to guarantee zero replication loops.
-type MySQLBinlogCapture struct {
-	mu       sync.Mutex
-	buffer   []model.RawChange
-	nextID   int64
-	fallback *TriggerOutboxCapture
-	useBinlog bool
-}
-
-func NewMySQLBinlogCapture() *MySQLBinlogCapture {
-	return &MySQLBinlogCapture{
-		fallback: NewTriggerOutboxCapture(),
+	if err := c.loadCheckpointLocked(ctx, db); err != nil {
+		return nil, err
 	}
-}
-
-func (c *MySQLBinlogCapture) Mode() topology.CaptureMode {
-	return topology.CaptureMySQLBinlog
-}
-
-func (c *MySQLBinlogCapture) Configure(ctx context.Context, db storage.DBAdapter, activeRules []*rules.SyncRule) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if mysqlDB, ok := db.(*storage.MySQLAdapter); ok {
-		var binlogFormat string
-		err := mysqlDB.DB().QueryRowContext(ctx, `SELECT @@binlog_format`).Scan(&binlogFormat)
-		if err == nil && binlogFormat == "ROW" {
-			c.useBinlog = true
-			return nil
-		}
+	if limit <= 0 {
+		limit = 200
 	}
-	// Graceful fallback to trigger_outbox when running on SQLite or MySQL without ROW binlog
-	c.useBinlog = false
-	return c.fallback.Configure(ctx, db, activeRules)
-}
 
-// PushBinlogChange allows a MySQL ROW binlog reader to feed decoded changes into the capture pipeline.
-func (c *MySQLBinlogCapture) PushBinlogChange(rc model.RawChange) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextID++
-	rc.RawID = c.nextID
-	if rc.CapturedAt.IsZero() {
-		rc.CapturedAt = time.Now()
-	}
-	c.buffer = append(c.buffer, rc)
-}
-
-func (c *MySQLBinlogCapture) Poll(ctx context.Context, db storage.DBAdapter, limit int) ([]model.RawChange, error) {
-	c.mu.Lock()
-	useBinlog := c.useBinlog
-	if useBinlog {
-		n := len(c.buffer)
-		if limit > 0 && n > limit {
+	// If the previously delivered batch has not been acknowledged (e.g. Outbox commit failed),
+	// re-deliver the exact same unconfirmed entries with identical RawIDs & SourceEventKeys.
+	if c.inFlight != nil && len(c.inFlight.Entries) > 0 {
+		n := len(c.inFlight.Entries)
+		if n > limit {
 			n = limit
 		}
 		out := make([]model.RawChange, n)
-		copy(out, c.buffer[:n])
-		c.mu.Unlock()
+		for i := 0; i < n; i++ {
+			out[i] = cloneRawChange(c.inFlight.Entries[i].Change)
+		}
 		return out, nil
 	}
-	c.mu.Unlock()
-	return c.fallback.Poll(ctx, db, limit)
+
+	var (
+		changes    []model.RawChange
+		entries    []watermarkPendingEntry
+		readErrors []error
+		stagedCur  = make(map[string]string, len(c.confirmedCursor))
+		seq        = c.seqCounter
+	)
+	for tbl, cur := range c.confirmedCursor {
+		stagedCur[tbl] = cur
+	}
+
+	for offset := range c.rules {
+		i := (c.nextRule + offset) % len(c.rules)
+		r := c.rules[i]
+		if r == nil || !r.Enabled {
+			continue
+		}
+		if len(changes) >= limit {
+			break
+		}
+		remainingBudget := limit - len(changes)
+		pkCols := r.PrimaryKeyColumns()
+		afterPK := stagedCur[r.TableName]
+		rows, err := db.QueryRows(ctx, r.TableName, r.PrimaryKey, afterPK, remainingBudget)
+		if err != nil {
+			readErrors = append(readErrors, fmt.Errorf("watermark scan %s: %w", r.TableName, err))
+			continue
+		}
+		reachedEnd := len(rows) < remainingBudget
+		seen := c.confirmedSnapshot[r.TableName]
+		lastScannedPK := afterPK
+
+		for idx, row := range rows {
+			pk := extractWatermarkPK(row, pkCols)
+			lastScannedPK = pk
+			wm := formatWatermarkValue(row[c.watermarkCol])
+			var (
+				prev   string
+				exists bool
+			)
+			if seen != nil {
+				prev, exists = seen[pk]
+			}
+			var op string
+			if !exists {
+				op = model.OpInsert
+			} else if prev != wm {
+				op = model.OpUpdate
+			} else {
+				continue
+			}
+
+			cursorAfterRow := pk
+			if reachedEnd && idx == len(rows)-1 {
+				cursorAfterRow = ""
+			}
+			seq++
+			rc := model.RawChange{
+				RawID:          seq,
+				SourceEventKey: buildWatermarkSourceKey(r.TableName, op, pk, wm, seq),
+				TableName:      r.TableName,
+				Op:             op,
+				PKValue:        pk,
+				AfterData:      row,
+				CapturedAt:     time.Now(),
+			}
+			changes = append(changes, cloneRawChange(rc))
+			entries = append(entries, watermarkPendingEntry{
+				RawID:      rc.RawID,
+				TableName:  r.TableName,
+				PKValue:    pk,
+				Watermark:  wm,
+				CursorNext: cursorAfterRow,
+				Change:     rc,
+			})
+		}
+
+		if reachedEnd {
+			stagedCur[r.TableName] = ""
+		} else if len(rows) > 0 {
+			stagedCur[r.TableName] = lastScannedPK
+		}
+	}
+
+	if len(c.rules) > 0 {
+		c.nextRule = (c.nextRule + 1) % len(c.rules)
+	}
+	var scanErr error
+	if err := errors.Join(readErrors...); err != nil {
+		scanErr = &WatermarkScanError{Cause: err}
+	}
+	if len(changes) == 0 {
+		// No unacked changes found on this scan slice -> advance idle scan cursors safely.
+		c.confirmedCursor = stagedCur
+		return nil, scanErr
+	}
+
+	batch := &watermarkPendingBatch{Entries: entries, CursorAfter: stagedCur}
+	payload, err := json.Marshal(batch)
+	if err != nil {
+		return nil, fmt.Errorf("encode watermark_poll pending batch: %w", err)
+	}
+	if err := db.SaveConfig(ctx, watermarkPendingKey, seq, payload); err != nil {
+		// A retry reloads durable state even if the save committed and its response was lost.
+		c.loadedFromDB = false
+		return nil, fmt.Errorf("persist watermark_poll pending batch: %w", err)
+	}
+	c.seqCounter = seq
+	c.inFlight = batch
+	return changes, scanErr
 }
 
-func (c *MySQLBinlogCapture) Ack(ctx context.Context, db storage.DBAdapter, upToID int64) error {
+func (c *WatermarkPollCapture) Ack(ctx context.Context, db storage.DBAdapter, upToID int64) error {
 	c.mu.Lock()
-	if c.useBinlog {
-		idx := 0
-		for idx < len(c.buffer) && c.buffer[idx].RawID <= upToID {
-			idx++
-		}
-		c.buffer = c.buffer[idx:]
-		c.mu.Unlock()
+	defer c.mu.Unlock()
+
+	if upToID <= 0 || c.inFlight == nil || len(c.inFlight.Entries) == 0 {
 		return nil
 	}
-	c.mu.Unlock()
-	return c.fallback.Ack(ctx, db, upToID)
+
+	var (
+		acked     []watermarkPendingEntry
+		remaining []watermarkPendingEntry
+	)
+	for _, ent := range c.inFlight.Entries {
+		if ent.RawID <= upToID {
+			acked = append(acked, ent)
+		} else {
+			remaining = append(remaining, ent)
+		}
+	}
+	if len(acked) == 0 {
+		return nil
+	}
+
+	// Build candidate next confirmed state without mutating in-memory state until durable save succeeds.
+	nextSnap := make(map[string]map[string]string, len(c.confirmedSnapshot)+len(acked))
+	for tbl, m := range c.confirmedSnapshot {
+		cp := make(map[string]string, len(m))
+		for pk, wm := range m {
+			cp[pk] = wm
+		}
+		nextSnap[tbl] = cp
+	}
+	nextCur := make(map[string]string, len(c.confirmedCursor)+len(c.inFlight.CursorAfter))
+	for tbl, cur := range c.confirmedCursor {
+		nextCur[tbl] = cur
+	}
+	if len(remaining) == 0 {
+		for tbl, cur := range c.inFlight.CursorAfter {
+			nextCur[tbl] = cur
+		}
+	} else {
+		for _, ent := range acked {
+			nextCur[ent.TableName] = ent.CursorNext
+		}
+	}
+	for _, ent := range acked {
+		m := nextSnap[ent.TableName]
+		if m == nil {
+			m = make(map[string]string)
+			nextSnap[ent.TableName] = m
+		}
+		m[ent.PKValue] = ent.Watermark
+	}
+
+	nextVersion := c.confirmedVersion + 1
+	if db != nil {
+		payload, err := json.Marshal(persistedWatermarkCheckpoint{
+			WatermarkCol: c.watermarkCol,
+			Snapshot:     nextSnap,
+			ScanCursor:   nextCur,
+			SeqCounter:   acked[len(acked)-1].RawID,
+		})
+		if err != nil {
+			return fmt.Errorf("marshal watermark_poll checkpoint: %w", err)
+		}
+		if err := db.SaveConfig(ctx, watermarkCheckpointKey, nextVersion, payload); err != nil {
+			return fmt.Errorf("persist watermark_poll checkpoint: %w", err)
+		}
+	}
+
+	c.confirmedSnapshot = nextSnap
+	c.confirmedCursor = nextCur
+	c.confirmedVersion = nextVersion
+	if len(remaining) == 0 {
+		c.inFlight = nil
+		// Stale payload is harmless after the durable ACK, even if clearing it fails.
+		if db != nil {
+			_ = db.SaveConfig(ctx, watermarkPendingKey, c.seqCounter, []byte("{}"))
+		}
+	} else {
+		c.inFlight = &watermarkPendingBatch{
+			Entries:     remaining,
+			CursorAfter: c.inFlight.CursorAfter,
+		}
+	}
+	return nil
 }

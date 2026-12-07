@@ -88,3 +88,85 @@ func TestSelectiveFilteringAndRouting(t *testing.T) {
 		t.Fatalf("expected branch-east & station-e1 in RevokeNodes, got %v", mig.RevokeNodes)
 	}
 }
+
+func TestWildcardRules_MatchingAndExclusion(t *testing.T) {
+	allRule := &SyncRule{
+		ID:            "rule-whole-db",
+		TableName:     "*",
+		ExcludeTables: []string{"tmp_*", "local_audit_logs"},
+		Enabled:       true,
+		SyncDDL:       true,
+		AutoDiscover:  true,
+	}
+	allRule.Normalize()
+
+	if !allRule.IsWildcard() {
+		t.Fatal("expected IsWildcard()=true for '*'")
+	}
+	if allRule.PrimaryKey != "" {
+		t.Fatalf("wildcard rule must keep PrimaryKey empty for per-table auto-detection, got %q", allRule.PrimaryKey)
+	}
+	if allRule.ScopeType != ScopeBroadcast {
+		t.Fatalf("wildcard rule without OwnerColumn should default to BROADCAST, got %s", allRule.ScopeType)
+	}
+	if !allRule.MatchesTable("biz_orders") || !allRule.MatchesTable("departments") {
+		t.Fatal("expected normal business tables to match '*'")
+	}
+	for _, blocked := range []string{"_sync_outbox", "_sync_row_meta", "sqlite_sequence", "tmp_import_1", "local_audit_logs"} {
+		if allRule.MatchesTable(blocked) {
+			t.Fatalf("table %q must be excluded by MatchesTable", blocked)
+		}
+	}
+
+	prefixRule := &SyncRule{TableName: "erp_*", Enabled: true}
+	prefixRule.Normalize()
+	if !prefixRule.MatchesTable("erp_orders") || prefixRule.MatchesTable("hr_staff") {
+		t.Fatal("glob prefix matching failed")
+	}
+}
+
+func TestRowFilters_NullAndTypedComparisons(t *testing.T) {
+	ruleNum := &SyncRule{
+		TableName:  "biz_orders",
+		PrimaryKey: "id",
+		RowFilters: []FilterCondition{{Column: "amount", Op: ">", Value: 100}},
+	}
+	if ruleNum.MatchesRow(map[string]any{"id": "1", "amount": nil}) {
+		t.Fatal("SQL NULL > 100 must evaluate to false (never string-compare '<nil>' > '100')")
+	}
+	if !ruleNum.MatchesRow(map[string]any{"id": "1", "amount": int64(250)}) {
+		t.Fatal("int64(250) > 100 must be true")
+	}
+
+	ruleNotEq := &SyncRule{
+		TableName:  "biz_orders",
+		PrimaryKey: "id",
+		RowFilters: []FilterCondition{{Column: "status", Op: "!=", Value: "LOCAL_DRAFT"}},
+	}
+	if !ruleNotEq.MatchesRow(map[string]any{"id": "1", "status": nil}) {
+		t.Fatal("NULL != 'LOCAL_DRAFT' should evaluate to true")
+	}
+	if ruleNotEq.MatchesRow(map[string]any{"id": "1", "status": []byte("LOCAL_DRAFT")}) {
+		t.Fatal("[]byte('LOCAL_DRAFT') != 'LOCAL_DRAFT' must evaluate to false")
+	}
+
+	ruleNullOps := &SyncRule{
+		TableName:      "biz_orders",
+		PrimaryKey:     "id",
+		IncludeColumns: []string{"title"},
+		RowFilters: []FilterCondition{
+			{Column: "deleted_at", Op: "is_null"},
+			{Column: "tenant_id", Op: "is_not_null"},
+		},
+	}
+	if !ruleNullOps.MatchesRow(map[string]any{"id": "1", "deleted_at": nil, "tenant_id": "t1"}) {
+		t.Fatal("is_null / is_not_null failed on valid row")
+	}
+	if ruleNullOps.MatchesRow(map[string]any{"id": "1", "deleted_at": "2026-01-01", "tenant_id": "t1"}) {
+		t.Fatal("is_null must return false on non-nil value")
+	}
+	proj := ruleNullOps.ProjectColumns(map[string]any{"id": "1", "title": "A", "deleted_at": nil, "tenant_id": "t1", "extra": "x"})
+	if _, ok := proj["tenant_id"]; !ok {
+		t.Fatal("ProjectColumns must preserve RowFilters columns so downstream nodes can re-evaluate filters")
+	}
+}

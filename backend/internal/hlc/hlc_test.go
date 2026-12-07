@@ -46,3 +46,27 @@ func TestClockMonotonicAndClockSkew(t *testing.T) {
 		t.Fatalf("round-trip mismatch: got %+v want %+v", parsed, t4)
 	}
 }
+
+func TestClockFutureDriftClampAndLogicalCarryOver(t *testing.T) {
+	baseMS := int64(1700000000000)
+	c := NewClockWithTimeFunc("node-a", func() int64 { return baseMS })
+
+	// 1. Year-2099 poisoned remote timestamp must be clamped within DefaultMaxDriftMS
+	poisoned := Timestamp{PhysicalMS: baseMS + 10*365*24*3600*1000, Logical: 0, NodeID: "bad-node"}
+	updated := c.Update(poisoned)
+	if updated.PhysicalMS > baseMS+DefaultMaxDriftMS+1 {
+		t.Fatalf("HLC failed to clamp future-clock poisoning: got PhysicalMS=%d, max allowed=%d", updated.PhysicalMS, baseMS+DefaultMaxDriftMS)
+	}
+
+	// 2. Logical carry-over at MaxLogical preserves strict %06d lexicographical monotonicity!
+	c2 := NewClockWithTimeFunc("node-b", func() int64 { return baseMS })
+	c2.last = Timestamp{PhysicalMS: baseMS, Logical: MaxLogical, NodeID: "node-b"}
+	prev := c2.last
+	next := c2.Now()
+	if next.PhysicalMS != baseMS+1 || next.Logical != 0 {
+		t.Fatalf("expected carry-over to (PhysicalMS=%d, Logical=0), got %+v", baseMS+1, next)
+	}
+	if !(prev.String() < next.String()) {
+		t.Fatalf("lexicographical monotonicity broken on carry-over: %q vs %q", prev.String(), next.String())
+	}
+}

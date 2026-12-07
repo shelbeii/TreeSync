@@ -77,19 +77,29 @@ func Compare(a, b Timestamp) int {
 	return 0
 }
 
+// DefaultMaxDriftMS caps how far ahead a remote peer's physical clock may pull the local HLC.
+// Set to 24h to remain compatible with offline intranet field stations lacking NTP while strictly
+// preventing catastrophic RTC/CMOS jumps (e.g., year 2099) from poisoning the entire cluster.
+const (
+	DefaultMaxDriftMS int64  = 24 * 60 * 60 * 1000
+	MaxLogical        uint32 = 999_999 // Preserves 6-digit %06d lexicographical ordering and prevents uint32 wrap
+)
+
 // Clock is a thread-safe Hybrid Logical Clock bound to a single node.
 type Clock struct {
-	mu      sync.Mutex
-	nodeID  string
-	last    Timestamp
-	nowFunc func() int64
+	mu         sync.Mutex
+	nodeID     string
+	last       Timestamp
+	nowFunc    func() int64
+	maxDriftMS int64
 }
 
 // NewClock constructs an HLC for nodeID.
 func NewClock(nodeID string) *Clock {
 	return &Clock{
-		nodeID: nodeID,
-		last:   Timestamp{NodeID: nodeID},
+		nodeID:     nodeID,
+		last:       Timestamp{NodeID: nodeID},
+		maxDriftMS: DefaultMaxDriftMS,
 		nowFunc: func() int64 {
 			return time.Now().UnixMilli()
 		},
@@ -105,55 +115,108 @@ func NewClockWithTimeFunc(nodeID string, nowFunc func() int64) *Clock {
 	return c
 }
 
+// SetMaxDrift configures the maximum allowed future physical clock offset accepted from remote events.
+// Pass <= 0 to restore DefaultMaxDriftMS.
+func (c *Clock) SetMaxDrift(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d <= 0 {
+		c.maxDriftMS = DefaultMaxDriftMS
+		return
+	}
+	c.maxDriftMS = d.Milliseconds()
+}
+
+func (c *Clock) safeNowMS() int64 {
+	pt := c.nowFunc()
+	if pt < 0 {
+		return 0
+	}
+	return pt
+}
+
+func (c *Clock) bumpLogicalLocked() {
+	if c.last.Logical >= MaxLogical {
+		c.last.PhysicalMS++
+		c.last.Logical = 0
+		return
+	}
+	c.last.Logical++
+}
+
 // Now generates a monotonically increasing HLC timestamp for a local event.
 func (c *Clock) Now() Timestamp {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	pt := c.nowFunc()
+	pt := c.safeNowMS()
 	if pt > c.last.PhysicalMS {
 		c.last.PhysicalMS = pt
 		c.last.Logical = 0
 	} else {
-		c.last.Logical++
+		c.bumpLogicalLocked()
 	}
 	c.last.NodeID = c.nodeID
 	return c.last
 }
 
 // Update advances the local HLC upon receiving a remote event timestamp,
-// preserving causal happens-before ordering even across skewed clocks.
+// preserving causal happens-before ordering even across skewed clocks while
+// clamping runaway future timestamps beyond maxDriftMS to prevent cluster-wide clock poisoning.
 func (c *Clock) Update(remote Timestamp) Timestamp {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	pt := c.nowFunc()
+	pt := c.safeNowMS()
+	remPhys := remote.PhysicalMS
+	if remPhys < 0 {
+		remPhys = 0
+	}
+	// Anti-poisoning guard: clamp runaway remote clocks (e.g., broken CMOS set to year 2099)
+	// so a single misconfigured edge station cannot permanently freeze cluster HLCs.
+	if c.maxDriftMS > 0 && remPhys > pt+c.maxDriftMS {
+		remPhys = pt + c.maxDriftMS
+		remote.Logical = 0
+	}
+
 	maxPhys := pt
 	if c.last.PhysicalMS > maxPhys {
 		maxPhys = c.last.PhysicalMS
 	}
-	if remote.PhysicalMS > maxPhys {
-		maxPhys = remote.PhysicalMS
+	if remPhys > maxPhys {
+		maxPhys = remPhys
 	}
 
 	switch {
-	case maxPhys == c.last.PhysicalMS && maxPhys == remote.PhysicalMS:
+	case maxPhys == c.last.PhysicalMS && maxPhys == remPhys:
 		if remote.Logical > c.last.Logical {
-			c.last.Logical = remote.Logical + 1
-		} else {
-			c.last.Logical++
+			c.last.Logical = remote.Logical
 		}
+		c.bumpLogicalLocked()
 	case maxPhys == c.last.PhysicalMS:
-		c.last.Logical++
-	case maxPhys == remote.PhysicalMS:
+		c.bumpLogicalLocked()
+	case maxPhys == remPhys:
 		c.last.PhysicalMS = maxPhys
-		c.last.Logical = remote.Logical + 1
+		c.last.Logical = remote.Logical
+		c.bumpLogicalLocked()
 	default:
 		c.last.PhysicalMS = maxPhys
 		c.last.Logical = 0
 	}
 	c.last.NodeID = c.nodeID
 	return c.last
+}
+
+// ExceedsMaxDrift reports whether remote's physical timestamp exceeds local physical time + maxDriftMS.
+// Receivers use this to reject runaway future-clock events (e.g. broken CMOS year 2099) into DLQ
+// before persisting unclamped future timestamps into _sync_row_meta or relaying them across the tree.
+func (c *Clock) ExceedsMaxDrift(remote Timestamp) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.maxDriftMS <= 0 || remote.IsZero() {
+		return false
+	}
+	return remote.PhysicalMS > c.safeNowMS()+c.maxDriftMS
 }
 
 // Current returns the most recent HLC timestamp without advancing it.
