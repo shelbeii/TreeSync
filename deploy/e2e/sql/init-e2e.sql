@@ -1,6 +1,11 @@
 -- Real MySQL 8.4 E2E Business Schema (executed on every independent MySQL 8.4 server)
 CREATE DATABASE IF NOT EXISTS treesync_biz DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE IF NOT EXISTS treesync_meta DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE IF NOT EXISTS treesync_meta_ha DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 GRANT ALL PRIVILEGES ON treesync_biz.* TO 'treesync'@'%';
+GRANT ALL PRIVILEGES ON treesync_meta.* TO 'treesync'@'%';
+GRANT ALL PRIVILEGES ON treesync_meta_ha.* TO 'treesync'@'%';
+GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'treesync'@'%';
 FLUSH PRIVILEGES;
 
 USE treesync_biz;
@@ -47,6 +52,20 @@ CREATE TABLE IF NOT EXISTS biz_finance_audit (
     amount DOUBLE NOT NULL DEFAULT 0,
     approval_state VARCHAR(32) NOT NULL DEFAULT 'PENDING',
     remark VARCHAR(500) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_station_notes (
+    note_id VARCHAR(64) PRIMARY KEY,
+    station_id VARCHAR(64) NOT NULL,
+    content VARCHAR(500) NOT NULL DEFAULT '',
+    updated_by VARCHAR(64) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_sensor_uplink (
+    reading_id VARCHAR(64) PRIMARY KEY,
+    station_id VARCHAR(64) NOT NULL,
+    val DOUBLE NOT NULL DEFAULT 0,
+    tag VARCHAR(64) NOT NULL DEFAULT ''
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS local_audit_logs (

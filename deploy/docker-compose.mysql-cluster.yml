@@ -10,11 +10,11 @@ services:
       MYSQL_DATABASE: treesync_biz
       MYSQL_USER: treesync
       MYSQL_PASSWORD: treesync123
-    command: --server-id=1 --log-bin=mysql-bin --binlog-format=ROW --auto-increment-increment=100 --auto-increment-offset=1
+    command: --server-id=1 --log-bin=mysql-bin --binlog-format=ROW --binlog-row-image=FULL --log-bin-trust-function-creators=1 --auto-increment-increment=100 --auto-increment-offset=1
     volumes:
       - ./sql/init-demo-business.sql:/docker-entrypoint-initdb.d/init.sql:ro
     ports:
-      - "33061:3306"
+      - "127.0.0.1:33061:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
       interval: 5s
@@ -28,11 +28,11 @@ services:
       MYSQL_DATABASE: treesync_biz
       MYSQL_USER: treesync
       MYSQL_PASSWORD: treesync123
-    command: --server-id=2 --log-bin=mysql-bin --binlog-format=ROW --auto-increment-increment=100 --auto-increment-offset=2
+    command: --server-id=2 --log-bin=mysql-bin --binlog-format=ROW --binlog-row-image=FULL --log-bin-trust-function-creators=1 --auto-increment-increment=100 --auto-increment-offset=2
     volumes:
       - ./sql/init-demo-business.sql:/docker-entrypoint-initdb.d/init.sql:ro
     ports:
-      - "33062:3306"
+      - "127.0.0.1:33062:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
       interval: 5s
@@ -46,11 +46,11 @@ services:
       MYSQL_DATABASE: treesync_biz
       MYSQL_USER: treesync
       MYSQL_PASSWORD: treesync123
-    command: --server-id=3 --log-bin=mysql-bin --binlog-format=ROW --auto-increment-increment=100 --auto-increment-offset=3
+    command: --server-id=3 --log-bin=mysql-bin --binlog-format=ROW --binlog-row-image=FULL --log-bin-trust-function-creators=1 --auto-increment-increment=100 --auto-increment-offset=3
     volumes:
       - ./sql/init-demo-business.sql:/docker-entrypoint-initdb.d/init.sql:ro
     ports:
-      - "33063:3306"
+      - "127.0.0.1:33063:3306"
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
       interval: 5s
@@ -66,10 +66,13 @@ services:
         condition: service_healthy
     volumes:
       - ./config/group-hq.yaml:/etc/treesync/node.yaml:ro
+    environment:
+      TREESYNC_CONSOLE_TOKEN: ${TREESYNC_CONSOLE_TOKEN:?set TREESYNC_CONSOLE_TOKEN}
+      TREESYNC_CLUSTER_SECRET: ${TREESYNC_CLUSTER_SECRET:?set TREESYNC_CLUSTER_SECRET}
     command: ["serve", "--config", "/etc/treesync/node.yaml"]
     ports:
-      - "8080:8080"
-      - "18080:18080"
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:18080:18080"
 
   treesync-branch-east:
     build:
@@ -80,9 +83,11 @@ services:
         condition: service_healthy
     volumes:
       - ./config/branch-east.yaml:/etc/treesync/node.yaml:ro
+    environment:
+      TREESYNC_CLUSTER_SECRET: ${TREESYNC_CLUSTER_SECRET:?set TREESYNC_CLUSTER_SECRET}
     command: ["serve", "--config", "/etc/treesync/node.yaml"]
     ports:
-      - "18081:18080"
+      - "127.0.0.1:18081:18080"
 
   treesync-station-e1:
     build:
@@ -93,6 +98,8 @@ services:
         condition: service_healthy
     volumes:
       - ./config/station-e1.yaml:/etc/treesync/node.yaml:ro
+    environment:
+      TREESYNC_CLUSTER_SECRET: ${TREESYNC_CLUSTER_SECRET:?set TREESYNC_CLUSTER_SECRET}
     command: ["serve", "--config", "/etc/treesync/node.yaml"]
     ports:
-      - "18082:18080"
+      - "127.0.0.1:18082:18080"

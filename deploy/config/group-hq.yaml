@@ -2,7 +2,8 @@
 node_id: "group-hq"
 listen_addr: ":18080"
 console_addr: ":8080"
-cluster_secret: "replace-with-strong-cluster-hmac-secret"
+console_token: "${TREESYNC_CONSOLE_TOKEN}"
+cluster_secret: "${TREESYNC_CLUSTER_SECRET}"
 enforce_firewall: true
 sync_interval_ms: 1500
 
@@ -16,6 +17,7 @@ nodes:
     db:
       driver: "mysql"
       dsn: "treesync:treesync123@tcp(mysql-group:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      # meta_db: "treesync_meta" # 可选：将 9 张 _sync_* 边车表隔离至同实例专用库，实现业务库零污染
       capture_mode: "trigger_outbox"
 
   - id: "branch-east"

@@ -1,0 +1,9 @@
+.git
+.gitignore
+frontend/node_modules
+backend/demo-data
+**/*.db
+**/*.db-wal
+**/*.db-shm
+.idea
+.vscode

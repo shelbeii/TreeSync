@@ -1,7 +1,7 @@
 # 分公司级节点（Level 1）生产配置文件模板 — 支持免跳板机反向连接或 SSH 跳板机隧道
 node_id: "branch-east"
 listen_addr: ":18080"
-cluster_secret: "replace-with-strong-cluster-hmac-secret"
+cluster_secret: "${TREESYNC_CLUSTER_SECRET}"
 enforce_firewall: true
 sync_interval_ms: 1500
 
@@ -34,6 +34,7 @@ nodes:
     db:
       driver: "mysql"
       dsn: "treesync:treesync123@tcp(mysql-branch-east:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      # meta_db: "treesync_meta" # 可选：将 9 张 _sync_* 边车表隔离至同实例专用库，实现业务库零污染
       capture_mode: "trigger_outbox"
 
   - id: "station-e1"

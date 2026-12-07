@@ -2,8 +2,6 @@
 FROM alpine:3.22
 WORKDIR /app
 COPY backend/bin/treesync-linux /app/treesync
-COPY frontend/dist /app/dist
-COPY docs/website/index.html /app/docs/index.html
 RUN chmod +x /app/treesync
 EXPOSE 8080 18080 2222
 ENTRYPOINT ["/app/treesync"]

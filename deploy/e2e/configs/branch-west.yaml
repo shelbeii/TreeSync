@@ -13,7 +13,6 @@ nodes:
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(172.29.0.20:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
       capture_mode: "trigger_outbox"
 
   - id: "branch-east"
@@ -27,12 +26,10 @@ nodes:
       host: "172.29.1.11"
       port: 2222
       username: "jumpuser"
-      password: "jump-pass-2026"
     allow_direct_failover: false
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(172.29.1.21:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
       capture_mode: "trigger_outbox"
 
   - id: "branch-west"
@@ -58,7 +55,6 @@ nodes:
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(172.29.1.31:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
       capture_mode: "trigger_outbox"
 
   - id: "station-e2"
@@ -71,8 +67,8 @@ nodes:
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(172.29.1.41:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
-      capture_mode: "trigger_outbox"
+      meta_db: "treesync_meta"
+      capture_mode: "mysql_binlog"
 
   - id: "station-w1"
     name: "成都一号站 (Station W1)"
@@ -84,7 +80,6 @@ nodes:
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(172.29.2.31:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
       capture_mode: "trigger_outbox"
 
 rules:
@@ -149,6 +144,30 @@ rules:
     cascade_to_descendants: false
     direction: "BIDIRECTIONAL"
     conflict_strategy: "MANUAL_REVIEW"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "rule-station-notes"
+    name: "站点备注（HLC 最后写入胜出）"
+    table_name: "biz_station_notes"
+    enabled: true
+    primary_key: "note_id"
+    scope_type: "SUBTREE_ROUTED"
+    owner_column: "station_id"
+    cascade_to_descendants: false
+    direction: "BIDIRECTIONAL"
+    conflict_strategy: "HLC_LWW"
+    schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "rule-sensor-uplink"
+    name: "传感器单向上报（UP_ONLY）"
+    table_name: "biz_sensor_uplink"
+    enabled: true
+    primary_key: "reading_id"
+    scope_type: "SUBTREE_ROUTED"
+    owner_column: "station_id"
+    cascade_to_descendants: false
+    direction: "UP_ONLY"
+    conflict_strategy: "HLC_LWW"
     schema_mismatch_policy: "IGNORE_EXTRA_COLS"
 
   - id: "rule-local-logs"

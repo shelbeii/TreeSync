@@ -1,0 +1,157 @@
+# ==============================================================================
+# TreeSync Multi-Database & Version Matrix Real Integration Stack
+# Covers:
+#   - MySQL 5.6 (Antelope 767-byte PK limit + CONCAT trigger fallback + VALUES() upsert)
+#   - MySQL 5.7 (JSON_OBJECT trigger + VALUES() upsert + ROW binlog)
+#   - MySQL 8.0 (AS _ts_new row-alias zero-warning upsert + ROW binlog)
+#   - MySQL 8.4 LTS (SHOW BINARY LOG STATUS + native ROW binlog zero-trigger sync)
+#   - MySQL 9.x (Innovation release forward compatibility)
+#   - MariaDB 11.4 LTS (MariaDB flavor detection + VALUES() upsert + MariadbGTIDEvent binlog)
+#   - PostgreSQL 17 (Dedicated meta schema + transaction-local GUC loop guard + cross-DB sync with MySQL)
+# ==============================================================================
+
+services:
+  mysql-56:
+    image: mysql:5.6
+    container_name: ts-matrix-mysql56
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: treesync_biz
+    command:
+      - --server-id=56
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "127.0.0.1:33256:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-prootpass"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mysql-57:
+    image: mysql:5.7
+    container_name: ts-matrix-mysql57
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: treesync_biz
+    command:
+      - --server-id=57
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --character-set-server=utf8mb4
+    ports:
+      - "127.0.0.1:33257:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-prootpass"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mysql-80:
+    image: mysql:8.0
+    container_name: ts-matrix-mysql80
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: treesync_biz
+    command:
+      - --server-id=80
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=32M
+      - --performance-schema=OFF
+    ports:
+      - "127.0.0.1:33280:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -prootpass --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mysql-84:
+    image: mysql:8.4
+    container_name: ts-matrix-mysql84
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: treesync_biz
+    command:
+      - --server-id=84
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=32M
+      - --performance-schema=OFF
+    ports:
+      - "127.0.0.1:33284:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -prootpass --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mysql-9:
+    image: mysql:9
+    container_name: ts-matrix-mysql9
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: treesync_biz
+    command:
+      - --server-id=90
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=32M
+      - --performance-schema=OFF
+    ports:
+      - "127.0.0.1:33290:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -prootpass --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mariadb-114:
+    image: ${MATRIX_MARIADB_IMAGE:-mariadb:11.4}
+    container_name: ts-matrix-mariadb
+    environment:
+      MARIADB_ROOT_PASSWORD: rootpass
+      MARIADB_DATABASE: treesync_biz
+    command:
+      - --server-id=114
+      - --log-bin=mariadb-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --character-set-server=utf8mb4
+    ports:
+      - "127.0.0.1:33211:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  postgres-17:
+    image: ${MATRIX_PG_IMAGE:-postgres:17}
+    container_name: ts-matrix-postgres
+    environment:
+      POSTGRES_USER: treesync
+      POSTGRES_PASSWORD: rootpass
+      POSTGRES_DB: treesync_biz
+    ports:
+      - "127.0.0.1:54326:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U treesync -d treesync_biz"]
+      interval: 3s
+      timeout: 3s
+      retries: 30

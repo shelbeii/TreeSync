@@ -1,4 +1,4 @@
--- Initializes both Station-E1 DB (treesync_biz) and an independent DB (treesync_sub_e1a) for L3 dynamic node extension testing
+-- Initializes an independent DB (treesync_sub_e1a) for L3 dynamic node extension testing
 CREATE DATABASE IF NOT EXISTS treesync_sub_e1a DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 GRANT ALL PRIVILEGES ON treesync_sub_e1a.* TO 'treesync'@'%';
 FLUSH PRIVILEGES;
@@ -47,6 +47,20 @@ CREATE TABLE IF NOT EXISTS biz_finance_audit (
     amount DOUBLE NOT NULL DEFAULT 0,
     approval_state VARCHAR(32) NOT NULL DEFAULT 'PENDING',
     remark VARCHAR(500) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_station_notes (
+    note_id VARCHAR(64) PRIMARY KEY,
+    station_id VARCHAR(64) NOT NULL,
+    content VARCHAR(500) NOT NULL DEFAULT '',
+    updated_by VARCHAR(64) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_sensor_uplink (
+    reading_id VARCHAR(64) PRIMARY KEY,
+    station_id VARCHAR(64) NOT NULL,
+    val DOUBLE NOT NULL DEFAULT 0,
+    tag VARCHAR(64) NOT NULL DEFAULT ''
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS local_audit_logs (

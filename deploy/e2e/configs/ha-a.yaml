@@ -1,0 +1,26 @@
+# Active-Standby HA Instance A (shares logical node_id="ha-node" & meta_db="treesync_meta_ha" with Instance B)
+node_id: "ha-node"
+listen_addr: "0.0.0.0:18080"
+console_addr: "0.0.0.0:8080"
+console_token: "local-e2e-console-token"
+cluster_secret: "treesync-ha-e2e-secret"
+enforce_firewall: false
+sync_interval_ms: 400
+tuning:
+  enable_leader_lease: true
+  lease_ttl_sec: 5
+
+nodes:
+  - id: "ha-node"
+    name: "HA 逻辑主节点"
+    role: "group"
+    parent_id: ""
+    endpoint: "http://172.29.0.71:18080"
+    online: true
+    db:
+      driver: "mysql"
+      dsn: "treesync:treesync123@tcp(172.29.0.20:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      meta_db: "treesync_meta_ha"
+      capture_mode: "trigger_outbox"
+
+rules: []

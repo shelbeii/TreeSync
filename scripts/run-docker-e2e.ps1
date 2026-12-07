@@ -1,89 +1,104 @@
-<#
-.SYNOPSIS
-    TreeSync One-Click Real Docker Desktop End-to-End Test Runner (Real MySQL 8.4 + Real SSH Bastion + Real Asymmetric Networks)
-.DESCRIPTION
-    1. Cross-compiles static Linux binary (`treesync-linux`) in ~2s
-    2. Builds ultra-fast Alpine E2E image (`treesync-e2e:local`) using local cached images
-    3. Boots 6 independent MySQL 8.4 databases + 6 TreeSync nodes + 1 SSH Bastion across 3 isolated Docker subnets
-    4. Runs all 14 real-world E2E & chaos test scenarios (`go test -tags=e2e -v ./e2e/...`)
-    5. Tears down cleanly unless `-KeepUp` is specified (handy to inspect Web Console at http://127.0.0.1:18088)
-.EXAMPLE
-    .\scripts\run-docker-e2e.ps1
-    .\scripts\run-docker-e2e.ps1 -KeepUp
-    .\scripts\run-docker-e2e.ps1 -SkipFrontend
-#>
+<# Runs the complete Docker cluster suite. Pass -CandidateImage to test the release image in every TreeSync role. #>
 param(
     [switch]$KeepUp,
-    [switch]$SkipFrontend
+    [switch]$SkipFrontend,
+    [string]$CandidateImage,
+    [string]$LogDir
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$ComposeFile = Join-Path $RepoRoot "deploy\e2e\docker-compose.e2e.yml"
+. (Join-Path $PSScriptRoot "required-go-tests.ps1")
+$ComposeFile = Join-Path $RepoRoot "deploy/e2e/docker-compose.e2e.yml"
+$runId = [guid]::NewGuid().ToString("N").Substring(0, 12)
+$project = "treesync_cluster_$runId"
+$compose = @("compose", "-p", $project, "-f", $ComposeFile)
+if (-not $LogDir) { $LogDir = Join-Path $RepoRoot "backend/bin/cluster-e2e-$runId" }
+$LogDir = (New-Item -ItemType Directory -Force -Path $LogDir).FullName
 
-Write-Host "`n============================================================" -ForegroundColor Cyan
-Write-Host " TreeSync Real Docker Desktop E2E Regression Suite (MySQL 8.4)" -ForegroundColor Cyan
-Write-Host "============================================================`n" -ForegroundColor Cyan
-
-# Step 1: Build Frontend if needed
-if (-not $SkipFrontend -and -not (Test-Path (Join-Path $RepoRoot "frontend\dist\index.html"))) {
-    Write-Host "[1/5] Building frontend console..." -ForegroundColor Yellow
+if (-not $SkipFrontend -and -not (Test-Path (Join-Path $RepoRoot "frontend/dist/index.html"))) {
     Push-Location (Join-Path $RepoRoot "frontend")
-    npm run build
-    if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
-    Pop-Location
-} else {
-    Write-Host "[1/5] Frontend dist ready (skipping rebuild)." -ForegroundColor DarkGray
-}
-
-# Step 2: Cross-compile static Linux binary (zero CGO, ~2s)
-Write-Host "[2/5] Cross-compiling static Linux binary (backend/bin/treesync-linux)..." -ForegroundColor Yellow
-$BinDir = Join-Path $RepoRoot "backend\bin"
-New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-Push-Location (Join-Path $RepoRoot "backend")
-$env:GOOS = "linux"
-$env:GOARCH = "amd64"
-$env:CGO_ENABLED = "0"
-go build -ldflags="-s -w" -o (Join-Path $BinDir "treesync-linux") ./cmd/treesync
-$buildExit = $LASTEXITCODE
-Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED -ErrorAction SilentlyContinue
-Pop-Location
-if ($buildExit -ne 0) { exit $buildExit }
-
-# Step 3: Build fast Alpine Docker image
-Write-Host "[3/5] Building treesync-e2e:local Docker image..." -ForegroundColor Yellow
-docker build -f (Join-Path $RepoRoot "deploy\e2e\Dockerfile.fast") -t treesync-e2e:local $RepoRoot
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-# Step 4: Clean previous E2E volumes & start fresh 6-node MySQL 8.4 + SSH Bastion cluster
-Write-Host "[4/5] Starting fresh 6-node MySQL 8.4 + SSH Bastion + Isolated Network stack..." -ForegroundColor Yellow
-docker compose -f $ComposeFile --profile l3 down -v --remove-orphans 2>$null
-docker compose -f $ComposeFile up -d
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-$testExit = 0
-try {
-    # Step 5: Execute all 14 real-Docker E2E tests!
-    Write-Host "[5/5] Executing 14 full-scenario Real-MySQL E2E tests..." -ForegroundColor Yellow
-    Push-Location (Join-Path $RepoRoot "backend")
-    $env:TREESYNC_E2E_COMPOSE = $ComposeFile
-    go test -tags=e2e -v -count=1 -timeout 5m ./e2e/...
-    $testExit = $LASTEXITCODE
-    Remove-Item Env:TREESYNC_E2E_COMPOSE -ErrorAction SilentlyContinue
-    Pop-Location
-} finally {
-    if ($KeepUp) {
-        Write-Host "`n[KeepUp] Cluster left running! Group Web Console: http://127.0.0.1:18088" -ForegroundColor Green
-        Write-Host "         Teardown later with: docker compose -f deploy\e2e\docker-compose.e2e.yml --profile l3 down -v" -ForegroundColor DarkGray
-    } else {
-        Write-Host "`nCleaning up Docker E2E containers and volumes..." -ForegroundColor DarkGray
-        docker compose -f $ComposeFile --profile l3 down -v --remove-orphans
+    try {
+        npm run build
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally {
+        Pop-Location
     }
 }
 
-if ($testExit -eq 0) {
-    Write-Host "`nALL 14 REAL-MYSQL DOCKER E2E SCENARIOS PASSED!" -ForegroundColor Green
-} else {
-    Write-Host "`nDOCKER E2E SUITE FAILED (exit code $testExit)!" -ForegroundColor Red
+Assert-TestContainersAvailable "ts-e2e-"
+$environment = @{
+    COMPOSE_PROJECT_NAME = $project
+    TREESYNC_E2E_COMPOSE = $ComposeFile
+    TREESYNC_E2E_IMAGE   = "treesync-e2e:local"
 }
-exit $testExit
+if ($CandidateImage) {
+    $environment.TREESYNC_E2E_IMAGE = $CandidateImage
+    $environment.TREESYNC_PROD_IMAGE = $CandidateImage
+} else {
+    $binDir = (New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "backend/bin")).FullName
+    $oldBuildEnv = @{ GOOS = $env:GOOS; GOARCH = $env:GOARCH; CGO_ENABLED = $env:CGO_ENABLED }
+    Push-Location (Join-Path $RepoRoot "backend")
+    try {
+        $env:GOOS = "linux"
+        $env:GOARCH = "amd64"
+        $env:CGO_ENABLED = "0"
+        go build -ldflags="-s -w" -o (Join-Path $binDir "treesync-linux") ./cmd/treesync
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally {
+        foreach ($name in $oldBuildEnv.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $oldBuildEnv[$name], "Process")
+        }
+        Pop-Location
+    }
+    docker build -f (Join-Path $RepoRoot "deploy/e2e/Dockerfile.fast") -t $environment.TREESYNC_E2E_IMAGE $RepoRoot
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+$imageId = docker image inspect --format "{{.Id}}" $environment.TREESYNC_E2E_IMAGE
+if ($LASTEXITCODE -ne 0 -or -not $imageId) { throw "Could not resolve the cluster test image." }
+$previous = @{}
+$failed = $false
+$required = @(1..20 | ForEach-Object { "TestE2E{0:00}" -f $_ }) + @("TestE2E08b", "TestEmptyAuditPageRequiresSuccessfulCompleteResponse")
+try {
+    foreach ($name in $environment.Keys) {
+        $previous[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+        [Environment]::SetEnvironmentVariable($name, $environment[$name], "Process")
+    }
+    docker @compose up -d --no-build
+    if ($LASTEXITCODE -ne 0) { throw "Could not start the isolated cluster." }
+    $agents = docker @compose ps -q ssh-bastion treesync-group treesync-branch-east treesync-branch-west treesync-station-e1 treesync-station-e2 treesync-station-w1
+    if ($LASTEXITCODE -ne 0 -or @($agents).Count -ne 7) { throw "Could not identify all 7 TreeSync containers." }
+    $runningImages = docker inspect --format "{{.Image}}" @agents
+    if ($LASTEXITCODE -ne 0 -or @($runningImages).Count -ne 7 -or ($runningImages | Where-Object { $_ -ne $imageId })) {
+        throw "The running cluster image differs from $imageId."
+    }
+
+    Push-Location (Join-Path $RepoRoot "backend")
+    try {
+        Invoke-RequiredGoTests -LogFile (Join-Path $LogDir "docker-cluster.jsonl") -RequiredTests $required -TestArguments @(
+            "-tags=e2e", "-count=1", "-timeout", "10m", "./e2e/..."
+        )
+    } finally {
+        Pop-Location
+    }
+    $currentImage = docker image inspect --format "{{.Id}}" $environment.TREESYNC_E2E_IMAGE
+    if ($LASTEXITCODE -ne 0 -or $currentImage -ne $imageId) { throw "The tested image tag changed during the suite." }
+} catch {
+    $failed = $true
+    Write-Host $_ -ForegroundColor Red
+    docker @compose ps -a *> (Join-Path $LogDir "docker-cluster-status.log")
+    docker @compose logs --no-color --tail 200 *> (Join-Path $LogDir "docker-cluster-containers.log")
+} finally {
+    if ($KeepUp) {
+        Write-Host "Cluster left running: docker $($compose -join ' ') --profile l3 --profile ha down -v"
+    } else {
+        docker @compose --profile l3 --profile ha down -v --remove-orphans
+        if ($LASTEXITCODE -ne 0) { $failed = $true }
+    }
+    foreach ($name in $previous.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process")
+    }
+}
+if ($failed) { exit 1 }
+exit 0
