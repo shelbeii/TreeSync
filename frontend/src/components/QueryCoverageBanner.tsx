@@ -20,6 +20,8 @@ function queryStatusLabel(st: string): string {
       return '离线/不可达'
     case 'timeout':
       return '查询超时'
+    case 'policy_restricted':
+      return '策略受限'
     default:
       return '查询失败'
   }
@@ -31,6 +33,8 @@ function queryStatusBadgeClass(st: string): string {
       return 'badge-green'
     case 'timeout':
       return 'badge-amber'
+    case 'policy_restricted':
+      return 'badge-purple'
     default:
       return 'badge-red'
   }
@@ -53,10 +57,10 @@ export const QueryCoverageBanner: React.FC<Props> = ({
       <div
         style={{
           fontSize: 12,
-          color: '#475569',
-          padding: '6px 14px',
-          background: '#f8fafc',
-          borderBottom: '1px solid #e2e8f0',
+          color: 'var(--text-secondary)',
+          padding: '8px 14px',
+          background: 'rgba(6, 15, 32, 0.42)',
+          borderBottom: '1px solid var(--border)',
           display: 'flex',
           justifyContent: 'space-between',
           flexWrap: 'wrap',
@@ -101,10 +105,13 @@ export const QueryCoverageBanner: React.FC<Props> = ({
     )
   }
 
-  // Partial cluster coverage (e.g. 5/6 nodes reachable)
+  // Partial cluster coverage (e.g. 5/6 nodes reachable or non-root observer policy-restricted nodes)
+  const allMissingPolicyRestricted =
+    missingDetails.length > 0 && missingDetails.every((m) => m.status === 'policy_restricted')
+
   return (
     <div
-      className="banner banner-warning"
+      className={`banner ${allMissingPolicyRestricted ? 'banner-info' : 'banner-warning'}`}
       style={{ margin: '10px 14px', fontSize: 12.5, display: 'grid', gap: 6 }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, flexWrap: 'wrap' }}>
@@ -112,9 +119,12 @@ export const QueryCoverageBanner: React.FC<Props> = ({
         <span>
           已查询 {coverage.queried_nodes}/{coverage.requested_nodes} 个节点，
           {showPending
-            ? `可达节点待处理 ${pendingCount.toLocaleString()} 条（当前筛选共 ${totalCount.toLocaleString()} 条）`
-            : `可达节点共 ${totalCount.toLocaleString()} 条`}
-          ；统计范围仅包含可达节点，缺失节点可能仍有积压！
+            ? `已查询节点待处理 ${pendingCount.toLocaleString()} 条（当前筛选共 ${totalCount.toLocaleString()} 条）`
+            : `已查询节点共 ${totalCount.toLocaleString()} 条`}
+          ；
+          {allMissingPolicyRestricted
+            ? '其余节点受当前控制台跨级网络策略限制未直接查询（不代表节点故障）。'
+            : '统计范围仅包含可达节点，缺失节点可能仍有积压！'}
         </span>
       </div>
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>

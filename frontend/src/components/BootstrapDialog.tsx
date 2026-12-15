@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { api, APIError, SyncRule, TopologyNode, WholeDBBootstrapPreview, WholeDBTableBootstrap } from '../api/client'
 import { Modal } from './Modal'
+import { ThemeSelect } from './ThemeSelect'
 
 interface Props {
   sources: TopologyNode[]
@@ -167,18 +168,18 @@ export function BootstrapDialog({ sources, targets, preferredSource, rule, onClo
     >
       <div className="operation-fields">
         <label>源节点
-          <select className="select" value={source} disabled={!!busy || hasAttempts || sources.length <= 1} onChange={(e) => { setSource(e.target.value); resetCheck() }}>
+          <ThemeSelect className="select" value={source} disabled={!!busy || hasAttempts || sources.length <= 1} onChange={(e) => { setSource(e.target.value); resetCheck() }}>
             <option value="" disabled>请选择源节点</option>
             {sources.filter((n) => n.id !== target).map((n) => <option key={n.id} value={n.id}>{n.name}（{n.id}）</option>)}
-          </select>
+          </ThemeSelect>
         </label>
         <label>目标节点
-          <select className="select" value={target} disabled={!!busy || targets.length <= 1 || (hasAttempts && !retryTargets.length)} onChange={(e) => { setTarget(e.target.value); resetCheck() }}>
+          <ThemeSelect className="select" value={target} disabled={!!busy || targets.length <= 1 || (hasAttempts && !retryTargets.length)} onChange={(e) => { setTarget(e.target.value); resetCheck() }}>
             <option value="" disabled>{targets.length ? '请选择目标节点' : '没有可用目标节点'}</option>
             {(targets.length > 1 || target === '*') && <option value="*">全部在线下级节点</option>}
             {target && target !== '*' && !targets.some((n) => n.id === target) && <option value={target} disabled>{target}（当前不可用）</option>}
             {targets.filter((n) => n.id !== source).map((n) => <option key={n.id} value={n.id}>{n.name}（{n.id}）</option>)}
-          </select>
+          </ThemeSelect>
         </label>
       </div>
       <label className="operation-check">

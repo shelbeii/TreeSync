@@ -1,5 +1,5 @@
 import { NavigationContext } from '../utils/navigation'
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react'
 import {
   api,
+  AuditDetailPage,
   AuditReport,
   AuditRowDiff,
   ClusterRuntimeInfo,
@@ -28,6 +29,7 @@ import {
 import { LoadingBanner, Spinner } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions, JsonViewerModal } from '../components/Modal'
 import { Pagination } from '../components/Pagination'
+import { ThemeSelect } from '../components/ThemeSelect'
 import {
   buildNodeNameMap,
   diffRowObjects,
@@ -76,10 +78,21 @@ const REPAIR_MODES: {
 ]
 
 type DiffKind = 'ALL' | 'MISSING' | 'MISMATCH' | 'EXTRA'
+const diffKinds = ['ALL', 'MISSING', 'MISMATCH', 'EXTRA'] as const
 
 interface FlatDiffRow {
   kind: Exclude<DiffKind, 'ALL'>
   diff: AuditRowDiff
+  id?: number
+  previewOmitted?: boolean
+}
+
+function differenceCounts(report: AuditReport) {
+  return report.difference_counts || {
+    missing: report.missing_on_target.length,
+    mismatch: report.mismatched_rows.length,
+    extra: report.extra_on_target.length,
+  }
 }
 
 const AuditDetailsPanel: React.FC<{
@@ -91,12 +104,37 @@ const AuditDetailsPanel: React.FC<{
   const [pkSearch, setPkSearch] = useState('')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
+  const [remotePage, setRemotePage] = useState<AuditDetailPage | null>(null)
+  const [pageLoading, setPageLoading] = useState(!!rep.detail_id)
+  const [detailError, setDetailError] = useState('')
+  const [inspecting, setInspecting] = useState(false)
+  const inspection = useRef<AbortController | null>(null)
+  const detailId = rep.detail_id
+  const counts = differenceCounts(rep)
+  useEffect(() => () => inspection.current?.abort(), [])
 
   useEffect(() => {
-    setPage(1)
-    setKindFilter('ALL')
-    setPkSearch('')
-  }, [rep.table_name, rep.checked_at])
+    if (!detailId) return
+    const controller = new AbortController()
+    setPageLoading(true)
+    setDetailError('')
+    setRemotePage(null)
+    const timeout = window.setTimeout(() => {
+      api.reconcileDetails(detailId, {
+        table: rep.table_name, kind: diffKinds.indexOf(kindFilter), q: pkSearch.trim(), page, size: pageSize,
+      }, controller.signal).then((result) => {
+        if (!controller.signal.aborted) setRemotePage(result)
+      }).catch((error) => {
+        if (!controller.signal.aborted) setDetailError((error as Error).message)
+      }).finally(() => {
+        if (!controller.signal.aborted) setPageLoading(false)
+      })
+    }, pkSearch ? 200 : 0)
+    return () => {
+      window.clearTimeout(timeout)
+      controller.abort()
+    }
+  }, [detailId, rep.table_name, kindFilter, pkSearch, page, pageSize])
 
   const allDiffs = useMemo<FlatDiffRow[]>(() => {
     const out: FlatDiffRow[] = []
@@ -115,11 +153,27 @@ const AuditDetailsPanel: React.FC<{
     })
   }, [allDiffs, kindFilter, pkSearch])
 
-  const safePage = Math.min(page, Math.max(1, Math.ceil(filteredDiffs.length / pageSize)))
-  const pageRows = useMemo(
-    () => filteredDiffs.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filteredDiffs, safePage, pageSize],
-  )
+  const total = detailId ? (remotePage?.total || 0) : filteredDiffs.length
+  const safePage = detailId ? (remotePage?.page || 1) : Math.min(page, Math.max(1, Math.ceil(total / pageSize)))
+  const pageRows: FlatDiffRow[] = detailId
+    ? (remotePage?.items || []).map((row) => ({ kind: diffKinds[row.kind], diff: row, id: row.id, previewOmitted: row.preview_omitted }))
+    : filteredDiffs.slice((safePage - 1) * pageSize, safePage * pageSize)
+
+  const inspect = async ({ diff, id, previewOmitted }: FlatDiffRow) => {
+    inspection.current?.abort()
+    const controller = new AbortController()
+    inspection.current = controller
+    setInspecting(true)
+    setDetailError('')
+    try {
+      const row = detailId && id && previewOmitted ? await api.reconcileDetailRow(detailId, rep.table_name, id, controller.signal) : diff
+      if (!controller.signal.aborted) onInspect({ title: `${rep.table_name}[${row.pk_value}] 差异行数据`, data: { source_row: row.source_row, target_row: row.target_row } })
+    } catch (error) {
+      if (!controller.signal.aborted) setDetailError((error as Error).message)
+    } finally {
+      if (inspection.current === controller && !controller.signal.aborted) setInspecting(false)
+    }
+  }
 
   return (
     <div>
@@ -139,12 +193,15 @@ const AuditDetailsPanel: React.FC<{
       </div>
 
       {!rep.consistent && (
-        <div style={{ border: '1px solid #e2e8f0', borderRadius: 8, overflow: 'hidden', background: '#fff' }}>
+        <div style={{ border: '1px solid var(--border)', borderRadius: 12, overflow: 'hidden', background: 'rgba(8, 18, 36, 0.56)' }}>
+          {rep.details_truncated && !detailId && (
+            <div className="page-tip">当前修复结果含差异统计及有限预览。可重新对账，按页查看完整差异。</div>
+          )}
           <div
             style={{
               padding: '10px 14px',
-              background: '#f8fafc',
-              borderBottom: '1px solid #e2e8f0',
+              background: 'rgba(10, 22, 43, 0.72)',
+              borderBottom: '1px solid var(--border)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
@@ -161,7 +218,7 @@ const AuditDetailsPanel: React.FC<{
                   setPage(1)
                 }}
               >
-                全部差异 ({allDiffs.length})
+                全部差异 ({counts.missing + counts.mismatch + counts.extra})
               </button>
               <button
                 type="button"
@@ -171,7 +228,7 @@ const AuditDetailsPanel: React.FC<{
                   setPage(1)
                 }}
               >
-                目标缺失 ({rep.missing_on_target.length})
+                目标缺失 ({counts.missing})
               </button>
               <button
                 type="button"
@@ -181,7 +238,7 @@ const AuditDetailsPanel: React.FC<{
                   setPage(1)
                 }}
               >
-                字段不一致 ({rep.mismatched_rows.length})
+                字段不一致 ({counts.mismatch})
               </button>
               <button
                 type="button"
@@ -191,13 +248,14 @@ const AuditDetailsPanel: React.FC<{
                   setPage(1)
                 }}
               >
-                目标独有 ({rep.extra_on_target.length})
+                目标独有 ({counts.extra})
               </button>
             </div>
             <div className="search-box" style={{ minWidth: 200 }}>
               <Search size={13} />
               <input
                 placeholder="按主键值筛选差异行..."
+                maxLength={256}
                 value={pkSearch}
                 onChange={(e) => {
                   setPkSearch(e.target.value)
@@ -208,6 +266,7 @@ const AuditDetailsPanel: React.FC<{
           </div>
 
           <div className="table-wrap">
+            {detailError && <div role="alert" style={{ padding: 12, color: '#fda4af' }}>{detailError}</div>}
             <table>
               <thead>
                 <tr>
@@ -218,33 +277,30 @@ const AuditDetailsPanel: React.FC<{
                 </tr>
               </thead>
               <tbody>
-                {pageRows.length === 0 ? (
+                {pageLoading || pageRows.length === 0 ? (
                   <tr>
-                    <td colSpan={4} style={{ textAlign: 'center', color: '#94a3b8', padding: 18 }}>
-                      当前筛选条件下无匹配差异行
+                    <td colSpan={4} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 18 }}>
+                      {pageLoading ? '正在加载差异明细…' : detailError ? '差异明细不可用' : '当前筛选条件下无匹配差异行'}
                     </td>
                   </tr>
                 ) : (
-                  pageRows.map(({ kind, diff: d }) => {
+                  pageRows.map((item) => {
+                    const { kind, diff: d, previewOmitted } = item
                     if (kind === 'MISSING') {
                       return (
-                        <tr key={`miss-${d.pk_value}`}>
+                        <tr key={item.id ?? `miss-${d.pk_value}`}>
                           <td>
                             <span className="badge badge-red">目标缺失</span>
                           </td>
                           <td className="mono">{d.pk_value}</td>
-                          <td style={{ fontSize: 12, color: '#991b1b' }}>
-                            目标节点缺少此归属行（基准存在 {Object.keys(d.source_row || {}).length} 列，修复时将补齐到目标）
+                          <td style={{ fontSize: 12, color: '#fda4af' }}>
+                            目标节点缺少此归属行{previewOmitted ? '，可打开完整行查看' : `（基准存在 ${Object.keys(d.source_row || {}).length} 列）`}
                           </td>
                           <td>
                             <button
                               className="btn btn-sm"
-                              onClick={() =>
-                                onInspect({
-                                  title: `${rep.table_name}[${d.pk_value}] 基准行数据`,
-                                  data: { source_row: d.source_row },
-                                })
-                              }
+                              disabled={inspecting}
+                              onClick={() => void inspect(item)}
                             >
                               <Code2 size={11} /> JSON
                             </button>
@@ -255,16 +311,17 @@ const AuditDetailsPanel: React.FC<{
                     if (kind === 'MISMATCH') {
                       const diffs = diffRowObjects(d.source_row, d.target_row).filter((x) => x.changed)
                       return (
-                        <tr key={`mis-${d.pk_value}`}>
+                        <tr key={item.id ?? `mis-${d.pk_value}`}>
                           <td>
                             <span className="badge badge-amber">字段不一致</span>
                           </td>
                           <td className="mono">{d.pk_value}</td>
                           <td>
                             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              {previewOmitted && <span>此行较宽，请打开完整行查看</span>}
                               {diffs.map((f) => (
                                 <div key={f.column} style={{ fontSize: 12 }}>
-                                  <span className="mono" style={{ fontWeight: 700, color: '#0f172a' }}>
+                                  <span className="mono" style={{ fontWeight: 700, color: 'var(--text-primary)' }}>
                                     {f.column}
                                   </span>
                                   ：
@@ -282,12 +339,8 @@ const AuditDetailsPanel: React.FC<{
                           <td>
                             <button
                               className="btn btn-sm"
-                              onClick={() =>
-                                onInspect({
-                                  title: `${rep.table_name}[${d.pk_value}] 差异对比`,
-                                  data: { source_row: d.source_row, target_row: d.target_row },
-                                })
-                              }
+                              disabled={inspecting}
+                              onClick={() => void inspect(item)}
                             >
                               <Code2 size={11} /> JSON
                             </button>
@@ -296,12 +349,12 @@ const AuditDetailsPanel: React.FC<{
                       )
                     }
                     return (
-                      <tr key={`ext-${d.pk_value}`}>
+                      <tr key={item.id ?? `ext-${d.pk_value}`}>
                         <td>
                           <span className="badge badge-purple">目标独有行</span>
                         </td>
                         <td className="mono">{d.pk_value}</td>
-                        <td style={{ fontSize: 12, color: '#6b21a8' }}>
+                        <td style={{ fontSize: 12, color: '#ddd6fe' }}>
                           {repairMode === 'SOURCE_WINS'
                             ? '基准库无此记录（当前为强制单向覆盖，修复时将从目标清理）'
                             : '基准库无此记录（当前为双向安全补齐，修复时将反向回补给基准，不会删除！）'}
@@ -309,12 +362,8 @@ const AuditDetailsPanel: React.FC<{
                         <td>
                           <button
                             className="btn btn-sm"
-                            onClick={() =>
-                              onInspect({
-                                title: `${rep.table_name}[${d.pk_value}] 目标独有行`,
-                                data: { target_row: d.target_row },
-                              })
-                            }
+                            disabled={inspecting}
+                            onClick={() => void inspect(item)}
                           >
                             <Code2 size={11} /> JSON
                           </button>
@@ -329,7 +378,8 @@ const AuditDetailsPanel: React.FC<{
           <Pagination
             page={safePage}
             pageSize={pageSize}
-            total={filteredDiffs.length}
+            total={total}
+            loading={pageLoading}
             pageSizeOptions={[10, 20, 50, 100]}
             unitLabel="行"
             onPageChange={setPage}
@@ -468,13 +518,14 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
     setBusyAction(`正在对表 ${tableName} 执行 16 分桶 Merkle 摘要比对...`)
     try {
       const res = await api.reconcileCompare(sourceId, targetId, tableName)
+      const counts = differenceCounts(res)
       setReport(res)
       const srcName = displayNodeName(nodeNameMap, sourceId)
       const tgtName = displayNodeName(nodeNameMap, targetId)
       notify(
         res.consistent
           ? `对账通过：「${srcName}」与「${tgtName}」在表 ${tableName} 的共享作用域数据 100% 完全一致！`
-          : `检测到数据差异！目标缺失 ${res.missing_on_target.length} 行 / 目标独有 ${res.extra_on_target.length} 行 / 字段不一致 ${res.mismatched_rows.length} 行`,
+          : `检测到数据差异！目标缺失 ${counts.missing} 行 / 目标独有 ${counts.extra} 行 / 字段不一致 ${counts.mismatch} 行`,
         res.consistent ? 'success' : 'warning',
       )
     } catch (e: unknown) {
@@ -509,7 +560,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
             <div>
               基准节点：<strong>{srcName}</strong> ⇄ 目标节点：<strong>{tgtName}</strong>
             </div>
-            <div style={{ fontSize: 12.5, color: meta.danger ? '#b91c1c' : '#475569' }}>{meta.desc}</div>
+            <div style={{ fontSize: 12.5, color: meta.danger ? '#fda4af' : 'var(--text-secondary)' }}>{meta.desc}</div>
           </div>
         ),
         confirmText: meta.danger ? '确认强制单向覆盖' : '确认安全双向修复',
@@ -591,7 +642,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
             <div>
               基准节点：<strong>{srcName}</strong> ⇄ 目标节点：<strong>{tgtName}</strong>（自动按外键父→子顺序执行）
             </div>
-            <div style={{ fontSize: 12.5, color: meta.danger ? '#b91c1c' : '#475569' }}>{meta.desc}</div>
+            <div style={{ fontSize: 12.5, color: meta.danger ? '#fda4af' : 'var(--text-secondary)' }}>{meta.desc}</div>
           </div>
         ),
         confirmText: meta.danger ? '确认强制覆盖整库' : '确认双向安全修复整库',
@@ -634,9 +685,9 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
   }
 
   const renderRepairModePicker = () => (
-    <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px dashed #e2e8f0' }}>
-      <div style={{ fontSize: 12.5, fontWeight: 600, color: '#334155' }}>
-        选择差异修复策略（默认采用「双向安全补齐」，绝不误删子级或集团独有数据）：
+    <div style={{ marginTop: 14, paddingTop: 14, borderTop: '1px dashed var(--border)' }}>
+      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+        选择差异修复策略（默认采用「双向安全补齐」，绝不误删任意一方独有数据）：
       </div>
       <div className="repair-mode-grid">
         {REPAIR_MODES.map((m) => {
@@ -649,12 +700,12 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
               onClick={() => setRepairMode(m.key)}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                <strong style={{ fontSize: 12.8, color: m.danger && active ? '#991b1b' : '#0f172a' }}>{m.title}</strong>
+                <strong style={{ fontSize: 12.8, color: m.danger && active ? '#fda4af' : 'var(--text-primary)' }}>{m.title}</strong>
                 <span className={`badge ${m.badgeClass}`} style={{ fontSize: 10.5 }}>
                   {m.badge}
                 </span>
               </div>
-              <div style={{ fontSize: 11.8, color: '#475569', lineHeight: 1.5 }}>{m.desc}</div>
+              <div style={{ fontSize: 11.8, color: 'var(--text-secondary)', lineHeight: 1.5 }}>{m.desc}</div>
             </button>
           )
         })}
@@ -686,7 +737,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
   )
 
   const renderAuditDetails = (rep: AuditReport) => (
-    <AuditDetailsPanel rep={rep} repairMode={repairMode} onInspect={setInspectJson} />
+    <AuditDetailsPanel key={`${rep.table_name}:${rep.detail_id || rep.checked_at}`} rep={rep} repairMode={repairMode} onInspect={setInspectJson} />
   )
 
   const busy = !!busyAction
@@ -695,7 +746,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
     <div>
       <div className="page-tip">
         <strong>双向对账与防误删说明：</strong>
-        支持任意方向对账（可点击「⇄ 互换方向」以<strong>子级为基准</strong>反向校准集团，仅校验该子级归属作用域，绝不影响其他兄弟站点数据）；同时提供<strong>「双向安全补齐」</strong>模式，双方独有数据互相回补、<strong>绝不删除任何一方数据</strong>。
+        支持任意方向对账（可点击「⇄ 互换方向」以<strong>下级节点为基准</strong>反向校准上级，仅校验该节点归属作用域，绝不影响其他兄弟节点数据）；同时提供<strong>「双向安全补齐」</strong>模式，双方独有数据互相回补、<strong>绝不删除任何一方数据</strong>。
       </div>
 
       {initialLoading && <LoadingBanner text="正在加载集群拓扑、网络可达策略与已纳管业务表..." />}
@@ -715,7 +766,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
               当前控制面运行在 <code>{displayNodeName(nodeNameMap, localNodeId)}</code>，受企业非对称网络策略限制，无法主动拨号连接「
               <strong>{blockedReason.nodeName}</strong>」（{blockedReason.reason}）。
               <br />
-              建议：① 在<strong>集团级控制台</strong>发起此对账（集团支持「集团为准」「子级为准」及「双向安全补齐」全部方向）；② 在当前子级节点可直接与直连上级或下属子站进行双向对账。
+              建议：① 在<strong>根节点控制台</strong>发起此对账（根节点支持「基准为准」「目标为准」及「双向安全补齐」全部方向）；② 在当前下级节点可直接与直连上级或下属子节点进行双向对账。
             </div>
           </div>
         </div>
@@ -724,7 +775,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
       <div className="card">
         <div className="card-header">
           <div className="card-title">
-            <ShieldCheck size={17} color="#059669" />
+            <ShieldCheck size={17} color="var(--success)" />
             <span>双向一致性巡检与安全修复</span>
           </div>
           <div className="segmented">
@@ -753,8 +804,8 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
           )}
           <div className="reconcile-pair-row">
             <div className="field" style={{ flex: '1 1 220px' }}>
-              <label>基准节点（Source，可设为集团或子级）</label>
-              <select
+              <label>基准节点（Source，可设为根节点或下级节点）</label>
+              <ThemeSelect
                 className="select"
                 value={sourceId}
                 onChange={(e) => {
@@ -772,7 +823,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
                     {n.id === localNodeId ? ' (本机)' : !canLocalReach(n.id) ? ' (防火墙受限)' : ''}
                   </option>
                 ))}
-              </select>
+              </ThemeSelect>
             </div>
 
             <button
@@ -787,7 +838,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
 
             <div className="field" style={{ flex: '1 1 220px' }}>
               <label>校验目标节点（Target）</label>
-              <select
+              <ThemeSelect
                 className="select"
                 value={targetId}
                 onChange={(e) => setTargetId(e.target.value)}
@@ -801,13 +852,13 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
                       {n.id === localNodeId ? ' (本机)' : !canLocalReach(n.id) ? ' (防火墙受限)' : ''}
                     </option>
                   ))}
-              </select>
+              </ThemeSelect>
             </div>
 
             {mode === 'single' && (
               <div className="field" style={{ flex: '1 1 210px' }}>
                 <label>校验业务表（已纳管 {syncedTables.length} 张）</label>
-                <select className="select" value={tableName} onChange={(e) => setTableName(e.target.value)}>
+                <ThemeSelect className="select" value={tableName} onChange={(e) => setTableName(e.target.value)}>
                   <option value="" disabled>请选择同步表</option>
                   {syncedTables.map((t) => (
                     <option key={t.name} value={t.name}>
@@ -815,7 +866,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
                       {t.is_wildcard_match ? '（整库通配）' : ''}
                     </option>
                   ))}
-                </select>
+                </ThemeSelect>
               </div>
             )}
 
@@ -868,9 +919,9 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
           <div className="card-header">
             <div className="card-title">
               {report.consistent ? (
-                <CheckCircle2 size={18} color="#059669" />
+                <CheckCircle2 size={18} color="var(--success)" />
               ) : (
-                <Wrench size={18} color="#dc2626" />
+                <Wrench size={18} color="var(--danger)" />
               )}
               <span>
                 对账报告：基准【{displayNodeName(nodeNameMap, report.source_node_id)}】 ⇄ 目标【
@@ -930,7 +981,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
                   </span>
                   {lastSingleRepair.verified_count !== undefined && <span>复核一致 {lastSingleRepair.verified_count} 行</span>}
                   {lastSingleRepair.verify_error && (
-                    <span style={{ color: '#92400e' }}>复核异常：{lastSingleRepair.verify_error}</span>
+                    <span style={{ color: 'var(--warning)' }}>复核异常：{lastSingleRepair.verify_error}</span>
                   )}
                 </div>
               </div>
@@ -946,14 +997,14 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">校验一致行数</div>
-                <div className="kpi-value" style={{ color: '#059669' }}>
+                <div className="kpi-value" style={{ color: 'var(--success)' }}>
                   {report.matched_count}
                 </div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">目标缺失 / 目标独有 / 值偏差</div>
-                <div className="kpi-value" style={{ color: report.consistent ? '#059669' : '#dc2626' }}>
-                  {report.missing_on_target.length} / {report.extra_on_target.length} / {report.mismatched_rows.length}
+                <div className="kpi-value" style={{ color: report.consistent ? 'var(--success)' : 'var(--danger)' }}>
+                  {differenceCounts(report).missing} / {differenceCounts(report).extra} / {differenceCounts(report).mismatch}
                 </div>
               </div>
             </div>
@@ -968,9 +1019,9 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
           <div className="card-header">
             <div className="card-title">
               {wholeReport.consistent ? (
-                <CheckCircle2 size={18} color="#059669" />
+                <CheckCircle2 size={18} color="var(--success)" />
               ) : (
-                <Wrench size={18} color="#dc2626" />
+                <Wrench size={18} color="var(--danger)" />
               )}
               <span>
                 整库巡检报告：基准【{displayNodeName(nodeNameMap, wholeReport.source_node_id)}】 ⇄ 目标【
@@ -1019,7 +1070,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
                     {(wholeReport.total_dlq_rows ?? 0) > 0 && ` · 死信 ${wholeReport.total_dlq_rows}`}
                   </span>
                   {wholeReport.verify_error && (
-                    <span style={{ color: '#92400e' }}>复核异常：{wholeReport.verify_error}</span>
+                    <span style={{ color: 'var(--warning)' }}>复核异常：{wholeReport.verify_error}</span>
                   )}
                 </div>
               </div>
@@ -1031,13 +1082,13 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">存在差异表数</div>
-                <div className="kpi-value" style={{ color: wholeReport.drifted_tables > 0 ? '#dc2626' : '#059669' }}>
+                <div className="kpi-value" style={{ color: wholeReport.drifted_tables > 0 ? 'var(--danger)' : 'var(--success)' }}>
                   {wholeReport.drifted_tables}
                 </div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-label">全库一致总行数</div>
-                <div className="kpi-value" style={{ color: '#059669' }}>
+                <div className="kpi-value" style={{ color: 'var(--success)' }}>
                   {wholeReport.total_matched_rows}
                 </div>
               </div>
@@ -1062,7 +1113,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
                   }}
                 />
               </div>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: '#334155' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--text-secondary)' }}>
                 <input
                   type="checkbox"
                   checked={wholeOnlyDrifted}
@@ -1089,7 +1140,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
                 <tbody>
                   {pagedWholeReports.length === 0 ? (
                     <tr>
-                      <td colSpan={5} style={{ textAlign: 'center', color: '#94a3b8', padding: 20 }}>
+                      <td colSpan={5} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 20 }}>
                         当前筛选条件下无匹配业务表
                       </td>
                     </tr>
@@ -1099,7 +1150,7 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
                       return (
                         <React.Fragment key={rep.table_name}>
                           <tr
-                            style={{ cursor: 'pointer', background: isOpen ? '#f8fafc' : undefined }}
+                            style={{ cursor: 'pointer', background: isOpen ? 'rgba(115, 231, 255, 0.08)' : undefined }}
                             onClick={() => setExpandedTable(isOpen ? null : rep.table_name)}
                           >
                             <td>{isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</td>
@@ -1113,21 +1164,20 @@ export const ReconcilePage: React.FC<Props> = React.memo(({ runtime, onRefresh, 
                             </td>
                             <td>
                               {rep.source_row_count} / {rep.target_row_count} /{' '}
-                              <strong style={{ color: '#059669' }}>{rep.matched_count}</strong>
+                              <strong style={{ color: 'var(--success)' }}>{rep.matched_count}</strong>
                             </td>
                             <td
                               style={{
-                                color: rep.consistent ? '#64748b' : '#dc2626',
+                                color: rep.consistent ? 'var(--text-muted)' : 'var(--danger)',
                                 fontWeight: rep.consistent ? 400 : 600,
                               }}
                             >
-                              {rep.missing_on_target.length} / {rep.extra_on_target.length} /{' '}
-                              {rep.mismatched_rows.length}
+                              {differenceCounts(rep).missing} / {differenceCounts(rep).extra} / {differenceCounts(rep).mismatch}
                             </td>
                           </tr>
                           {isOpen && (
                             <tr>
-                              <td colSpan={5} style={{ background: '#f8fafc', padding: 14 }}>
+                              <td colSpan={5} style={{ background: 'rgba(6, 15, 32, 0.65)', padding: 14 }}>
                                 {renderAuditDetails(rep)}
                               </td>
                             </tr>

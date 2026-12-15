@@ -26,23 +26,20 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
             alignItems: 'center',
             justifyContent: 'center',
             padding: 24,
-            background: '#f8fafc',
-            color: '#0f172a',
+            background: 'var(--bg-deep)',
+            color: 'var(--text-primary)',
           }}
         >
           <div
+            className="card"
             style={{
               maxWidth: 460,
               width: '100%',
-              background: '#fff',
-              border: '1px solid #e2e8f0',
-              borderRadius: 12,
               padding: 24,
-              boxShadow: '0 8px 24px rgba(15, 23, 42, 0.08)',
             }}
           >
-            <h2 style={{ margin: '0 0 8px', fontSize: 18 }}>控制台页面发生异常</h2>
-            <p style={{ margin: '0 0 16px', fontSize: 13.5, color: '#475569', lineHeight: 1.6 }}>
+            <h2 style={{ margin: '0 0 8px', fontSize: 18, color: 'var(--text-primary)' }}>控制台页面发生异常</h2>
+            <p style={{ margin: '0 0 16px', fontSize: 13.5, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
               {this.state.message}
             </p>
             <div style={{ display: 'flex', gap: 10 }}>

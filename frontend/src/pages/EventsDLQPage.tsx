@@ -14,6 +14,7 @@ import { TableSkeleton } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions, JsonViewerModal } from '../components/Modal'
 import { Pagination } from '../components/Pagination'
 import { QueryCoverageBanner } from '../components/QueryCoverageBanner'
+import { ThemeSelect } from '../components/ThemeSelect'
 import {
   buildNodeNameMap,
   displayNodeName,
@@ -309,7 +310,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
       <div className="card">
         <div className="card-header">
           <div className="card-title">
-            <ShieldAlert size={17} color="#dc2626" />
+            <ShieldAlert size={17} color="var(--danger)" />
             <span>
               异常重试队列（死信，
               {dlqCoverage && !dlqCoverage.complete
@@ -330,7 +331,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                 }}
               />
             </div>
-            <select
+            <ThemeSelect
               className="select"
               style={{ width: 155 }}
               value={dlqNodeFilter}
@@ -345,7 +346,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                   {levelLabel(n.level)} · {n.name}
                 </option>
               ))}
-            </select>
+            </ThemeSelect>
             {DLQ_TABS.map((st) => (
               <button
                 key={st}
@@ -394,7 +395,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                 <TableSkeleton rows={3} cols={6} />
               ) : dlq.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', color: dlqCoverage && !dlqCoverage.complete ? '#b45309' : '#94a3b8', padding: 20 }}>
+                  <td colSpan={6} style={{ textAlign: 'center', color: dlqCoverage && !dlqCoverage.complete ? 'var(--warning)' : 'var(--text-muted)', padding: 20 }}>
                     {dlqCoverage && !dlqCoverage.complete
                       ? dlqCoverage.queried_nodes === 0
                         ? '目标节点当前不可达，未能获取异常死信记录'
@@ -424,7 +425,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                       <td className="mono">
                         {item.table_name}[{item.pk_value}]
                       </td>
-                      <td style={{ color: '#b91c1c', fontSize: 12, maxWidth: 360 }}>{item.error_msg}</td>
+                      <td style={{ color: '#fda4af', fontSize: 12, maxWidth: 360 }}>{item.error_msg}</td>
                       <td>{item.retry_count} 次</td>
                       <td>
                         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -484,7 +485,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
       <div className="card">
         <div className="card-header">
           <div className="card-title">
-            <FileClock size={17} color="#2563eb" />
+            <FileClock size={17} color="var(--cyan)" />
             <span>
               全网数据同步流水记录（
               {eventCoverage && !eventCoverage.complete
@@ -505,9 +506,9 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                 }}
               />
             </div>
-            <select
+            <ThemeSelect
               className="select"
-              style={{ width: 138 }}
+              style={{ width: 148 }}
               value={opFilter}
               onChange={(e) => {
                 setOpFilter(e.target.value)
@@ -521,8 +522,8 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
               <option value="REVOKE_DELETE">作用域撤回</option>
               <option value="DDL">表结构变更 (DDL)</option>
               <option value="REPAIR_UPSERT">对账修复</option>
-            </select>
-            <select
+            </ThemeSelect>
+            <ThemeSelect
               className="select"
               style={{ width: 170 }}
               value={nodeFilter}
@@ -537,7 +538,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                   {levelLabel(n.level)} · {n.name}
                 </option>
               ))}
-            </select>
+            </ThemeSelect>
             <button className="btn btn-sm" disabled={eventsLoading} onClick={() => loadEvents()}>
               <RefreshCw size={13} className={eventsLoading ? 'spin' : ''} /> 刷新
             </button>
@@ -567,7 +568,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                 <TableSkeleton rows={5} cols={7} />
               ) : events.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', color: eventCoverage && !eventCoverage.complete ? '#b45309' : '#94a3b8', padding: 20 }}>
+                  <td colSpan={7} style={{ textAlign: 'center', color: eventCoverage && !eventCoverage.complete ? 'var(--warning)' : 'var(--text-muted)', padding: 20 }}>
                     {eventCoverage && !eventCoverage.complete
                       ? eventCoverage.queried_nodes === 0
                         ? '目标节点当前不可达，未能获取同步流水记录'
@@ -584,7 +585,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                     <tr key={`${ev.observed_on}-${ev.event_id}-${i}`}>
                       <td>
                         <div style={{ fontWeight: 500 }}>{displayNodeName(nodeNameMap, ev.observed_on)}</div>
-                        <div className="mono" style={{ fontSize: 11, color: '#64748b' }}>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                           序号 #{ev.seq_id}
                         </div>
                       </td>
@@ -596,7 +597,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                           {ev.table_name}[{ev.pk_value}]
                         </div>
                         {ev.owner_node_id && (
-                          <div style={{ fontSize: 11, color: '#64748b' }}>
+                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                             归属：{displayNodeName(nodeNameMap, ev.owner_node_id)}
                           </div>
                         )}
@@ -604,7 +605,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                       <td style={{ fontSize: 12 }}>{hopsDisplay}</td>
                       <td
                         className="mono"
-                        style={{ fontSize: 12, color: '#475569' }}
+                        style={{ fontSize: 12, color: 'var(--text-secondary)' }}
                         title={`逻辑时钟：${ev.hlc.physical_ms}:${ev.hlc.logical}@${ev.hlc.node_id}`}
                       >
                         {formatTimestampMs(ev.hlc.physical_ms)}

@@ -1,5 +1,6 @@
 import React from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
+import { ThemeSelect } from './ThemeSelect'
 
 export interface PaginationProps {
   page: number
@@ -78,9 +79,9 @@ export const Pagination: React.FC<PaginationProps> = ({
 
       <div className="pagination-controls">
         {onPageSizeChange && (
-          <label className="pagination-size">
+          <div className="pagination-size">
             <span>每页</span>
-            <select
+            <ThemeSelect
               className="select pagination-select"
               value={pageSize}
               disabled={loading}
@@ -91,8 +92,8 @@ export const Pagination: React.FC<PaginationProps> = ({
                   {opt} {unitLabel}
                 </option>
               ))}
-            </select>
-          </label>
+            </ThemeSelect>
+          </div>
         )}
 
         <div className="pagination-pages">

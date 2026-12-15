@@ -124,7 +124,7 @@ export function ConfirmDialog({ open, options, busy, onCancel, onConfirm }: Conf
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
           <AlertTriangle
             size={18}
-            color={tone === 'danger' ? '#dc2626' : tone === 'warning' ? '#d97706' : '#2563eb'}
+            color={tone === 'danger' ? 'var(--danger)' : tone === 'warning' ? 'var(--warning)' : 'var(--cyan)'}
           />
           {options.title}
         </span>
@@ -141,7 +141,7 @@ export function ConfirmDialog({ open, options, busy, onCancel, onConfirm }: Conf
         </>
       }
     >
-      <div style={{ fontSize: 13.5, lineHeight: 1.7, color: '#334155' }}>{options.message}</div>
+      <div style={{ fontSize: 13.5, lineHeight: 1.7, color: 'var(--text-secondary)' }}>{options.message}</div>
     </Modal>
   )
 }

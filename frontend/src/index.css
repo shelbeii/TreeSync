@@ -622,6 +622,18 @@ tbody tr:hover {
   border-color: #cbd5e1;
 }
 
+.topo-health-policy {
+  background: rgba(139, 92, 246, 0.16);
+  color: #c4b5fd;
+  border: 1px solid rgba(139, 92, 246, 0.36);
+}
+
+.topo-shell-light .topo-health-policy {
+  background: #f5f3ff;
+  color: #6d28d9;
+  border-color: #ddd6fe;
+}
+
 .topo-live-dot {
   width: 7px;
   height: 7px;
@@ -938,6 +950,16 @@ tbody tr:hover {
   color: #94a3b8;
 }
 
+.topo-status-policy_restricted {
+  background: rgba(139, 92, 246, 0.2);
+  color: #a78bfa;
+}
+
+.topo-tooltip-light .topo-status-policy_restricted {
+  background: #f3e8ff;
+  color: #6d28d9;
+}
+
 .topo-tooltip-grid {
   display: grid;
   grid-template-columns: 64px 1fr;
@@ -993,6 +1015,18 @@ tbody tr:hover {
 
 .topo-tooltip-light .topo-tooltip-alert-danger {
   color: #b91c1c;
+}
+
+.topo-tooltip-alert-policy {
+  background: rgba(139, 92, 246, 0.16);
+  color: #c4b5fd;
+  border: 1px solid rgba(139, 92, 246, 0.34);
+}
+
+.topo-tooltip-light .topo-tooltip-alert-policy {
+  background: #f5f3ff;
+  color: #6d28d9;
+  border-color: #ddd6fe;
 }
 
 /* Selected Node Inspector below Topology */

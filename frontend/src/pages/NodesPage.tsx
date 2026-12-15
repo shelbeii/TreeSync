@@ -15,15 +15,18 @@ import {
   api,
   ClusterOverview,
   ClusterRuntimeInfo,
+  ConfigPublishResult,
   getOnboardingDocsUrl,
   TopologyNode,
   NodeProbeResult,
 } from '../api/client'
+import { ConfigPublishBanner, formatPublishToast } from '../components/ConfigPublishBanner'
 import { FieldHelp, NODE_FIELD_HELP } from '../components/FieldHelp'
 import { LoadingBanner, Spinner, TableSkeleton } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions, Drawer } from '../components/Modal'
 import { BootstrapDialog } from '../components/BootstrapDialog'
 import { Pagination } from '../components/Pagination'
+import { ThemeSelect } from '../components/ThemeSelect'
 import {
   captureLabel,
   driverLabel,
@@ -130,7 +133,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
   const [nodes, setNodes] = useState<TopologyNode[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'online' | 'unreachable' | 'paused'>('ALL')
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'online' | 'unreachable' | 'policy_restricted' | 'paused'>('ALL')
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [addOpen, setAddOpen] = useState(false)
@@ -145,13 +148,25 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
   } | null>(null)
   const [busy, setBusy] = useState(false)
   const [probingId, setProbingId] = useState<string | null>(null)
+  const [publishReport, setPublishReport] = useState<ConfigPublishResult | null>(null)
+  const [retryingPublish, setRetryingPublish] = useState(false)
+
+  const notifyPublishOutcome = (baseMsg: string, pub?: ConfigPublishResult) => {
+    if (pub) setPublishReport(pub)
+    const outcome = formatPublishToast(baseMsg, pub)
+    notify(outcome.msg, outcome.type)
+  }
 
   const load = async () => {
     setLoading(true)
     try {
-      const res = await api.listNodes()
+      const [res, pubRes] = await Promise.all([
+        api.listNodes(),
+        api.configPublishStatus().catch(() => ({ publish: null })),
+      ])
       const list = res.nodes || []
       setNodes(list)
+      if (pubRes.publish) setPublishReport(pubRes.publish)
       setDraft((prev) => {
         if (prev.parent_id && list.some((n) => n.id === prev.parent_id)) return prev
         return { ...prev, parent_id: list[0]?.id || '' }
@@ -281,7 +296,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
         },
       })
       setOnboarding({ node: created })
-      notify('节点已登记，请检查连接并核对配置送达状态。', 'success')
+      notifyPublishOutcome(`节点「${created.name || created.id}」已登记`, created.publish)
       setAddOpen(false)
       await load()
       onRefresh()
@@ -304,8 +319,8 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
             ? { ...(editing.bastion || { host: '', port: 22, username: 'root' }), enabled: true }
             : { ...(editing.bastion || { host: '', port: 22, username: '' }), enabled: false },
       }
-      await api.updateNode(editing.id, payload)
-      notify(`节点「${editing.name}」配置已保存并热分发至全网在线节点！`, 'success')
+      const res = await api.updateNode(editing.id, payload)
+      notifyPublishOutcome(`节点「${editing.name}」配置已保存`, res.publish)
       setEditing(null)
       await load()
       onRefresh()
@@ -318,22 +333,28 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
 
   const handleSyncConfigAll = async () => {
     setBusy(true)
+    setRetryingPublish(true)
     try {
       const res = await api.syncConfig()
-      const errKeys = Object.keys(res.errors || {})
-      if (errKeys.length === 0) {
-        notify(`最新集群配置 v${res.config_version} 已全部同步至所有下级节点！`, 'success')
+      if (res.publish) {
+        notifyPublishOutcome(`最新集群配置 v${res.config_version} 下发完成`, res.publish)
       } else {
-        notify(
-          `配置 v${res.config_version} 已下发，以下节点暂未响应（待其启动后可再次推送）：${errKeys.join('、')}`,
-          'warning',
-        )
+        const errKeys = Object.keys(res.errors || {})
+        if (errKeys.length === 0) {
+          notify(`最新集群配置 v${res.config_version} 已全部同步至所有下级节点！`, 'success')
+        } else {
+          notify(
+            `配置 v${res.config_version} 已下发，以下节点暂未响应（待其启动后可再次推送）：${errKeys.join('、')}`,
+            'warning',
+          )
+        }
       }
       onRefresh()
     } catch (err: unknown) {
       notify(`下发配置失败：${(err as Error).message}`, 'error')
     } finally {
       setBusy(false)
+      setRetryingPublish(false)
     }
   }
 
@@ -344,7 +365,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
         message: (
           <>
             确定要从同步拓扑中移除叶子节点 <strong>{n.name}</strong>（<code>{n.id}</code>）吗？
-            <div style={{ marginTop: 8, fontSize: 12.5, color: '#64748b' }}>
+            <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-muted)' }}>
               移除后该服务器将不再参与集群同步，不会删除该服务器本地已有的业务表数据。
             </div>
           </>
@@ -355,8 +376,8 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
       action: async () => {
         setBusy(true)
         try {
-          await api.deleteNode(n.id)
-          notify(`节点「${n.name}」已从拓扑中安全移除并同步至全网`, 'success')
+          const res = await api.deleteNode(n.id)
+          notifyPublishOutcome(`节点「${n.name}」已从拓扑中移除`, res.publish)
           await load()
           onRefresh()
         } catch (err: unknown) {
@@ -383,6 +404,8 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
         )
       } else if (res.status === 'paused') {
         notify(`节点「${n.name}」当前处于手动暂停状态，如需同步请点击「恢复」。`, 'warning')
+      } else if (res.status === 'policy_restricted') {
+        notify(`节点「${n.name}」受网络策略限制，当前控制台无法探测。`, 'warning')
       } else {
         notify(`节点「${n.name}」仍不可达：${formatProbeError(res.probe_error)}`, 'warning')
       }
@@ -414,6 +437,8 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
             notify(`节点「${n.name}」已切换为手动暂停`, 'warning')
           } else if (res.reachable) {
             notify(`节点「${n.name}」已恢复在线运行并触发增量补齐`, 'success')
+          } else if (res.status === 'policy_restricted') {
+            notify(`节点「${n.name}」已解除暂停，当前控制台受网络策略限制，无法确认连接。`, 'warning')
           } else {
             notify(
               `节点「${n.name}」已解除手动暂停，但当前网络不可达：${formatProbeError(res.probe_error)}`,
@@ -467,10 +492,17 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
       )}
 
       {/* Existing Nodes Table */}
+      <ConfigPublishBanner
+        publishReport={publishReport}
+        retrying={retryingPublish}
+        onRetry={handleSyncConfigAll}
+        onDismiss={() => setPublishReport(null)}
+      />
+
       <div className="card">
         <div className="card-header">
           <div className="card-title">
-            <Server size={17} color="#7c3aed" />
+            <Server size={17} color="var(--primary-bright)" />
             <span>已接入节点清单 ({filteredNodes.length} / {nodes.length} 台)</span>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -485,20 +517,21 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                 }}
               />
             </div>
-            <select
+            <ThemeSelect
               className="select"
-              style={{ width: 120 }}
+              style={{ width: 132 }}
               value={statusFilter}
               onChange={(e) => {
-                setStatusFilter(e.target.value as 'ALL' | 'online' | 'unreachable' | 'paused')
+                setStatusFilter(e.target.value as 'ALL' | 'online' | 'unreachable' | 'policy_restricted' | 'paused')
                 setPage(1)
               }}
             >
               <option value="ALL">全部状态</option>
               <option value="online">运行正常</option>
               <option value="unreachable">不可达</option>
+              <option value="policy_restricted">策略受限</option>
               <option value="paused">已暂停</option>
-            </select>
+            </ThemeSelect>
             <a className="btn btn-sm" href={getOnboardingDocsUrl()} target="_blank" rel="noreferrer">
               <Rocket size={13} /> 上线步骤与 SQL
             </a>
@@ -539,12 +572,12 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                   <tr key={n.id}>
                     <td>
                       <div style={{ paddingLeft: n.level * 18, display: 'flex', alignItems: 'center', gap: 8 }}>
-                        {n.level > 0 && <span style={{ color: '#94a3b8' }}>└</span>}
+                        {n.level > 0 && <span style={{ color: 'var(--text-muted)' }}>└</span>}
                         <span className={`badge ${levelBadgeClass(n.level)}`}>{levelLabel(n.level)}</span>
                         <div>
                           <div style={{ fontWeight: 600 }}>{n.name}</div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 1 }}>
-                            <span className="mono" style={{ fontSize: 11, color: '#64748b' }}>
+                            <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                               {n.id}
                             </span>
                             {n.biz_codes && n.biz_codes.length > 0 && (
@@ -561,13 +594,13 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                         </div>
                       </div>
                     </td>
-                    <td className="mono" style={{ fontSize: 12, color: '#0f172a' }}>
+                    <td className="mono" style={{ fontSize: 12, color: 'var(--text-primary)' }}>
                       {n.endpoint || '-'}
                     </td>
                     <td>
                       <span className="badge badge-purple">{transportLabel(n.transport_mode, true)}</span>
                       {n.bastion?.enabled && (
-                        <div className="mono" style={{ fontSize: 11, color: '#0891b2', marginTop: 2 }}>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--cyan)', marginTop: 2 }}>
                           跳板机：{n.bastion.username}@{n.bastion.host}:{n.bastion.port}
                         </div>
                       )}
@@ -581,7 +614,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: 11.5, color: '#64748b' }}>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                         {captureLabel(n.db.capture_mode)}
                         {n.db.meta_db && ` · 独立边车库: ${n.db.meta_db}`}
                       </div>
@@ -600,16 +633,24 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                           <div>
                             <span
                               className={`badge ${nodeStatusBadgeClass(st)}`}
-                              title={st === 'unreachable' ? n.probe_error || '节点不可达' : undefined}
+                              title={st === 'unreachable' || st === 'policy_restricted' ? n.probe_error || nodeStatusLabel(st) : undefined}
                             >
-                              {nodeStatusLabel(st)}
+                              {nodeStatusLabel(st, st === 'policy_restricted')}
                             </span>
                             {st === 'unreachable' && (
                               <div
-                                style={{ fontSize: 11, color: '#dc2626', marginTop: 3, maxWidth: 210 }}
+                                style={{ fontSize: 11, color: '#fda4af', marginTop: 3, maxWidth: 210 }}
                                 title={n.probe_error || ''}
                               >
                                 {formatProbeError(n.probe_error)}
+                              </div>
+                            )}
+                            {st === 'policy_restricted' && (
+                              <div
+                                style={{ fontSize: 11, color: '#c4b5fd', marginTop: 3, maxWidth: 220 }}
+                                title={n.probe_error || ''}
+                              >
+                                受跨级网络策略限制未探测（不代表故障）
                               </div>
                             )}
                           </div>
@@ -710,7 +751,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
         open={addOpen}
         onClose={() => setAddOpen(false)}
         title="新增下级节点"
-        subtitle="支持分公司、正式站、临时站及任意多级子站动态挂载，保存后自动热同步至全网"
+        subtitle="支持一级、二级及任意多级子节点动态挂载，保存后自动热同步至全网"
         width={680}
         footer={
           <>
@@ -745,7 +786,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
               </div>
               <input
                 className="input"
-                placeholder="例如：华北分公司 (10.10.2.21)"
+                placeholder="例如：华北区域节点 (10.10.2.21)"
                 value={draft.name}
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                 required
@@ -756,29 +797,28 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                 <span>节点层级角色</span>
                 <FieldHelp doc={NODE_FIELD_HELP.nodeRole} />
               </div>
-              <select
+              <ThemeSelect
                 className="select"
                 value={draft.role}
                 onChange={(e) => handleRoleChange(e.target.value)}
               >
-                <option value="branch">分公司级（推荐上级反拨隧道）</option>
-                <option value="station">站级（推荐上下级双向直连）</option>
-                <option value="sub_station">站下属子级（3 级及以下）</option>
-              </select>
+                <option value="branch">一级节点（中间汇聚层，推荐上级反拨隧道）</option>
+                <option value="station">二级节点（边缘/终端层，推荐上下级双向直连）</option>
+                <option value="sub_station">三级及以下节点（多级扩展子树）</option>
+              </ThemeSelect>
             </div>
             <div className="field">
               <div className="field-label-row">
                 <span>归属上级节点</span>
                 <FieldHelp doc={NODE_FIELD_HELP.parentId} />
               </div>
-              <select
+              <ThemeSelect
                 className="select"
                 value={draft.parent_id}
                 onChange={(e) => setDraft({ ...draft, parent_id: e.target.value })}
-                required
               >
                 {parentNodeOptions}
-              </select>
+              </ThemeSelect>
             </div>
             <div className="field" style={{ gridColumn: '1 / -1' }}>
               <div className="field-label-row">
@@ -798,7 +838,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                 <span>与上级的通信方式</span>
                 <FieldHelp doc={NODE_FIELD_HELP.transportMode} buttonLabel="4种通道详解" />
               </div>
-              <select
+              <ThemeSelect
                 className="select"
                 value={draft.transport_mode}
                 onChange={(e) =>
@@ -807,16 +847,16 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
               >
                 <option value="reverse_ws_tunnel">上级反拨隧道（推荐·免跳板低延迟）</option>
                 <option value="parent_pull_push">上级定时拉推（免跳板机）</option>
-                <option value="direct_push_pull">上下级双向直连（分公司与站级常用）</option>
+                <option value="direct_push_pull">上下级双向直连（同网段/专线互通时常用）</option>
                 <option value="ssh_bastion">SSH 跳板机隧道</option>
-              </select>
+              </ThemeSelect>
             </div>
             <div className="field">
               <div className="field-label-row">
                 <span>数据库类型</span>
                 <FieldHelp doc={NODE_FIELD_HELP.dbDriver} />
               </div>
-              <select
+              <ThemeSelect
                 className="select"
                 value={draft.driver}
                 onChange={(e) => setDraft({ ...draft, driver: e.target.value })}
@@ -825,14 +865,14 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                 <option value="mariadb">MariaDB（10.2+）</option>
                 <option value="postgres">PostgreSQL（10+）</option>
                 <option value="sqlite">SQLite（轻量本地库）</option>
-              </select>
+              </ThemeSelect>
             </div>
             <div className="field">
               <div className="field-label-row">
                 <span>数据变更捕获方式</span>
                 <FieldHelp doc={NODE_FIELD_HELP.captureMode} buttonLabel="3种模式说明" />
               </div>
-              <select
+              <ThemeSelect
                 className="select"
                 value={draft.capture_mode}
                 onChange={(e) =>
@@ -845,7 +885,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                 <option value="trigger_outbox">触发器实时捕获（默认·零侵入）</option>
                 <option value="mysql_binlog">MySQL 日志流捕获</option>
                 <option value="watermark_poll">时间戳轮询兜底</option>
-              </select>
+              </ThemeSelect>
             </div>
             {draft.driver === 'postgres' && (
               <div className="field">
@@ -892,12 +932,12 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
               style={{
                 marginTop: 16,
                 padding: 14,
-                background: '#f0f9ff',
-                border: '1px solid #bae6fd',
-                borderRadius: 8,
+                background: 'rgba(115, 231, 255, 0.08)',
+                border: '1px solid rgba(115, 231, 255, 0.24)',
+                borderRadius: 12,
               }}
             >
-              <div className="field-label-row" style={{ fontSize: 13, color: '#0369a1', marginBottom: 10 }}>
+              <div className="field-label-row" style={{ fontSize: 13, color: 'var(--cyan-soft)', marginBottom: 10 }}>
                 <span>SSH 跳板机隧道配置</span>
                 <FieldHelp doc={NODE_FIELD_HELP.bastion} buttonLabel="跳板机说明" />
               </div>
@@ -959,7 +999,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                 checked={draft.allow_direct_failover}
                 onChange={(e) => setDraft({ ...draft, allow_direct_failover: e.target.checked })}
               />
-              允许上级越级直连容灾旁路（当直接上级如分公司宕机时，由集团直接接管同步）
+              允许上级越级直连容灾旁路（当直接上级宕机时，由更上级节点直接接管同步）
             </label>
             <FieldHelp doc={NODE_FIELD_HELP.allowDirectFailover} buttonLabel="容灾举例" />
           </div>
@@ -1016,7 +1056,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                     <span>与上级的通信方式</span>
                     <FieldHelp doc={NODE_FIELD_HELP.transportMode} buttonLabel="4种通道详解" />
                   </div>
-                  <select
+                  <ThemeSelect
                     className="select"
                     value={editing.transport_mode}
                     onChange={(e) =>
@@ -1027,7 +1067,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                     <option value="parent_pull_push">上级定时拉推（免跳板机）</option>
                     <option value="direct_push_pull">上下级双向直连</option>
                     <option value="ssh_bastion">SSH 跳板机隧道</option>
-                  </select>
+                  </ThemeSelect>
                 </div>
               )}
               <div className="field">
@@ -1035,7 +1075,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                   <span>数据库类型</span>
                   <FieldHelp doc={NODE_FIELD_HELP.dbDriver} />
                 </div>
-                <select
+                <ThemeSelect
                   className="select"
                   value={editing.db?.driver || 'mysql'}
                   onChange={(e) => setEditing({ ...editing, db: { ...editing.db, driver: e.target.value } })}
@@ -1044,14 +1084,14 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                   <option value="mariadb">MariaDB（10.2+）</option>
                   <option value="postgres">PostgreSQL（10+）</option>
                   <option value="sqlite">SQLite</option>
-                </select>
+                </ThemeSelect>
               </div>
               <div className="field">
                 <div className="field-label-row">
                   <span>数据变更捕获方式</span>
                   <FieldHelp doc={NODE_FIELD_HELP.captureMode} buttonLabel="3种模式说明" />
                 </div>
-                <select
+                <ThemeSelect
                   className="select"
                   value={editing.db?.capture_mode || 'trigger_outbox'}
                   disabled
@@ -1060,7 +1100,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                   <option value="trigger_outbox">触发器实时捕获（默认）</option>
                   <option value="mysql_binlog">MySQL 日志流捕获</option>
                   <option value="watermark_poll">时间戳轮询兜底</option>
-                </select>
+                </ThemeSelect>
                 <small id="capture-mode-restart">修改节点启动配置并重启后生效。</small>
               </div>
               {(editing.db?.driver === 'postgres' || editing.db?.schema) && (
@@ -1112,12 +1152,12 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                 style={{
                   marginTop: 16,
                   padding: 14,
-                  background: '#f0f9ff',
-                  border: '1px solid #bae6fd',
-                  borderRadius: 8,
+                  background: 'rgba(115, 231, 255, 0.08)',
+                  border: '1px solid rgba(115, 231, 255, 0.24)',
+                  borderRadius: 12,
                 }}
               >
-                <div className="field-label-row" style={{ fontSize: 13, color: '#0369a1', marginBottom: 10 }}>
+                <div className="field-label-row" style={{ fontSize: 13, color: 'var(--cyan-soft)', marginBottom: 10 }}>
                   <span>SSH 跳板机隧道配置</span>
                   <FieldHelp doc={NODE_FIELD_HELP.bastion} buttonLabel="跳板机说明" />
                 </div>

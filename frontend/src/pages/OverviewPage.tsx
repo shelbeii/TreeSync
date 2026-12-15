@@ -10,6 +10,8 @@ import {
   Compass,
   HardDrive,
   Network,
+  Pause,
+  Play,
   Power,
   RefreshCw,
   Search,
@@ -29,6 +31,7 @@ import {
   TopologyNode,
 } from '../api/client'
 import { ConfirmDialog, ConfirmOptions } from '../components/Modal'
+import { HoverTip } from '../components/HoverTip'
 import { LoadingBanner, Spinner } from '../components/Loading'
 import { Pagination } from '../components/Pagination'
 import { TopologyGraph } from '../components/TopologyGraph'
@@ -51,14 +54,26 @@ import {
 interface Props {
   overview: ClusterOverview | null
   runtime: ClusterRuntimeInfo | null
-  onRefresh: () => void
+  autoRefresh: boolean
+  apiError: string | null
+  lastRefreshedAt?: number
+  onToggleAutoRefresh: () => void
+  onRefresh: () => Promise<ClusterOverview | null> | void
   notify: (msg: string, type?: ToastType) => void
   onNavigate?: Navigate
 }
 
-const GUIDE_STORAGE_KEY = 'treesync_hide_quickstart_guide'
+function formatClockHMS(ts?: number): string {
+  if (!ts || ts <= 0) return ''
+  const d = new Date(ts)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
 
-export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, onRefresh, notify, onNavigate }) => {
+const GUIDE_STORAGE_KEY = 'treesync_show_quickstart_guide'
+
+export const OverviewPage: React.FC<Props> = React.memo(
+  ({ overview, runtime, autoRefresh, apiError, lastRefreshedAt, onToggleAutoRefresh, onRefresh, notify, onNavigate }) => {
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [matrix, setMatrix] = useState<{ nodes: TopologyNode[]; matrix: NetworkCell[] } | null>(null)
   const [matrixOpen, setMatrixOpen] = useState<boolean | null>(null)
@@ -80,9 +95,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
 
   const [guideOpen, setGuideOpen] = useState(() => {
     try {
-      return localStorage.getItem(GUIDE_STORAGE_KEY) !== '1'
+      return localStorage.getItem(GUIDE_STORAGE_KEY) === '1'
     } catch {
-      return true
+      return false
     }
   })
 
@@ -160,14 +175,41 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
     const next = !guideOpen
     setGuideOpen(next)
     try {
-      localStorage.setItem(GUIDE_STORAGE_KEY, next ? '0' : '1')
+      localStorage.setItem(GUIDE_STORAGE_KEY, next ? '1' : '0')
     } catch {
       // ignore storage errors
     }
   }
 
-  const selectedNode: NodeRuntimeStats | undefined =
-    overview?.nodes.find((n) => n.node_id === selectedId) || overview?.nodes[0]
+  const nodes = overview?.nodes
+  const runtimeNodeId = runtime?.node_id
+  const selectedNode = useMemo(() => {
+    if (!nodes?.length) return undefined
+
+    const manuallySelected = nodes.find((node) => node.node_id === selectedId)
+    if (manuallySelected) return manuallySelected
+
+    if (typeof window !== 'undefined') {
+      const configuredId = window.__TREESYNC_CONFIG__?.localNodeId?.trim()
+      const configuredNode = nodes.find((node) => node.node_id === configuredId)
+      if (configuredNode) return configuredNode
+
+      const pageHost = window.location.hostname.toLowerCase().replace(/\.$/, '')
+      if (pageHost) {
+        // The console and data plane use different ports. Only a unique host identifies a node.
+        const hostMatches = nodes.filter((node) => {
+          try {
+            return new URL(node.endpoint).hostname.toLowerCase().replace(/\.$/, '') === pageHost
+          } catch {
+            return false
+          }
+        })
+        if (hostMatches.length === 1) return hostMatches[0]
+      }
+    }
+
+    return nodes.find((node) => node.node_id === runtimeNodeId) ?? nodes[0]
+  }, [nodes, runtimeNodeId, selectedId])
 
   const handleProbe = async (n: NodeRuntimeStats) => {
     setProbingId(n.node_id)
@@ -182,6 +224,8 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
         )
       } else if (res.status === 'paused') {
         notify(`节点「${n.name}」当前处于手动暂停状态，如需同步请点击「恢复节点上线并补齐」。`, 'warning')
+      } else if (res.status === 'policy_restricted') {
+        notify(`节点「${n.name}」受网络策略限制，当前控制台无法探测。`, 'warning')
       } else {
         notify(`节点「${n.name}」仍不可达：${formatProbeError(res.probe_error)}`, 'warning')
       }
@@ -201,8 +245,8 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
         message: configuredOnline ? (
           <>
             确定要将节点 <strong>{n.name}</strong>（<code>{n.node_id}</code>）手动暂停吗？
-            <div style={{ marginTop: 8, fontSize: 12.5, color: '#64748b' }}>
-              若该节点为分公司中间层，暂停后集团将自动启用直连容灾旁路接管其下属站级同步。
+            <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-muted)' }}>
+              若该节点为中间汇聚层，暂停后更上级节点将自动启用直连容灾旁路接管其下属节点同步。
             </div>
           </>
         ) : (
@@ -219,11 +263,13 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
           const res = await api.toggleNode(n.node_id, !configuredOnline)
           if (configuredOnline) {
             notify(
-              `节点「${n.name}」已手动暂停同步。若为分公司节点，集团已自动启用直连容灾旁路。`,
+              `节点「${n.name}」已手动暂停同步。若为中间层节点，上级已自动启用直连容灾旁路。`,
               'warning',
             )
           } else if (res.reachable) {
             notify(`节点「${n.name}」已恢复上线，系统正在自动补齐断网期间的增量数据！`, 'success')
+          } else if (res.status === 'policy_restricted') {
+            notify(`节点「${n.name}」已解除暂停，当前控制台受网络策略限制，无法确认连接。`, 'warning')
           } else {
             notify(
               `节点「${n.name}」已解除暂停，但当前网络不可达：${formatProbeError(res.probe_error)}`,
@@ -304,34 +350,143 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
     })
   }, [overview])
 
+  const handleManualTopologyRefresh = async () => {
+    if (refreshing) return
+    setRefreshing(true)
+    const minSpin = new Promise((resolve) => window.setTimeout(resolve, 460))
+    try {
+      const [ov, nextMatrix] = await Promise.all([
+        Promise.resolve(onRefresh()),
+        api.networkMatrix().catch(() => null),
+        minSpin,
+      ])
+      if (nextMatrix) setMatrix(nextMatrix)
+      const latest = ov || overview
+      if (ov === null) {
+        notify('刷新拓扑失败：无法连接控制面服务，请检查网络或服务状态', 'error')
+      } else if (latest) {
+        const observable =
+          (latest.policy_restricted_nodes ?? 0) > 0
+            ? latest.observable_nodes ?? latest.total_nodes
+            : latest.total_nodes
+        notify(
+          `拓扑状态已刷新：在线 ${latest.online_nodes}/${observable} 台 · 配置 v${latest.config_version} · 累计应用 ${latest.total_applied} 条`,
+          'success',
+        )
+      } else {
+        notify('拓扑状态已刷新', 'success')
+      }
+    } catch (e: unknown) {
+      await minSpin
+      notify(`刷新拓扑失败：${(e as Error).message}`, 'error')
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
   return (
     <div>
       {/* Topology Canvas & Inspector */}
-      <div className="card">
+      <div className={`card topo-card ${refreshing ? 'is-refreshing' : ''}`.trim()}>
         <div className="card-header">
           <div className="card-title">
-            <Network size={17} color="#2563eb" />
+            <Network size={17} color="var(--cyan)" />
             <span>多级树形实时同步拓扑图</span>
             <span className="badge badge-slate" style={{ fontWeight: 500 }}>
               点击节点查详情 · 悬停链路查策略
             </span>
           </div>
-          <button
-            className="btn btn-sm"
-            disabled={refreshing}
-            onClick={async () => {
-              setRefreshing(true)
-              try {
-                await Promise.resolve(onRefresh())
-              } finally {
-                setTimeout(() => setRefreshing(false), 320)
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {lastRefreshedAt ? (
+              <span className="topo-updated-at" title="最近一次拉取拓扑与运行态的时间">
+                已更新 {formatClockHMS(lastRefreshedAt)}
+              </span>
+            ) : null}
+            <HoverTip
+              preferPlacement="bottom"
+              maxWidth={340}
+              content={
+                <div className="tip-card">
+                  <div className="tip-card-title">
+                    {autoRefresh ? '实时监控中（每 3 秒自动刷新）' : '实时监控已暂停'}
+                  </div>
+                  <p className="tip-card-desc">
+                    定时拉取控制面 <code>/cluster/overview</code> 与 <code>/cluster/runtime</code>，自动更新：
+                  </p>
+                  <ul className="tip-card-list">
+                    <li>拓扑图各节点在线状态、捕获/应用条数与同步延迟</li>
+                    <li>跨级链路通断、断链熔断与容灾直连旁路状态</li>
+                    <li>待仲裁冲突数、异常死信数及主备节点运行指标</li>
+                  </ul>
+                  <div className="tip-card-note">
+                    {autoRefresh ? '点击可暂停自动刷新（排查页面细节时更安静）。' : '点击可恢复每 3 秒自动监控刷新。'}
+                  </div>
+                </div>
               }
-            }}
-          >
-            <RefreshCw size={13} className={refreshing ? 'spin' : ''} /> 刷新拓扑
-          </button>
+            >
+              <button
+                type="button"
+                className={`status-pill ${
+                  apiError ? 'status-pill-error' : autoRefresh ? 'status-pill-live' : 'status-pill-paused'
+                }`}
+                style={{ cursor: 'pointer' }}
+                onClick={onToggleAutoRefresh}
+              >
+                {apiError ? (
+                  <>连接断开</>
+                ) : autoRefresh ? (
+                  <>
+                    <span className="pulse-dot" />
+                    <span>实时监控中</span>
+                    <Pause size={11} />
+                  </>
+                ) : (
+                  <>
+                    <Play size={11} />
+                    <span>已暂停监控</span>
+                  </>
+                )}
+              </button>
+            </HoverTip>
+            <button
+              type="button"
+              className={`btn btn-sm topo-refresh-btn ${refreshing ? 'topo-refresh-btn-active' : ''}`.trim()}
+              disabled={refreshing}
+              onClick={handleManualTopologyRefresh}
+            >
+              <RefreshCw size={13} className={refreshing ? 'spin' : ''} />{' '}
+              {refreshing ? '刷新中...' : '刷新拓扑'}
+            </button>
+          </div>
         </div>
-        <div className="card-body">
+        <div className="card-body" style={{ position: 'relative' }}>
+          {refreshing && (
+            <div className="topo-refresh-progress" aria-hidden="true">
+              <span />
+            </div>
+          )}
+          {refreshing && (
+            <div className="topo-refresh-pill" role="status" aria-live="polite">
+              <RefreshCw size={12} className="spin" />
+              <span>正在刷新拓扑节点与链路状态…</span>
+            </div>
+          )}
+          {overview && (overview.policy_restricted_nodes ?? 0) > 0 && (
+            <div
+              className="banner banner-info"
+              style={{ marginBottom: 12, fontSize: 12.5, alignItems: 'center' }}
+            >
+              <Shield size={16} />
+              <span>
+                <strong>
+                  观测视角：{overview.observer_node_name || overview.observer_node_id || '当前节点'}（{levelLabel(overview.observer_level ?? 0)}）
+                </strong>
+                {' — '}
+                共 {overview.policy_restricted_nodes} 个上级/跨分支节点受单向防火墙策略限制未直连探测（标记为「策略受限」，不代表节点故障）；当前在线统计覆盖{' '}
+                {overview.observable_nodes ?? Math.max(0, overview.total_nodes - (overview.policy_restricted_nodes ?? 0))} 个可观测节点。
+              </span>
+            </div>
+          )}
           {!overview ? (
             <LoadingBanner text="正在加载多级树形拓扑与各节点运行指标..." />
           ) : (
@@ -445,10 +600,10 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                       style={{
                         marginTop: 8,
                         padding: '6px 10px',
-                        background: '#fef2f2',
-                        border: '1px solid #fecaca',
-                        borderRadius: 6,
-                        color: '#b91c1c',
+                        background: 'rgba(251, 113, 133, 0.14)',
+                        border: '1px solid rgba(251, 113, 133, 0.34)',
+                        borderRadius: 8,
+                        color: '#fecdd3',
                         fontSize: 12,
                       }}
                       title={selectedNode.probe_error || ''}
@@ -456,7 +611,29 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                       <strong>连通性诊断：</strong>
                       {formatProbeError(selectedNode.probe_error)}
                       {selectedNode.probe_error && (
-                        <span className="mono" style={{ marginLeft: 6, fontSize: 11, color: '#991b1b', opacity: 0.85 }}>
+                        <span className="mono" style={{ marginLeft: 6, fontSize: 11, color: '#fda4af', opacity: 0.9 }}>
+                          ({selectedNode.probe_error})
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {selectedStatus === 'policy_restricted' && (
+                    <div
+                      style={{
+                        marginTop: 8,
+                        padding: '6px 10px',
+                        background: 'rgba(139, 92, 246, 0.16)',
+                        border: '1px solid rgba(167, 139, 250, 0.34)',
+                        borderRadius: 8,
+                        color: '#ddd6fe',
+                        fontSize: 12,
+                      }}
+                      title={selectedNode.probe_error || ''}
+                    >
+                      <strong>策略视角说明：</strong>
+                      受跨级单向网络访问策略限制，当前控制台无法直连探测该节点，不代表该节点故障或同步中断；如需全树探测请登录根节点控制台。
+                      {selectedNode.probe_error && (
+                        <span className="mono" style={{ marginLeft: 6, fontSize: 11, color: '#c4b5fd', opacity: 0.9 }}>
                           ({selectedNode.probe_error})
                         </span>
                       )}
@@ -547,11 +724,11 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, flex: '1 1 320px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span className="badge badge-red">
-                          {g.kind === 'BINLOG_PURGED' ? 'Binlog 截断' : 'Outbox 强清理'}
+                          {g.kind === 'BINLOG_PURGED' ? 'Binlog 截断' : g.kind === 'OUTBOX_REPLAY_GAP' ? 'Outbox 续传缺口' : 'Outbox 强清理'}
                         </span>
                         <strong>{g.node_id}</strong>
                         {g.peer_id && (
-                          <span style={{ color: '#64748b' }}>
+                          <span style={{ color: 'var(--text-muted)' }}>
                             对端：<code>{g.peer_id}</code>
                           </span>
                         )}
@@ -564,9 +741,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                           </span>
                         )}
                       </div>
-                      <div style={{ color: '#7f1d1d' }}>{g.message}</div>
+                      <div style={{ color: '#fecdd3' }}>{g.message}</div>
                       {job?.error && (
-                        <div style={{ color: '#92400e', fontSize: 11.5 }}>最近重建提示：{job.error}</div>
+                        <div style={{ color: '#fde68a', fontSize: 11.5 }}>最近重建提示：{job.error}</div>
                       )}
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -580,7 +757,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                         {isRebuilding ? <Spinner size={12} color="#fff" /> : <RefreshCw size={12} />}{' '}
                         {isRebuilding ? '重建核对中...' : job && doneTables > 0 ? '断点续跑重建' : '一键断点重建'}
                       </button>
-                      <button
+                      {g.kind !== 'OUTBOX_REPLAY_GAP' && <button
                         className="btn btn-sm"
                         type="button"
                         disabled={isRebuilding || resolvingGapId === g.gap_id}
@@ -589,7 +766,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                       >
                         {resolvingGapId === g.gap_id ? <Spinner size={12} /> : <CheckCircle2 size={12} />}{' '}
                         标记已解决
-                      </button>
+                      </button>}
                     </div>
                   </div>
                 )
@@ -603,7 +780,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
       <div className="card">
         <div className="card-header" style={{ cursor: 'pointer' }} onClick={toggleGuide}>
           <div className="card-title">
-            <Compass size={17} color="#2563eb" />
+            <Compass size={17} color="var(--cyan)" />
             <span>快速上手：4 步接入新服务器与配置单表 / 整库同步</span>
             <span className="badge badge-blue">操作指南</span>
           </div>
@@ -636,7 +813,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                     <span>部署下级同步服务</span>
                   </div>
                   <div className="guide-step-desc" style={{ marginTop: 6 }}>
-                    在目标分公司或站级服务器上启动 <code>treesync-node</code>，配置本机 MySQL / PostgreSQL / SQLite 连接与相同集群密钥。
+                    在目标下级服务器上启动 <code>treesync-node</code>，配置本机 MySQL / PostgreSQL / SQLite 连接与相同集群密钥。
                   </div>
                 </div>
                 <a className="btn btn-sm" href={getOnboardingDocsUrl()} target="_blank" rel="noreferrer">
@@ -712,13 +889,20 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
           title="点击前往节点与网络配置"
         >
           <div className="kpi-label">
-            <span>在线节点 / 总节点</span>
-            <Server size={16} color="#2563eb" />
+            <span>{(overview?.policy_restricted_nodes ?? 0) > 0 ? '可测在线 / 可观测节点' : '在线节点 / 总节点'}</span>
+            <Server size={16} color="var(--cyan)" />
           </div>
           <div className="kpi-value">
-            {overview?.online_nodes ?? 0} / {overview?.total_nodes ?? 0}
+            {overview?.online_nodes ?? 0} /{' '}
+            {(overview?.policy_restricted_nodes ?? 0) > 0
+              ? overview?.observable_nodes ?? 0
+              : overview?.total_nodes ?? 0}
           </div>
-          <div className="kpi-sub">支持无限多级树形动态扩展 →</div>
+          <div className="kpi-sub">
+            {(overview?.policy_restricted_nodes ?? 0) > 0
+              ? `全树共 ${overview?.total_nodes ?? 0} 台 · ${overview?.policy_restricted_nodes} 台策略受限 →`
+              : '支持无限多级树形动态扩展 →'}
+          </div>
         </div>
 
         <div
@@ -728,7 +912,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
         >
           <div className="kpi-label">
             <span>累计成功同步事件</span>
-            <Activity size={16} color="#059669" />
+            <Activity size={16} color="var(--success)" />
           </div>
           <div className="kpi-value">{overview?.total_applied ?? 0}</div>
           <div className="kpi-sub">累计捕获变更：{overview?.total_outbox ?? 0} 条 →</div>
@@ -741,7 +925,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
         >
           <div className="kpi-label">
             <span>当前配置版本</span>
-            <CheckCircle2 size={16} color="#7c3aed" />
+            <CheckCircle2 size={16} color="var(--primary-bright)" />
           </div>
           <div className="kpi-value">v{overview?.config_version ?? 1}</div>
           <div className="kpi-sub">
@@ -756,9 +940,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
         >
           <div className="kpi-label">
             <span>待人工处理冲突</span>
-            <AlertTriangle size={16} color={(overview?.pending_conflicts ?? 0) > 0 ? '#d97706' : '#64748b'} />
+            <AlertTriangle size={16} color={(overview?.pending_conflicts ?? 0) > 0 ? 'var(--warning)' : 'var(--text-muted)'} />
           </div>
-          <div className="kpi-value" style={{ color: (overview?.pending_conflicts ?? 0) > 0 ? '#d97706' : undefined }}>
+          <div className="kpi-value" style={{ color: (overview?.pending_conflicts ?? 0) > 0 ? 'var(--warning)' : undefined }}>
             {overview?.pending_conflicts ?? 0}
           </div>
           <div className="kpi-sub">支持 5 种自动策略 + 逐字段手工合并 →</div>
@@ -771,9 +955,9 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
         >
           <div className="kpi-label">
             <span>异常重试队列 (DLQ)</span>
-            <Shield size={16} color={(overview?.pending_dlq ?? 0) > 0 ? '#dc2626' : '#64748b'} />
+            <Shield size={16} color={(overview?.pending_dlq ?? 0) > 0 ? 'var(--danger)' : 'var(--text-muted)'} />
           </div>
-          <div className="kpi-value" style={{ color: (overview?.pending_dlq ?? 0) > 0 ? '#dc2626' : undefined }}>
+          <div className="kpi-value" style={{ color: (overview?.pending_dlq ?? 0) > 0 ? 'var(--danger)' : undefined }}>
             {overview?.pending_dlq ?? 0}
           </div>
           <div className="kpi-sub">异常单条隔离，支持一键批量重试 →</div>
@@ -785,7 +969,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
         <div className="card">
           <div className="card-header">
             <div className="card-title">
-              <HardDrive size={17} color="#059669" />
+              <HardDrive size={17} color="var(--success)" />
               <span>运行健康 · 主备 HA 与 9 表有界存储 (GC) 状态</span>
               <span className={`badge ${runtime.is_leader ? 'badge-green' : 'badge-amber'}`}>
                 {runtime.is_leader ? 'Leader 主节点活跃' : 'Standby 热备待命'}
@@ -794,19 +978,50 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                 <span className="badge badge-red">熔断节点：{runtime.open_peers.join(', ')}</span>
               )}
             </div>
-            <button className="btn btn-sm" disabled={gcBusy} onClick={handleRunGC}>
-              {gcBusy ? <Spinner size={13} /> : <Sparkles size={13} />}{' '}
-              {gcBusy ? '正在清理边车...' : '立即执行有界 GC'}
-            </button>
+            <HoverTip
+              preferPlacement="top"
+              maxWidth={420}
+              content={
+                <div className="tip-card">
+                  <div className="tip-card-title">立即执行有界 GC · 边车表安全分块回收</div>
+                  <p className="tip-card-desc">
+                    手动触发当前节点执行一轮<strong>有界分块清理（Chunked GC）</strong>，仅按小批量事务清理 <code>_sync_*</code> 内部边车表中的过期历史记录，<strong>绝不修改或删除任何业务表数据</strong>。
+                  </p>
+                  <div className="tip-card-sub">点击后依次执行以下操作</div>
+                  <ul className="tip-card-list">
+                    <li>
+                      <strong>Outbox 增量日志（<code>_sync_outbox</code>）</strong>：按安全水位仅清理<strong>全部对端节点已确认消费</strong>且超期的旧事件（若当前存在活跃快照任务会自动跳过）。
+                    </li>
+                    <li>
+                      <strong>幂等去重记录（<code>_sync_applied_events</code>）</strong>：回收超过保留期的已应用事件去重记录。
+                    </li>
+                    <li>
+                      <strong>历史冲突与死信（<code>_sync_conflicts</code> / <code>_sync_dlq</code>）</strong>：仅清理已解决、已重试成功或已忽略且超期的历史条目，<strong>待人工处理项绝不删除</strong>。
+                    </li>
+                    <li>
+                      <strong>删除墓碑与空间回收（<code>_sync_row_meta</code>）</strong>：仅清理已删除行留下的超期逻辑墓碑（保留现存行元数据），SQLite 引擎还会顺带执行增量空间回收（<code>incremental_vacuum</code>）。
+                    </li>
+                  </ul>
+                  <div className="tip-card-note">
+                    完成后将通过顶部提示展示本次各表实际回收条数及当前 Outbox 待消费积压；正常运行时后台也会定期自动执行，无需频繁手动触发。
+                  </div>
+                </div>
+              }
+            >
+              <button className="btn btn-sm" disabled={gcBusy} onClick={handleRunGC}>
+                {gcBusy ? <Spinner size={13} /> : <Sparkles size={13} />}{' '}
+                {gcBusy ? '正在清理边车...' : '立即执行有界 GC'}
+              </button>
+            </HoverTip>
           </div>
           <div className="card-body">
             <div className="runtime-strip">
               <div className="runtime-metric">
                 <div className="runtime-metric-label">累计安全回收边车记录</div>
-                <div className="runtime-metric-value" style={{ color: '#059669' }}>
+                <div className="runtime-metric-value" style={{ color: 'var(--success)' }}>
                   {gcTotalReclaimed}
                 </div>
-                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
                   Outbox {gc?.outbox_deleted ?? 0} · 去重 {gc?.applied_deleted ?? 0} · 墓碑 {gc?.tombstones_deleted ?? 0}
                 </div>
               </div>
@@ -814,27 +1029,27 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                 <div className="runtime-metric-label">Outbox 待消费安全水位积压</div>
                 <div
                   className="runtime-metric-value"
-                  style={{ color: (gc?.outbox_backlog_rows ?? 0) > 5000 ? '#d97706' : '#0f172a' }}
+                  style={{ color: (gc?.outbox_backlog_rows ?? 0) > 5000 ? 'var(--warning)' : 'var(--text-primary)' }}
                 >
                   {gc?.outbox_backlog_rows ?? 0}
                 </div>
-                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
                   仅清理全部对端均已确认消费的旧事件
                 </div>
               </div>
               <div className="runtime-metric">
                 <div className="runtime-metric-label">已纳管业务表</div>
                 <div className="runtime-metric-value">{runtime.active_synced_tables.length}</div>
-                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
                   无主键跳过 {runtime.skipped_no_pk_tables.length} · 自增告警 {runtime.auto_inc_warn_tables.length}
                 </div>
               </div>
               <div className="runtime-metric">
                 <div className="runtime-metric-label">反拨隧道推送帧 / 跳板回退</div>
                 <div className="runtime-metric-value">
-                  {runtime.ws_frames_sent} <span style={{ fontSize: 13, color: '#64748b' }}>/ {runtime.bastion_fallback_total}</span>
+                  {runtime.ws_frames_sent} <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>/ {runtime.bastion_fallback_total}</span>
                 </div>
-                <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
                   后台对账累计发现漂移：{runtime.reconcile_drift_total} 次
                 </div>
               </div>
@@ -885,7 +1100,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
           <div className="card">
             <div className="card-header">
               <div className="card-title">
-                <Shield size={17} color="#059669" />
+                <Shield size={17} color="var(--success)" />
                 <span>
                   跨级网络连通性策略矩阵（{nodeCount} × {nodeCount}，传输层自动适配）
                 </span>
@@ -923,8 +1138,8 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
             </div>
             {expanded ? (
               <>
-                <div style={{ padding: '8px 16px', fontSize: 12, color: '#64748b', borderBottom: '1px solid #f1f5f9' }}>
-                  行 = 发起连接方，列 = 被连接目标方 — 通过“上级反拨隧道 / 上级定时拉推”自动绕开站级无法直连集团的限制
+                <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--text-muted)', borderBottom: '1px solid var(--border)' }}>
+                  行 = 发起连接方，列 = 被连接目标方 — 通过“上级反拨隧道 / 上级定时拉推”自动绕开下级无法直连上级的网络限制
                 </div>
                 <div className="table-wrap">
                   <table>
@@ -941,7 +1156,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                     <tbody>
                       {visibleRows.length === 0 ? (
                         <tr>
-                          <td colSpan={nodeCount + 1} style={{ textAlign: 'center', color: '#94a3b8', padding: 18 }}>
+                          <td colSpan={nodeCount + 1} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 18 }}>
                             未找到匹配的发起节点
                           </td>
                         </tr>
@@ -956,7 +1171,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                               if (!c) return <td key={to.id}>-</td>
                               if (from.id === to.id) {
                                 return (
-                                  <td key={to.id} style={{ color: '#94a3b8' }}>
+                                  <td key={to.id} style={{ color: 'var(--text-muted)' }}>
                                     本机
                                   </td>
                                 )
@@ -997,7 +1212,7 @@ export const OverviewPage: React.FC<Props> = React.memo(({ overview, runtime, on
                 )}
               </>
             ) : (
-              <div style={{ padding: '12px 16px', fontSize: 12.5, color: '#64748b' }}>
+              <div style={{ padding: '12px 16px', fontSize: 12.5, color: 'var(--text-muted)' }}>
                 当前集群共 {nodeCount} 个节点（{nodeCount * nodeCount} 组连通策略），为保证监控大屏流畅已默认折叠，点击右上角「展开矩阵」可按需分页检索。
               </div>
             )}

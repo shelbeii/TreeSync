@@ -11,12 +11,43 @@ export interface BastionConfig {
   has_private_key?: boolean
 }
 
+export type UserRole = 'admin' | 'operator' | 'viewer'
+
+export interface ConsoleUser {
+  id: string
+  username: string
+  display_name: string
+  role: UserRole
+  enabled: boolean
+  must_change_password: boolean
+  locked: boolean
+  locked_until?: string
+  failed_login_attempts?: number
+  last_login_at?: string
+  created_at: string
+  updated_at?: string
+  created_by?: string
+}
+
 export interface AuthStatus {
   auth_required: boolean
+  auth_mode?: 'account' | string
   authenticated: boolean
-  role: 'admin' | 'readonly' | ''
+  role: UserRole | ''
+  user?: ConsoleUser | null
   demo_endpoints?: boolean
   version?: string
+}
+
+export interface LoginResponse {
+  token: string
+  expires_at: string
+  user: ConsoleUser
+}
+
+export interface UserListResponse {
+  users: ConsoleUser[]
+  total: number
 }
 
 export interface DBConfig {
@@ -27,7 +58,7 @@ export interface DBConfig {
   capture_mode: 'trigger_outbox' | 'mysql_binlog' | 'watermark_poll'
 }
 
-export type NodeStatus = 'online' | 'paused' | 'unreachable'
+export type NodeStatus = 'online' | 'paused' | 'unreachable' | 'policy_restricted'
 
 export interface TopologyNode {
   id: string
@@ -110,12 +141,16 @@ export interface TopologyLink {
   transport_mode: string
   dial_direction: string
   active: boolean
+  status?: 'active' | 'inactive' | 'policy_restricted'
   is_failover: boolean
   policy_note: string
 }
 
 export interface ClusterOverview {
   config_version: number
+  observer_node_id?: string
+  observer_node_name?: string
+  observer_level?: number
   nodes: NodeRuntimeStats[]
   links: TopologyLink[]
   total_outbox: number
@@ -125,6 +160,10 @@ export interface ClusterOverview {
   open_history_gaps?: number
   online_nodes: number
   total_nodes: number
+  observable_nodes?: number
+  policy_restricted_nodes?: number
+  paused_nodes?: number
+  unreachable_nodes?: number
   failover_active: boolean
 }
 
@@ -304,6 +343,7 @@ export interface WorkbenchData {
   pk_col: string
   columns: string[]
   rows: Record<string, unknown>[]
+  row_keys?: string[]
   owner_mode?: OwnerMode
   row_owners?: Record<string, string>
   has_more?: boolean
@@ -394,6 +434,18 @@ export interface AuditRowDiff {
   target_row?: Record<string, unknown>
 }
 
+interface AuditDetailRow extends AuditRowDiff {
+  id: number
+  kind: 1 | 2 | 3
+  preview_omitted?: boolean
+}
+
+export interface AuditDetailPage {
+  items: AuditDetailRow[]
+  total: number
+  page: number
+}
+
 export interface AuditReport {
   source_node_id: string
   target_node_id: string
@@ -408,6 +460,9 @@ export interface AuditReport {
   extra_on_target: AuditRowDiff[]
   mismatched_rows: AuditRowDiff[]
   buckets: AuditBucket[]
+  detail_id?: string
+  difference_counts?: { missing: number; mismatch: number; extra: number }
+  details_truncated?: boolean
 }
 
 export interface NodePublishStatus {
@@ -460,6 +515,9 @@ export type ReconcileRepairMode = 'MERGE_KEEP_SOURCE' | 'MERGE_KEEP_TARGET' | 'S
 
 export interface ReconcileRepairResult {
   verified_count?: number
+  rows_truncated?: boolean
+  pending_count?: number
+  pages_processed?: number
   rows?: { event_id: string; node_id: string; pk_value: string; status: string; verified: boolean }[]
   repair_id?: string
   planned_count?: number
@@ -517,7 +575,7 @@ export interface ConflictQueryOptions {
 export interface NodeQueryStatus {
   node_id: string
   node_name?: string
-  status: 'ok' | 'offline' | 'timeout' | 'failed' | string
+  status: 'ok' | 'offline' | 'timeout' | 'policy_restricted' | 'failed' | string
   error?: string
 }
 
@@ -616,6 +674,7 @@ declare global {
   interface Window {
     __TREESYNC_CONFIG__?: {
       apiBase?: string
+      localNodeId?: string
       docsUrl?: string
       onboardingDocsUrl?: string
       implDocsUrl?: string
@@ -623,17 +682,24 @@ declare global {
   }
 }
 
-const TOKEN_STORAGE_KEY = 'treesync_console_token'
+const TOKEN_STORAGE_KEY = 'treesync_session_token'
+const LEGACY_TOKEN_STORAGE_KEY = 'treesync_console_token'
 
 let onUnauthorizedCb: (() => void) | null = null
+let onMustChangePasswordCb: (() => void) | null = null
 
 export function setOnUnauthorized(cb: (() => void) | null) {
   onUnauthorizedCb = cb
 }
 
+export function setOnMustChangePassword(cb: (() => void) | null) {
+  onMustChangePasswordCb = cb
+}
+
 export function getConsoleToken(): string {
   if (typeof window === 'undefined') return ''
   try {
+    window.sessionStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)
     return window.sessionStorage.getItem(TOKEN_STORAGE_KEY) || ''
   } catch {
     return ''
@@ -643,6 +709,7 @@ export function getConsoleToken(): string {
 export function setConsoleToken(token: string) {
   if (typeof window === 'undefined') return
   try {
+    window.sessionStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY)
     const trimmed = token.trim()
     if (trimmed) {
       window.sessionStorage.setItem(TOKEN_STORAGE_KEY, trimmed)
@@ -682,9 +749,7 @@ export function getApiBase(): string {
 
 export function getMetricsUrl(): string {
   const base = getApiBase()
-  const tok = getConsoleToken()
-  const raw = tok ? `${base}/metrics?token=${encodeURIComponent(tok)}` : `${base}/metrics`
-  return sanitizeHref(raw, '/metrics')
+  return sanitizeHref(`${base}/metrics`, '/metrics')
 }
 
 export function getDocsUrl(): string {
@@ -726,7 +791,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const method = (init?.method || 'GET').toUpperCase()
   const base = getApiBase()
   const token = getConsoleToken()
-  const dedupeKey = method === 'GET' ? `${base}${path}|${token}` : ''
+  const dedupeKey = method === 'GET' && !init?.signal ? `${base}${path}|${token}` : ''
 
   if (dedupeKey) {
     const pending = inFlightGets.get(dedupeKey)
@@ -754,8 +819,12 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
         if (!res.ok) throw new APIError(res.status, `HTTP ${res.status}: ${text.slice(0, 120)}`)
       }
     }
-    if (res.status === 401 && onUnauthorizedCb) {
-      onUnauthorizedCb()
+    if (res.status === 401 && path !== '/api/v1/auth/login') {
+      clearConsoleToken()
+      if (onUnauthorizedCb) onUnauthorizedCb()
+    }
+    if (res.status === 403 && data.must_change_password === true && onMustChangePasswordCb) {
+      onMustChangePasswordCb()
     }
     if (!res.ok) {
       throw new APIError(res.status, String(data.error || `HTTP ${res.status}`))
@@ -765,17 +834,99 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (dedupeKey) {
     inFlightGets.set(dedupeKey, exec)
-    exec.finally(() => {
+    const clearPending = () => {
       if (inFlightGets.get(dedupeKey) === exec) {
         inFlightGets.delete(dedupeKey)
       }
-    })
+    }
+    void exec.then(clearPending, clearPending)
   }
   return exec
 }
 
 export const api = {
   authStatus: () => req<AuthStatus>('/api/v1/auth/status'),
+  login: async (username: string, password: string): Promise<LoginResponse> => {
+    const res = await req<LoginResponse>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    })
+    if (res.token) {
+      setConsoleToken(res.token)
+    }
+    return res
+  },
+  logout: async (): Promise<void> => {
+    try {
+      await req<{ status: string }>('/api/v1/auth/logout', { method: 'POST' })
+    } finally {
+      clearConsoleToken()
+    }
+  },
+  changePassword: async (current_password: string, new_password: string): Promise<LoginResponse> => {
+    const res = await req<LoginResponse>('/api/v1/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password, new_password }),
+    })
+    if (res.token) {
+      setConsoleToken(res.token)
+    }
+    return res
+  },
+  listUsers: (opts?: { q?: string; role?: string }) => {
+    const qs = new URLSearchParams()
+    if (opts?.q && opts.q.trim()) qs.set('q', opts.q.trim())
+    if (opts?.role && opts.role !== 'all') qs.set('role', opts.role)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return req<UserListResponse>(`/api/v1/users${suffix}`)
+  },
+  createUser: (payload: { username: string; display_name?: string; password: string; role: UserRole; enabled?: boolean }) =>
+    req<{ user: ConsoleUser }>('/api/v1/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (id: string, patch: { display_name?: string; role?: UserRole; enabled?: boolean }) =>
+    req<{ user: ConsoleUser }>(`/api/v1/users/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  resetUserPassword: (id: string, password: string) =>
+    req<{ status: string }>(`/api/v1/users/${encodeURIComponent(id)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  unlockUser: (id: string) =>
+    req<{ user: ConsoleUser }>(`/api/v1/users/${encodeURIComponent(id)}/unlock`, {
+      method: 'POST',
+    }),
+  deleteUser: (id: string) =>
+    req<{ deleted: string }>(`/api/v1/users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  getMetricsText: async (): Promise<string> => {
+    const base = getApiBase()
+    const token = getConsoleToken()
+    const headers: Record<string, string> = {}
+    if (token) {
+      headers.Authorization = `Bearer ${token}`
+    }
+    const res = await fetch(`${base}/metrics`, { method: 'GET', headers })
+    const text = await res.text()
+    if (res.status === 401 && onUnauthorizedCb) {
+      onUnauthorizedCb()
+    }
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`
+      try {
+        const parsed = JSON.parse(text) as { error?: string }
+        if (parsed.error) msg = parsed.error
+      } catch {
+        if (text) msg = `HTTP ${res.status}: ${text.slice(0, 120)}`
+      }
+      throw new APIError(res.status, msg)
+    }
+    return text
+  },
   overview: () => req<ClusterOverview>('/api/v1/cluster/overview'),
   clusterRuntime: () => req<ClusterRuntimeInfo>('/api/v1/cluster/runtime'),
   runGC: (node_id?: string) =>
@@ -785,14 +936,23 @@ export const api = {
     }),
   listNodes: () => req<{ version: number; nodes: TopologyNode[] }>('/api/v1/topology/nodes'),
   addNode: (node: Partial<TopologyNode>) =>
-    req<TopologyNode>('/api/v1/topology/nodes', { method: 'POST', body: JSON.stringify(node) }),
-  updateNode: (id: string, patch: Partial<TopologyNode>) =>
-    req<TopologyNode>(`/api/v1/topology/nodes/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(patch),
+    req<TopologyNode & { config_version?: number; publish?: ConfigPublishResult; propagate_errors?: Record<string, string> }>('/api/v1/topology/nodes', {
+      method: 'POST',
+      body: JSON.stringify(node),
     }),
+  updateNode: (id: string, patch: Partial<TopologyNode>) =>
+    req<TopologyNode & { config_version?: number; publish?: ConfigPublishResult; propagate_errors?: Record<string, string> }>(
+      `/api/v1/topology/nodes/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      },
+    ),
   deleteNode: (id: string) =>
-    req<{ deleted: string }>(`/api/v1/topology/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    req<{ deleted: string; config_version?: number; publish?: ConfigPublishResult; propagate_errors?: Record<string, string> }>(
+      `/api/v1/topology/nodes/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
   toggleNode: (id: string, online: boolean) =>
     req<NodeToggleResult>(`/api/v1/topology/nodes/${encodeURIComponent(id)}/toggle`, {
       method: 'POST',
@@ -874,6 +1034,7 @@ export const api = {
     const res = await req<WorkbenchData>(
       `/api/v1/workbench/${encodeURIComponent(nodeId)}/tables/${encodeURIComponent(table)}/rows?${qs.toString()}`,
     )
+    if (res.table !== table || res.node_id !== nodeId || res.row_keys?.[0] !== pk || res.truncated_cols) return null
     return res.rows?.[0] ?? null
   },
   workbenchUpsert: (nodeId: string, table: string, row: Record<string, unknown>, sync = true) =>
@@ -940,8 +1101,14 @@ export const api = {
   reconcileCompare: (source_node_id: string, target_node_id: string, table_name: string) =>
     req<AuditReport>('/api/v1/reconcile/compare', {
       method: 'POST',
-      body: JSON.stringify({ source_node_id, target_node_id, table_name }),
+      body: JSON.stringify({ source_node_id, target_node_id, table_name, paged: true }),
     }),
+  reconcileDetails: (id: string, options: { table: string; kind: number; q: string; page: number; size: number }, signal: AbortSignal) => {
+    const params = new URLSearchParams({ table: options.table, kind: String(options.kind), q: options.q, page: String(options.page), page_size: String(options.size) })
+    return req<AuditDetailPage>(`/api/v1/reconcile/reports/${encodeURIComponent(id)}?${params}`, { signal })
+  },
+  reconcileDetailRow: (id: string, table: string, row: number, signal: AbortSignal) =>
+    req<AuditDetailRow>(`/api/v1/reconcile/reports/${encodeURIComponent(id)}/rows/${row}?${new URLSearchParams({ table })}`, { signal }),
   reconcileRepair: (
     source_node_id: string,
     target_node_id: string,
@@ -956,7 +1123,7 @@ export const api = {
   reconcileCompareDB: (source_node_id: string, target_node_id: string) =>
     req<WholeDBReconcileReport>('/api/v1/reconcile/compare-db', {
       method: 'POST',
-      body: JSON.stringify({ source_node_id, target_node_id }),
+      body: JSON.stringify({ source_node_id, target_node_id, paged: true }),
     }),
   reconcileRepairDB: (
     source_node_id: string,

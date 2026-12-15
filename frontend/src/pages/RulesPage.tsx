@@ -28,8 +28,10 @@ import { FieldHelp, RULE_FIELD_HELP } from '../components/FieldHelp'
 import { LoadingBanner, Spinner, TableSkeleton } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions, Drawer, Modal } from '../components/Modal'
 import { BootstrapDialog } from '../components/BootstrapDialog'
+import { ConfigPublishBanner, formatPublishToast } from '../components/ConfigPublishBanner'
 import { RulePublishReview } from '../components/RulePublishReview'
 import { Pagination } from '../components/Pagination'
+import { ThemeSelect } from '../components/ThemeSelect'
 import {
   buildNodeNameMap,
   conflictStrategyLabel,
@@ -81,11 +83,11 @@ const EMPTY_RULE: SyncRule = {
 }
 
 const RULE_SCENARIOS: { name: string; description: string; defaults: Partial<SyncRule> }[] = [
-  { name: '总部字典下发', description: '上级维护字典、参数，下级接收更新。',
+  { name: '全局字典下发', description: '上级维护字典、参数，下级接收更新。',
     defaults: { scope_type: 'BROADCAST', direction: 'DOWN_ONLY', conflict_strategy: 'HIGHER_LEVEL_WINS' } },
-  { name: '站点业务汇聚', description: '各站点录入数据，按写入节点归属向上汇总。',
+  { name: '下级业务汇聚', description: '各下级节点录入数据，按写入节点归属向上汇总。',
     defaults: { scope_type: 'SUBTREE_ROUTED', direction: 'UP_ONLY', owner_mode: 'AUTO_ORIGIN' } },
-  { name: '按归属双向协作', description: '上级与归属站点都可编辑，需指定业务表中的归属列。',
+  { name: '按归属双向协作', description: '上下级节点都可编辑，需指定业务表中的归属列。',
     defaults: { scope_type: 'SUBTREE_ROUTED', direction: 'BIDIRECTIONAL', owner_mode: 'COLUMN' } },
   { name: '自定义', description: '从完整设置开始，可自定义路由、过滤和结构同步。',
     defaults: {} },
@@ -168,31 +170,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
 
   const notifyPublishOutcome = (baseMsg: string, pub?: ConfigPublishResult) => {
     if (pub) setPublishReport(pub)
-    if (!pub) {
-      notify(baseMsg, 'success')
-      return
-    }
-    const offlineCnt = pub.nodes.filter((x) => x.status === 'offline').length
-    const pending = pub.nodes.filter((x) => x.status === 'pending').length
-    if (pub.failed_nodes > 0) {
-      const failedNames = pub.nodes
-        .filter((x) => x.status === 'failed')
-        .map((x) => x.node_name || x.node_id)
-        .join('、')
-      notify(
-        `${baseMsg}（配置 v${pub.config_version} 已生效 ${pub.applied_nodes}/${pub.total_nodes}，${pub.failed_nodes} 个节点待重试：${failedNames}）`,
-        'warning',
-      )
-    } else if (pending > 0 || pub.persist_error) {
-      notify(`${baseMsg}（已确认 ${pub.applied_nodes}/${pub.total_nodes}，待确认 ${pending}）${pub.persist_error ? '，发布报告保存失败' : ''}`, 'warning')
-    } else if (offlineCnt > 0) {
-      notify(
-        `${baseMsg}（配置 v${pub.config_version} 已下发 ${pub.applied_nodes} 台在线节点，${offlineCnt} 台暂停节点将在恢复上线后自动追平）`,
-        'warning',
-      )
-    } else {
-      notify(`${baseMsg}（配置 v${pub.config_version} 已在全部 ${pub.applied_nodes}/${pub.total_nodes} 个节点生效）`, 'success')
-    }
+    const outcome = formatPublishToast(baseMsg, pub)
+    notify(outcome.msg, outcome.type)
   }
 
   const handleRetryPublish = async () => {
@@ -317,7 +296,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
         message: (
           <>
             确定要删除规则 <strong>{r.name || r.table_name}</strong>（匹配表 <code>{r.table_name}</code>）吗？
-            <div style={{ marginTop: 8, fontSize: 12.5, color: '#64748b' }}>
+            <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-muted)' }}>
               删除后将停止对应同步并自动清理托管触发器，不会删除业务表已有数据。
             </div>
           </>
@@ -569,7 +548,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
     const limit = coverageShowAll ? filteredCoverageTables.length : 100
     const slice = filteredCoverageTables.slice(0, limit)
     if (slice.length === 0) {
-      return <div style={{ fontSize: 12, color: '#94a3b8', padding: '8px 0' }}>当前筛选条件下无匹配业务表</div>
+      return <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '8px 0' }}>当前筛选条件下无匹配业务表</div>
     }
     return (
       <>
@@ -582,8 +561,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               style={{
                 padding: '6px 10px',
                 borderRadius: 6,
-                border: `1px solid ${!hasPK ? '#fca5a5' : synced ? '#a7f3d0' : '#cbd5e1'}`,
-                background: !hasPK ? '#fef2f2' : synced ? '#ecfdf5' : '#fff',
+                border: `1px solid ${!hasPK ? 'rgba(251, 113, 133, 0.42)' : synced ? 'rgba(52, 211, 153, 0.36)' : 'var(--border)'}`,
+                background: !hasPK ? 'rgba(251, 113, 133, 0.14)' : synced ? 'rgba(52, 211, 153, 0.12)' : 'rgba(15, 29, 54, 0.62)',
                 fontSize: 12,
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -612,7 +591,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                   + 点击纳管
                 </span>
               )}
-              {hasPK && <span style={{ fontSize: 11, color: '#64748b' }}>PK: {t.primary_keys?.join(',')}</span>}
+              {hasPK && <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>PK: {t.primary_keys?.join(',')}</span>}
             </div>
           )
         })}
@@ -667,12 +646,12 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               </span>
               {wildcard && <span className="badge badge-purple">整库通配</span>}
             </div>
-            <div style={{ fontSize: 11.5, color: '#64748b', marginTop: 2 }}>
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
               {r.name || '未命名规则'} · 主键：
               <span className="mono">{r.primary_key || '自动探测（含联合主键）'}</span>
             </div>
             {wildcard && r.exclude_tables && r.exclude_tables.length > 0 && (
-              <div style={{ fontSize: 11, color: '#b45309', marginTop: 2 }}>
+              <div style={{ fontSize: 11, color: 'var(--warning)', marginTop: 2 }}>
                 排除表：{r.exclude_tables.join('、')}
               </div>
             )}
@@ -732,7 +711,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
           </td>
           <td style={{ fontSize: 12 }}>
             {r.include_columns && r.include_columns.length > 0 && (
-              <div style={{ marginBottom: 2, color: '#0369a1' }}>仅同步列：{r.include_columns.join('、')}</div>
+              <div style={{ marginBottom: 2, color: 'var(--cyan)' }}>仅同步列：{r.include_columns.join('、')}</div>
             )}
             {r.exclude_columns && r.exclude_columns.length > 0 && (
               <div style={{ marginBottom: 2 }}>排除列：{r.exclude_columns.join('、')}</div>
@@ -747,7 +726,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               </div>
             ) : (
               !r.include_columns?.length &&
-              !r.exclude_columns?.length && <span style={{ color: '#94a3b8' }}>同步全部列与行</span>
+              !r.exclude_columns?.length && <span style={{ color: 'var(--text-muted)' }}>同步全部列与行</span>
             )}
           </td>
           <td>
@@ -771,7 +750,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               {r.enabled && childNodes.length > 0 && (
                 <button
                   className="btn btn-sm"
-                  title={wildcard ? '按外键拓扑推送整库存量与表结构' : '将集团历史数据按作用域初始化到下级节点'}
+                  title={wildcard ? '按外键拓扑推送整库存量与表结构' : '将根节点历史数据按作用域初始化到下级节点'}
                   disabled={busy}
                   onClick={() => ruleRowActionsRef.current.setSnapshotRule(r)}
                 >
@@ -802,88 +781,18 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
       {discovering && <LoadingBanner text="正在扫描全网在线节点新增表与新增列并检查安全 DDL..." />}
 
       {/* Per-Node Config Publish Rollout Status */}
-      {publishReport && publishReport.nodes && publishReport.nodes.length > 0 && (
-        <div
-          className={`banner ${publishReport.failed_nodes > 0 ? 'banner-warning' : 'banner-info'}`}
-          style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
-              <strong>最近配置发布 v{publishReport.config_version}</strong>
-              {publishReport.config_digest && <code className="mono">#{publishReport.config_digest}</code>}
-              <span className="badge badge-green">
-                已生效 {publishReport.applied_nodes}/{publishReport.total_nodes}
-              </span>
-              {publishReport.applied_nodes < publishReport.total_nodes && (
-                <span className="badge badge-red">待确认 {publishReport.total_nodes - publishReport.applied_nodes}</span>
-              )}
-              {publishReport.persist_error && <span className="badge badge-amber" title={publishReport.persist_error}>报告保存失败</span>}
-              {publishReport.nodes.some((n) => n.status === 'offline') && (
-                <span className="badge badge-slate">
-                  离线/暂停 {publishReport.nodes.filter((n) => n.status === 'offline').length}
-                </span>
-              )}
-            </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              {publishReport.applied_nodes < publishReport.total_nodes && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={retryingPublish}
-                  onClick={handleRetryPublish}
-                >
-                  <RefreshCw size={12} className={retryingPublish ? 'spin' : ''} />
-                  {retryingPublish ? '重推中...' : `重试下发 v${publishReport.config_version}`}
-                </button>
-              )}
-              <button type="button" className="btn btn-sm" onClick={() => setPublishReport(null)}>
-                收起
-              </button>
-            </div>
-          </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {publishReport.nodes.map((np) => {
-              const actTime = np.activated_at
-                ? new Date(np.activated_at).toLocaleTimeString('zh-CN', { hour12: false })
-                : ''
-              return (
-                <span
-                  key={np.node_id}
-                  className={`badge ${np.status === 'applied' ? 'badge-green' : np.status === 'failed' ? 'badge-red' : 'badge-slate'}`}
-                  title={
-                    np.error ||
-                    `已生效 v${np.active_version || publishReport.config_version}${actTime ? ` · 生效时间 ${actTime}` : ''}${np.config_digest ? ` · 摘要 ${np.config_digest}` : ''}`
-                  }
-                >
-                  {np.node_name || np.node_id}：
-                  {np.status === 'applied'
-                    ? `已生效${actTime ? ` (${actTime})` : ''}`
-                    : np.status === 'failed'
-                      ? '待重试'
-                      : np.status === 'pending' ? '待确认' : '暂停/离线'}
-                </span>
-              )
-            })}
-          </div>
-          {publishReport.applied_nodes < publishReport.total_nodes && (
-            <div style={{ fontSize: 12, color: '#92400e', display: 'grid', gap: 2 }}>
-              {publishReport.nodes
-                .filter((np) => np.status === 'failed')
-                .map((np) => (
-                  <div key={np.node_id}>
-                    <strong>{np.node_name || np.node_id}</strong>：{np.error || '下发失败'}
-                  </div>
-                ))}
-            </div>
-          )}
-        </div>
-      )}
+      <ConfigPublishBanner
+        publishReport={publishReport}
+        retrying={retryingPublish}
+        onRetry={handleRetryPublish}
+        onDismiss={() => setPublishReport(null)}
+      />
 
       {/* Main Rules Card */}
       <div className="card">
         <div className="card-header">
           <div className="card-title">
-            <Sliders size={17} color="#2563eb" />
+            <Sliders size={17} color="var(--cyan)" />
             <span>同步规则清单 ({filteredRules.length} / {rules.length} 条)</span>
             <button
               type="button"
@@ -907,9 +816,9 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 }}
               />
             </div>
-            <select
+            <ThemeSelect
               className="select"
-              style={{ width: 112 }}
+              style={{ width: 120 }}
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value as 'ALL' | 'ENABLED' | 'DISABLED')
@@ -919,7 +828,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               <option value="ALL">全部状态</option>
               <option value="ENABLED">仅已启用</option>
               <option value="DISABLED">仅已停用</option>
-            </select>
+            </ThemeSelect>
             <button className="btn btn-sm" disabled={discovering} onClick={handleDiscoverSchema}>
               {discovering ? <Spinner size={13} /> : <Radar size={13} />} {discovering ? '扫描中...' : '扫描新表/新列'}
             </button>
@@ -934,7 +843,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
 
         {/* Collapsible Database Table Coverage Overview */}
         {showTableCoverage && (
-          <div style={{ padding: '12px 18px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
+          <div style={{ padding: '12px 18px', background: 'rgba(6, 15, 32, 0.45)', borderBottom: '1px solid var(--border)' }}>
             <div
               style={{
                 display: 'flex',
@@ -945,8 +854,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 marginBottom: 10,
               }}
             >
-              <div style={{ fontSize: 12.5, fontWeight: 600, color: '#334155' }}>
-                集团主库业务表纳管状态总览（显示 {filteredCoverageTables.length} / {tables.length} 张，点击未纳管表可快速创建规则）：
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                根节点主库业务表纳管状态总览（显示 {filteredCoverageTables.length} / {tables.length} 张，点击未纳管表可快速创建规则）：
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 <div className="search-box" style={{ minWidth: 180 }}>
@@ -1138,7 +1047,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                     <span>选择业务表名 *</span>
                     <FieldHelp doc={RULE_FIELD_HELP.tableNameSingle} />
                   </div>
-                  <select
+                  <ThemeSelect
                     className="select"
                     value={editing.table_name}
                     onChange={(e) => {
@@ -1158,7 +1067,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                       <option value={editing.table_name}>{editing.table_name}</option>
                     )}
                     {tableOptions}
-                  </select>
+                  </ThemeSelect>
                 </div>
               ) : (
                 <div className="field">
@@ -1231,7 +1140,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                   <span>数据路由范围</span>
                   <FieldHelp doc={RULE_FIELD_HELP.scopeType} buttonLabel="说明与举例" />
                 </div>
-                <select
+                <ThemeSelect
                   className="select"
                   value={editing.scope_type}
                   onChange={(e) =>
@@ -1240,7 +1149,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 >
                   <option value="SUBTREE_ROUTED">按归属子树精准路由（仅同步所属分站与上级）</option>
                   <option value="BROADCAST">全树全局广播（所有服务器同步一致）</option>
-                </select>
+                </ThemeSelect>
               </div>
 
               <div className="field">
@@ -1248,7 +1157,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                   <span>同步方向</span>
                   <FieldHelp doc={RULE_FIELD_HELP.direction} />
                 </div>
-                <select
+                <ThemeSelect
                   className="select"
                   value={editing.direction}
                   onChange={(e) =>
@@ -1261,7 +1170,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                   <option value="BIDIRECTIONAL">上下双向同步</option>
                   <option value="UP_ONLY">仅向上汇聚（下级 → 上级）</option>
                   <option value="DOWN_ONLY">仅向下分发（上级 → 下级）</option>
-                </select>
+                </ThemeSelect>
               </div>
 
             </div>
@@ -1274,7 +1183,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                   <span>并发写入冲突策略</span>
                   <FieldHelp doc={RULE_FIELD_HELP.conflictStrategy} buttonLabel="5种策略详解" />
                 </div>
-                <select
+                <ThemeSelect
                   className="select"
                   value={editing.conflict_strategy}
                   onChange={(e) =>
@@ -1286,10 +1195,10 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 >
                   <option value="FIELD_MERGE">字段无损合并（不同列自动合并）</option>
                   <option value="HLC_LWW">最新写入优先（逻辑时钟胜出）</option>
-                  <option value="HIGHER_LEVEL_WINS">上级权威优先（集团/分公司覆盖站级）</option>
-                  <option value="LOWER_LEVEL_WINS">现场站级优先（一线站级覆盖上级）</option>
+                  <option value="HIGHER_LEVEL_WINS">上级权威优先（高一级节点覆盖下级）</option>
+                  <option value="LOWER_LEVEL_WINS">下级节点优先（基层写入节点覆盖上级）</option>
                   <option value="MANUAL_REVIEW">人工仲裁队列（暂停覆盖等待人工裁决）</option>
-                </select>
+                </ThemeSelect>
               </div>
 
               <div className="field">
@@ -1297,7 +1206,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                   <span>表结构列差异兼容策略</span>
                   <FieldHelp doc={RULE_FIELD_HELP.schemaMismatchPolicy} />
                 </div>
-                <select
+                <ThemeSelect
                   className="select"
                   value={editing.schema_mismatch_policy}
                   onChange={(e) =>
@@ -1309,7 +1218,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 >
                   <option value="IGNORE_EXTRA_COLS">忽略多出列（平滑兼容不同版本表结构）</option>
                   <option value="SEND_TO_DLQ">严格校验（结构不匹配转入异常队列）</option>
-                </select>
+                </ThemeSelect>
               </div>
             </div>
 
@@ -1318,9 +1227,9 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               style={{
                 marginTop: 14,
                 padding: '12px 14px',
-                background: '#f0fdfa',
-                border: '1px solid #99f6e4',
-                borderRadius: 8,
+                background: 'rgba(45, 212, 191, 0.1)',
+                border: '1px solid rgba(45, 212, 191, 0.28)',
+                borderRadius: 12,
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 8,
@@ -1338,7 +1247,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                     <strong>同步安全表结构变更（DDL）</strong>
                     <FieldHelp doc={RULE_FIELD_HELP.syncDDL} />
                   </span>
-                  <div style={{ fontSize: 12, color: '#334155' }}>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                     自动跨库翻译并执行安全增表（CREATE TABLE）与安全增列（ADD COLUMN），支持 MySQL ↔ PostgreSQL ↔ SQLite 异构库，永久拦截 DROP/TRUNCATE 等高危操作
                   </div>
                 </div>
@@ -1355,7 +1264,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                     <strong>运行期自动发现新表与新列</strong>
                     <FieldHelp doc={RULE_FIELD_HELP.autoDiscover} />
                   </span>
-                  <div style={{ fontSize: 12, color: '#334155' }}>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                     周期扫描业务库，新创建的符合规则表自动安装触发器并广播同步，无需手动维护规则清单
                   </div>
                 </div>
@@ -1371,9 +1280,9 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                     style={{
                       marginTop: 14,
                       padding: 14,
-                      background: '#f8fafc',
-                      border: '1px solid #e2e8f0',
-                      borderRadius: 8,
+                      background: 'rgba(10, 22, 43, 0.52)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 12,
                     }}
                   >
                     <div
@@ -1393,7 +1302,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                           checked={editing.cascade_to_descendants}
                           onChange={(e) => setEditing({ ...editing, cascade_to_descendants: e.target.checked })}
                         />
-                        归属上级节点的数据同时级联下发给其下属子站
+                        归属上级节点的数据同时级联下发给其下属子节点
                         <FieldHelp doc={RULE_FIELD_HELP.cascadeToDescendants} />
                       </label>
                     </div>
@@ -1403,7 +1312,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                         <span>归属识别方式</span>
                         <FieldHelp doc={RULE_FIELD_HELP.ownerMode} buttonLabel="3种模式详解" />
                       </div>
-                      <select
+                      <ThemeSelect
                         className="select"
                         value={activeOwnerMode}
                         onChange={(e) => {
@@ -1421,31 +1330,31 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                         <option value="AUTO_ORIGIN">边车自动追踪归属（零侵入 · 推荐，业务表无需任何归属列）</option>
                         <option value="LOOKUP">按维度表动态查表路由（零改业务表 · 解决万级 site_id 场景）</option>
                         <option value="COLUMN">按业务表字段直接路由（业务表已有组织/节点列）</option>
-                      </select>
+                      </ThemeSelect>
                     </div>
 
                     {activeOwnerMode === 'AUTO_ORIGIN' && (
                       <div
                         style={{
                           padding: '10px 12px',
-                          background: '#ecfdf5',
-                          border: '1px solid #a7f3d0',
-                          borderRadius: 6,
+                          background: 'rgba(52, 211, 153, 0.12)',
+                          border: '1px solid rgba(52, 211, 153, 0.3)',
+                          borderRadius: 10,
                           fontSize: 12.5,
-                          color: '#065f46',
+                          color: '#a7f3d0',
                           lineHeight: 1.6,
                         }}
                       >
                         <strong>零侵入托管模式已启用：</strong>
                         业务表无需新增任何列！TreeSync 会在边车表 <code>_sync_row_meta.owner_node_id</code> 中自动记录每条数据的归属节点：
-                        分公司/站点新增的数据自动绑定该节点并仅向上汇总，<strong>严格隔离所有兄弟分支</strong>；
-                        上级修改时自动回推原归属分支；如需跨分公司调拨单条记录，可在「多节点数据工作台」直接点击「调拨归属」在线完成。
+                        下级节点新增的数据自动绑定该节点并仅向上汇总，<strong>严格隔离所有兄弟分支</strong>；
+                        上级修改时自动回推原归属分支；如需跨分支调拨单条记录，可在「多节点数据工作台」直接点击「调拨归属」在线完成。
                       </div>
                     )}
 
                     {activeOwnerMode === 'LOOKUP' && (
                       <div style={{ display: 'grid', gap: 10 }}>
-                        <div className="field-label-row" style={{ fontSize: 12, color: '#0369a1' }}>
+                        <div className="field-label-row" style={{ fontSize: 12, color: 'var(--cyan-soft)' }}>
                           <span>维度表动态关联查表（自动匹配「节点与网络配置」中绑定的节点业务编码 BizCodes）</span>
                           <FieldHelp doc={RULE_FIELD_HELP.ownerLookup} buttonLabel="配置举例" />
                         </div>
@@ -1453,7 +1362,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                           <div className="field">
                             <label>业务表关联外键列（如 site_id）*</label>
                             {editorMode === 'single' && editingTableMeta ? (
-                              <select
+                              <ThemeSelect
                                 className="select"
                                 value={editing.owner_column || ''}
                                 onChange={(e) => setEditing({ ...editing, owner_column: e.target.value })}
@@ -1464,7 +1373,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                                     {c}
                                   </option>
                                 ))}
-                              </select>
+                              </ThemeSelect>
                             ) : (
                               <input
                                 className="input mono"
@@ -1476,7 +1385,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                           </div>
                           <div className="field">
                             <label>维度 / 映射表名（如 tnl_site）*</label>
-                            <select
+                            <ThemeSelect
                               className="select"
                               value={editing.owner_lookup?.table || ''}
                               onChange={(e) => {
@@ -1498,12 +1407,12 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                                   <option value={editing.owner_lookup.table}>{editing.owner_lookup.table}</option>
                                 )}
                               {lookupTableOptions}
-                            </select>
+                            </ThemeSelect>
                           </div>
                           <div className="field">
                             <label>维度表匹配键列（如 id / site_id）*</label>
                             {lookupTableMeta ? (
-                              <select
+                              <ThemeSelect
                                 className="select"
                                 value={editing.owner_lookup?.key_column || ''}
                                 onChange={(e) =>
@@ -1524,7 +1433,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                                     {c}
                                   </option>
                                 ))}
-                              </select>
+                              </ThemeSelect>
                             ) : (
                               <input
                                 className="input mono"
@@ -1547,7 +1456,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                           <div className="field">
                             <label>维度表归属码列（如 dept_id / section_id）*</label>
                             {lookupTableMeta ? (
-                              <select
+                              <ThemeSelect
                                 className="select"
                                 value={editing.owner_lookup?.value_column || ''}
                                 onChange={(e) =>
@@ -1568,7 +1477,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                                     {c}
                                   </option>
                                 ))}
-                              </select>
+                              </ThemeSelect>
                             ) : (
                               <input
                                 className="input mono"
@@ -1589,8 +1498,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                             )}
                           </div>
                         </div>
-                        <div style={{ fontSize: 12, color: '#475569' }}>
-                          💡 提示：只需在「节点与网络配置」中为分公司/站点绑定一次 <strong>节点业务编码 (BizCodes)</strong>（如 <code>3313</code>），此处即可自动命中，无需维护成千上万条映射；未命中时自动安全兜底为边车归属。
+                        <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                          💡 提示：只需在「节点与网络配置」中为目标节点绑定一次 <strong>节点业务编码 (BizCodes)</strong>（如 <code>3313</code>），此处即可自动命中，无需维护成千上万条映射；未命中时自动安全兜底为边车归属。
                         </div>
                       </div>
                     )}
@@ -1602,7 +1511,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                           <FieldHelp doc={RULE_FIELD_HELP.ownerColumn} />
                         </div>
                         {editorMode === 'single' && editingTableMeta ? (
-                          <select
+                          <ThemeSelect
                             className="select"
                             value={editing.owner_column || ''}
                             onChange={(e) => setEditing({ ...editing, owner_column: e.target.value })}
@@ -1613,7 +1522,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                                 {c}
                               </option>
                             ))}
-                          </select>
+                          </ThemeSelect>
                         ) : (
                           <input
                             className="input mono"
@@ -1627,7 +1536,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
 
                     {activeOwnerMode !== 'AUTO_ORIGIN' && (
                       <div style={{ marginTop: 12 }}>
-                        <div className="field-label-row" style={{ fontSize: 12, color: '#475569', marginBottom: 6 }}>
+                        <div className="field-label-row" style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
                           <span>业务编码 → 节点标识映射（表级覆写，选填；已配置节点 BizCodes 时可留空）</span>
                           <FieldHelp doc={RULE_FIELD_HELP.ownerMapping} />
                         </div>
@@ -1639,7 +1548,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                             value={mapKey}
                             onChange={(e) => setMapKey(e.target.value)}
                           />
-                          <select
+                          <ThemeSelect
                             className="select"
                             style={{ width: 230 }}
                             value={mapNodeId}
@@ -1650,7 +1559,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                                 {levelLabel(n.level)} · {n.name}
                               </option>
                             ))}
-                          </select>
+                          </ThemeSelect>
                           <button className="btn btn-sm" type="button" onClick={addOwnerMapping}>
                             + 添加映射
                           </button>
@@ -1757,18 +1666,18 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               style={{
                 marginTop: 14,
                 padding: 14,
-                background: '#fffbeb',
-                border: '1px solid #fde68a',
-                borderRadius: 8,
+                background: 'rgba(251, 191, 36, 0.1)',
+                border: '1px solid rgba(251, 191, 36, 0.3)',
+                borderRadius: 12,
               }}
             >
-              <div className="field-label-row" style={{ fontWeight: 600, fontSize: 13, color: '#92400e', marginBottom: 8 }}>
+              <div className="field-label-row" style={{ fontWeight: 600, fontSize: 13, color: '#fde68a', marginBottom: 8 }}>
                 <span>行级条件过滤（仅同步满足条件的数据行；行退出作用域将自动撤回）</span>
                 <FieldHelp doc={RULE_FIELD_HELP.rowFilters} buttonLabel="过滤举例" />
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
                 {editorMode === 'single' && editingTableMeta ? (
-                  <select
+                  <ThemeSelect
                     className="select"
                     style={{ width: 170 }}
                     value={filterCol}
@@ -1780,7 +1689,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                         {c}
                       </option>
                     ))}
-                  </select>
+                  </ThemeSelect>
                 ) : (
                   <input
                     className="input"
@@ -1790,9 +1699,9 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                     onChange={(e) => setFilterCol(e.target.value)}
                   />
                 )}
-                <select
+                <ThemeSelect
                   className="select"
-                  style={{ width: 120 }}
+                  style={{ width: 132 }}
                   value={filterOp}
                   onChange={(e) => setFilterOp(e.target.value)}
                 >
@@ -1805,7 +1714,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                   <option value="contains">包含</option>
                   <option value="in">在列表中 (in)</option>
                   <option value="not_in">不在列表中</option>
-                </select>
+                </ThemeSelect>
                 <input
                   className="input"
                   style={{ flex: 1, minWidth: 140 }}
@@ -1860,7 +1769,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
         onClose={() => setDiscoveryReports(null)}
         title={
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <Radar size={17} color="#2563eb" />
+            <Radar size={17} color="var(--cyan)" />
             全网表结构扫描与 DDL 自动发现报告
           </span>
         }
@@ -1878,7 +1787,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               return (
                 <div
                   key={rep.node_id}
-                  style={{ padding: 12, borderRadius: 8, border: '1px solid #e2e8f0', background: '#f8fafc' }}
+                  style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'rgba(10, 22, 43, 0.56)' }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                     <strong>{displayNodeName(nodeNameMap, rep.node_id)}</strong>
@@ -1889,15 +1798,15 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                       )}
                     </div>
                   </div>
-                  <div style={{ fontSize: 12.5, color: '#334155', display: 'grid', gap: 4 }}>
+                  <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', display: 'grid', gap: 4 }}>
                     <div>
                       新发现纳管表：
                       {rep.discovered_tables && rep.discovered_tables.length > 0 ? (
-                        <span className="mono" style={{ color: '#059669', fontWeight: 600 }}>
+                        <span className="mono" style={{ color: 'var(--success)', fontWeight: 600 }}>
                           {rep.discovered_tables.join(', ')}
                         </span>
                       ) : (
-                        <span style={{ color: '#94a3b8' }}>无</span>
+                        <span style={{ color: 'var(--text-muted)' }}>无</span>
                       )}
                     </div>
                     {addedColEntries.length > 0 && (
@@ -1911,12 +1820,12 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                       </div>
                     )}
                     {rep.skipped_no_pk_tables && rep.skipped_no_pk_tables.length > 0 && (
-                      <div style={{ color: '#b45309' }}>
+                      <div style={{ color: 'var(--warning)' }}>
                         跳过无主键表：<span className="mono">{rep.skipped_no_pk_tables.join(', ')}</span>
                       </div>
                     )}
                     {rep.auto_inc_warn_tables && rep.auto_inc_warn_tables.length > 0 && (
-                      <div style={{ color: '#b45309' }}>
+                      <div style={{ color: 'var(--warning)' }}>
                         双写自增主键提醒：<span className="mono">{rep.auto_inc_warn_tables.join(', ')}</span>
                       </div>
                     )}

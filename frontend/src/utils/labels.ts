@@ -11,7 +11,12 @@ type NodeStatusLike = {
 
 export function resolveNodeStatus(n?: NodeStatusLike | null): NodeStatus {
   if (!n) return 'unreachable'
-  if (n.status === 'online' || n.status === 'paused' || n.status === 'unreachable') {
+  if (
+    n.status === 'online' ||
+    n.status === 'paused' ||
+    n.status === 'unreachable' ||
+    n.status === 'policy_restricted'
+  ) {
     return n.status
   }
   if (n.configured_online === false) return 'paused'
@@ -31,6 +36,8 @@ export function nodeStatusLabel(status: NodeStatus, short = false): string {
       return short ? '在线' : '在线运行'
     case 'paused':
       return short ? '已暂停' : '已手动暂停'
+    case 'policy_restricted':
+      return short ? '策略受限' : '策略受限（当前控制台未探测）'
     case 'unreachable':
       return short ? '不可达' : '网络不可达'
   }
@@ -42,6 +49,8 @@ export function nodeStatusBadgeClass(status: NodeStatus): string {
       return 'badge-green'
     case 'paused':
       return 'badge-slate'
+    case 'policy_restricted':
+      return 'badge-purple'
     case 'unreachable':
       return 'badge-red'
   }
@@ -63,13 +72,13 @@ export function formatProbeError(raw?: string): string {
     return '节点鉴权失败（请检查 cluster_secret 集群密钥是否一致）'
   }
   if (lower.includes('firewall denied') || lower.includes('requires ssh bastion')) {
-    return '受跨级网络访问策略限制'
+    return '受跨级网络策略限制，当前控制台无法直连探测（不代表目标节点故障）'
   }
   return raw.length > 96 ? raw.slice(0, 96) + '…' : raw
 }
 
 export const TRANSPORT_LABELS: Record<string, string> = {
-  '': '集团根节点',
+  '': '根节点',
   reverse_ws_tunnel: '上级反拨隧道（免跳板·低延迟）',
   parent_pull_push: '上级定时拉推（免跳板）',
   direct_push_pull: '上下级双向直连',
@@ -78,7 +87,7 @@ export const TRANSPORT_LABELS: Record<string, string> = {
 }
 
 export const TRANSPORT_SHORT_LABELS: Record<string, string> = {
-  '': '集团根节点',
+  '': '根节点',
   reverse_ws_tunnel: '上级反拨隧道',
   parent_pull_push: '上级定时拉推',
   direct_push_pull: '上下级直连',
@@ -115,7 +124,7 @@ export const SCOPE_LABELS: Record<string, string> = {
 export const CONFLICT_STRATEGY_LABELS: Record<string, string> = {
   HLC_LWW: '最新写入优先',
   HIGHER_LEVEL_WINS: '上级权威优先',
-  LOWER_LEVEL_WINS: '现场站级优先',
+  LOWER_LEVEL_WINS: '下级节点优先',
   FIELD_MERGE: '字段无损合并',
   MANUAL_REVIEW: '人工仲裁队列',
 }
@@ -168,11 +177,22 @@ export const RESOLUTION_LABELS: Record<string, string> = {
   CUSTOM_MERGE: '手工合并裁决',
 }
 
+const LEVEL_NAMES = [
+  '根节点',
+  '一级节点',
+  '二级节点',
+  '三级节点',
+  '四级节点',
+  '五级节点',
+  '六级节点',
+  '七级节点',
+  '八级节点',
+  '九级节点',
+]
+
 export function levelLabel(level: number): string {
-  if (level === 0) return '集团级'
-  if (level === 1) return '分公司级'
-  if (level === 2) return '站级'
-  return `${level} 级子站`
+  if (level >= 0 && level < LEVEL_NAMES.length) return LEVEL_NAMES[level]
+  return `${level} 级节点`
 }
 
 export function levelBadgeClass(level: number): string {
@@ -337,18 +357,6 @@ export function findEffectiveRule(rules: SyncRule[], tableName: string): SyncRul
   const exact = rules.find((r) => r.enabled && !isWildcardPattern(r.table_name) && r.table_name === tableName)
   if (exact) return exact
   return rules.find((r) => isWildcardPattern(r.table_name) && ruleMatchesTable(r, tableName))
-}
-
-/** Extract single or composite PK value (matching backend "|" encoding for multi-column PKs). */
-export function extractRowPK(row: Record<string, unknown>, pkCol: string): string {
-  const cols = pkCol
-    .split(',')
-    .map((c) => c.trim())
-    .filter(Boolean)
-  if (cols.length <= 1) {
-    return String(row[cols[0] || pkCol] ?? '')
-  }
-  return cols.map((c) => String(row[c] ?? '')).join('|')
 }
 
 export interface FieldDiffEntry {

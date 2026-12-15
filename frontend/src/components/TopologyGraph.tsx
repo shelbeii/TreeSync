@@ -32,6 +32,11 @@ interface Props {
 
 type TopoTheme = 'dark' | 'light'
 
+function isLinkPolicyRestricted(link: TopologyLink, from?: NodeRuntimeStats, to?: NodeRuntimeStats): boolean {
+  if (link.status) return link.status === 'policy_restricted'
+  return !link.active && (resolveNodeStatus(from) === 'policy_restricted' || resolveNodeStatus(to) === 'policy_restricted')
+}
+
 const THEME_STORAGE_KEY = 'treesync_topo_theme'
 
 const CARD_W = 250
@@ -123,7 +128,7 @@ const DIAL_DIR_LABELS: Record<string, string> = {
   parent_to_child: '上级主动建连穿透，通道建立后全双工双向同步',
   bidirectional: '上下级均可直连互通，双向实时同步',
   bastion_to_parent: '经 SSH 跳板机加密隧道向安全域上报与拉取',
-  failover_bypass: '集团通过直连旁路与目标节点同步',
+  failover_bypass: '上级节点通过直连旁路与目标节点同步',
 }
 
 function tierColors(level: number, dark: boolean): { accent: string; accentEnd: string; soft: string } {
@@ -414,11 +419,13 @@ export const TopologyGraph: React.FC<Props> = React.memo(
       const levelStats = Array.from({ length: maxLevel + 1 }, (_, lvl) => {
         const row = nodes.filter((n) => n.level === lvl)
         const online = row.filter((n) => resolveNodeStatus(n) === 'online').length
+        const policyRestricted = row.filter((n) => resolveNodeStatus(n) === 'policy_restricted').length
         return {
           level: lvl,
           y: TOP_PAD + CARD_H / 2 + lvl * ROW_H,
           total: row.length,
           online,
+          policyRestricted,
         }
       })
 
@@ -621,6 +628,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
     const healthSummary = useMemo(() => {
       let online = 0
       let unreachable = 0
+      let policyRestricted = 0
       let paused = 0
       let conflicts = 0
       let dlq = 0
@@ -628,11 +636,21 @@ export const TopologyGraph: React.FC<Props> = React.memo(
         const st = resolveNodeStatus(n)
         if (st === 'online') online++
         else if (st === 'unreachable') unreachable++
+        else if (st === 'policy_restricted') policyRestricted++
         else paused++
         conflicts += n.pending_conflicts || 0
         dlq += n.pending_dlq || 0
       }
-      return { total: nodes.length, online, unreachable, paused, conflicts, dlq }
+      return {
+        total: nodes.length,
+        observable: Math.max(0, nodes.length - policyRestricted),
+        online,
+        unreachable,
+        policyRestricted,
+        paused,
+        conflicts,
+        dlq,
+      }
     }, [nodes])
 
     // Clear filter if the filtered transport mode no longer exists
@@ -708,6 +726,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
           cardBgStart: '#162033',
           cardBgEnd: '#0f172a',
           cardPausedBg: '#111827',
+          cardPolicyBg: '#18182f',
           cardErrBgStart: '#29151d',
           cardErrBgEnd: '#1a1118',
           cardBorder: 'rgba(148, 163, 184, 0.24)',
@@ -732,6 +751,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
           cardBgStart: '#ffffff',
           cardBgEnd: '#f8fafc',
           cardPausedBg: '#f8fafc',
+          cardPolicyBg: '#f5f3ff',
           cardErrBgStart: '#fff5f5',
           cardErrBgEnd: '#fef2f2',
           cardBorder: '#dbe3ee',
@@ -835,6 +855,11 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                 诊断：{formatProbeError(n.probe_error)}
               </div>
             )}
+            {st === 'policy_restricted' && (
+              <div className="topo-tooltip-alert topo-tooltip-alert-policy">
+                视角说明：受跨级单向网络策略限制，当前控制台无法直连探测该节点，不代表节点宕机或同步中断。
+              </div>
+            )}
           </div>
         )
       }
@@ -846,6 +871,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
         const toNode = nodeMap.get(lk.to_id)
         const fromDisplay = fromNode ? parseNodeDisplay(fromNode).title : lk.from_id
         const toDisplay = toNode ? parseNodeDisplay(toNode).title : lk.to_id
+        const linkPolicyRestricted = isLinkPolicyRestricted(lk, fromNode, toNode)
 
         return (
           <div className={`topo-tooltip ${isDark ? 'topo-tooltip-dark' : 'topo-tooltip-light'}`} style={{ left, top, width: tipW }}>
@@ -853,8 +879,16 @@ export const TopologyGraph: React.FC<Props> = React.memo(
               <span>
                 {meta.dirGlyph} {meta.label}
               </span>
-              <span className={`topo-tooltip-status ${lk.active ? 'topo-status-online' : 'topo-status-unreachable'}`}>
-                {lk.active ? '通道活跃' : '通道中断'}
+              <span
+                className={`topo-tooltip-status ${
+                  lk.active
+                    ? 'topo-status-online'
+                    : linkPolicyRestricted
+                      ? 'topo-status-policy_restricted'
+                      : 'topo-status-unreachable'
+                }`}
+              >
+                {lk.active ? '通道活跃' : linkPolicyRestricted ? '策略受限未探测' : '通道中断'}
               </span>
             </div>
             <div className="topo-tooltip-route">
@@ -880,12 +914,29 @@ export const TopologyGraph: React.FC<Props> = React.memo(
         {/* Top Interactive Telemetry & Controls Bar */}
         <div className="topo-toolbar">
           <div className="topo-toolbar-left">
-            <span className="topo-health-pill topo-health-online">
+            <span
+              className="topo-health-pill topo-health-online"
+              title={
+                healthSummary.policyRestricted > 0
+                  ? `当前控制台可观测 ${healthSummary.observable}/${healthSummary.total} 台节点（其余 ${healthSummary.policyRestricted} 台受单向网络策略限制未直接探测）`
+                  : undefined
+              }
+            >
               <span className="topo-live-dot" />
-              在线 {healthSummary.online}/{healthSummary.total}
+              {healthSummary.policyRestricted > 0
+                ? `可测在线 ${healthSummary.online}/${healthSummary.observable}`
+                : `在线 ${healthSummary.online}/${healthSummary.total}`}
             </span>
             {healthSummary.unreachable > 0 && (
               <span className="topo-health-pill topo-health-danger">不可达 {healthSummary.unreachable}</span>
+            )}
+            {healthSummary.policyRestricted > 0 && (
+              <span
+                className="topo-health-pill topo-health-policy"
+                title="受跨级单向网络策略限制，当前控制台无法直连探测这些节点，不代表节点故障"
+              >
+                策略受限 {healthSummary.policyRestricted}
+              </span>
             )}
             {healthSummary.paused > 0 && (
               <span className="topo-health-pill topo-health-muted">已暂停 {healthSummary.paused}</span>
@@ -1086,8 +1137,25 @@ export const TopologyGraph: React.FC<Props> = React.memo(
               const tc = tierColors(ls.level, isDark)
               const bandH = CARD_H + 34
               const bandY = ls.y - bandH / 2
-              const allUp = ls.total > 0 && ls.online === ls.total
-              const subColor = allUp ? (isDark ? '#34d399' : '#059669') : isDark ? '#fbbf24' : '#d97706'
+              const observableInRow = Math.max(0, ls.total - ls.policyRestricted)
+              const allObservableUp = observableInRow > 0 && ls.online === observableInRow
+              const allRestricted = ls.total > 0 && ls.policyRestricted === ls.total
+              const subColor = allRestricted
+                ? isDark
+                  ? '#c4b5fd'
+                  : '#6d28d9'
+                : allObservableUp
+                  ? isDark
+                    ? '#34d399'
+                    : '#059669'
+                  : isDark
+                    ? '#fbbf24'
+                    : '#d97706'
+              const subText = allRestricted
+                ? `${ls.policyRestricted} 策略受限`
+                : ls.policyRestricted > 0
+                  ? `${ls.online}/${observableInRow} 可测`
+                  : `${ls.online}/${ls.total} 在线`
 
               return (
                 <g key={ls.level}>
@@ -1119,7 +1187,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                       {levelLabel(ls.level)}
                     </text>
                     <text x={11} y={35} fontSize={10.5} fontWeight={600} fill={subColor}>
-                      {ls.online}/{ls.total} 在线
+                      {subText}
                     </text>
                   </g>
                 </g>
@@ -1130,7 +1198,8 @@ export const TopologyGraph: React.FC<Props> = React.memo(
             {layout.computedLinks.map((cl) => {
               const { link: lk, meta, d, labelX, labelY, fromAnchor, toAnchor, pathId } = cl
               const baseColor = isDark ? meta.darkColor : meta.lightColor
-              const stroke = lk.active ? baseColor : P.inactiveStroke
+              const linkPolicyRestricted = isLinkPolicyRestricted(lk, nodeMap.get(lk.from_id), nodeMap.get(lk.to_id))
+              const stroke = lk.active ? baseColor : linkPolicyRestricted ? '#8b5cf6' : P.inactiveStroke
 
               const matchesFilter = !hasFilteredLinks || lk.transport_mode === activeModeFilter
               const matchesFocus = !focusedLineage || focusedLineage.links.has(cl.key)
@@ -1144,7 +1213,11 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                   : 'url(#ts-arrow-default)'
                 : 'url(#ts-arrow-inactive)'
 
-              const pillText = lk.active ? `${meta.dirGlyph} ${meta.shortLabel}` : `× ${meta.shortLabel}`
+              const pillText = lk.active
+                ? `${meta.dirGlyph} ${meta.shortLabel}`
+                : linkPolicyRestricted
+                  ? `◌ ${meta.shortLabel}`
+                  : `× ${meta.shortLabel}`
               const pillW = Math.max(88, pillText.length * 10 + 18)
 
               return (
@@ -1281,6 +1354,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
               const hovered = hoveredNodeId === n.node_id
               const status = resolveNodeStatus(n)
               const isUnreachable = status === 'unreachable'
+              const isPolicyRestricted = status === 'policy_restricted'
               const isPaused = status === 'paused'
               const isOnline = status === 'online'
 
@@ -1300,6 +1374,10 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                 metric3Label = '运行态'
                 metric3Text = '断连'
                 metric3Color = '#ef4444'
+              } else if (isPolicyRestricted) {
+                metric3Label = '探测视角'
+                metric3Text = '策略受限'
+                metric3Color = isDark ? '#c4b5fd' : '#6d28d9'
               } else if (isPaused) {
                 metric3Label = '运行态'
                 metric3Text = '暂停'
@@ -1357,6 +1435,13 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                   bg: isDark ? '#450a0a' : '#fee2e2',
                   border: '#ef4444',
                   fg: isDark ? '#fca5a5' : '#b91c1c',
+                })
+              } else if (isPolicyRestricted) {
+                alerts.push({
+                  label: '策略受限',
+                  bg: isDark ? '#2e1065' : '#f3e8ff',
+                  border: '#8b5cf6',
+                  fg: isDark ? '#ddd6fe' : '#6d28d9',
                 })
               } else if (isPaused) {
                 alerts.push({
@@ -1431,21 +1516,35 @@ export const TopologyGraph: React.FC<Props> = React.memo(
 
               const cardBorder = isUnreachable
                 ? '#ef4444'
-                : isPaused
-                  ? '#64748b'
-                  : selected
+                : isPolicyRestricted
+                  ? selected
                     ? P.selectGlow
-                    : hovered
-                      ? P.cardHoverBorder
-                      : P.cardBorder
+                    : isDark
+                      ? 'rgba(167, 139, 250, 0.55)'
+                      : '#a78bfa'
+                  : isPaused
+                    ? '#64748b'
+                    : selected
+                      ? P.selectGlow
+                      : hovered
+                        ? P.cardHoverBorder
+                        : P.cardBorder
 
               const cardFill = isUnreachable
                 ? 'url(#ts-card-err-grad)'
-                : isPaused
-                  ? P.cardPausedBg
-                  : 'url(#ts-card-grad)'
+                : isPolicyRestricted
+                  ? P.cardPolicyBg
+                  : isPaused
+                    ? P.cardPausedBg
+                    : 'url(#ts-card-grad)'
 
-              const dotColor = isUnreachable ? '#ef4444' : isPaused ? '#94a3b8' : '#10b981'
+              const dotColor = isUnreachable
+                ? '#ef4444'
+                : isPolicyRestricted
+                  ? '#8b5cf6'
+                  : isPaused
+                    ? '#94a3b8'
+                    : '#10b981'
 
               return (
                 <g
@@ -1454,7 +1553,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                   transform={`translate(${p.x - CARD_W / 2}, ${p.y - CARD_H / 2})`}
                   style={{
                     cursor: 'pointer',
-                    opacity: dimmed ? 0.25 : isPaused ? 0.78 : 1,
+                    opacity: dimmed ? 0.25 : isPaused ? 0.78 : isPolicyRestricted ? 0.9 : 1,
                     transition: 'opacity 0.2s ease',
                   }}
                   onClick={() => onSelect(n)}
@@ -1531,7 +1630,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                     fill={cardFill}
                     stroke={cardBorder}
                     strokeWidth={selected ? 2 : 1.3}
-                    strokeDasharray={isPaused ? '5 3' : undefined}
+                    strokeDasharray={isPaused || isPolicyRestricted ? '5 3' : undefined}
                   />
 
                   {/* Top hierarchy color bar (clipped cleanly to card rounded corners) */}
@@ -1541,7 +1640,15 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                       y={0}
                       width={CARD_W}
                       height={3.5}
-                      fill={isUnreachable ? '#ef4444' : isPaused ? '#64748b' : `url(#ts-tier-bar-${tierGradIdx})`}
+                      fill={
+                        isUnreachable
+                          ? '#ef4444'
+                          : isPolicyRestricted
+                            ? '#8b5cf6'
+                            : isPaused
+                              ? '#64748b'
+                              : `url(#ts-tier-bar-${tierGradIdx})`
+                      }
                     />
                   </g>
 

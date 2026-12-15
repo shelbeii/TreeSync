@@ -14,6 +14,7 @@ import { LoadingBanner } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions } from '../components/Modal'
 import { Pagination } from '../components/Pagination'
 import { QueryCoverageBanner } from '../components/QueryCoverageBanner'
+import { ThemeSelect } from '../components/ThemeSelect'
 import {
   buildNodeNameMap,
   CONFLICT_STATUS_LABELS,
@@ -64,6 +65,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
   const [onlyDiffFields, setOnlyDiffFields] = useState(false)
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({})
   const [mergeDrafts, setMergeDrafts] = useState<Record<string, Record<string, string>>>({})
+  const mergeBaselines = useRef(new Map<string, string>())
   const [confirmState, setConfirmState] = useState<{
     options: ConfirmOptions
     action: () => Promise<void>
@@ -117,11 +119,22 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
         setPendingTotal(typeof cRes.pending_total === 'number' ? cRes.pending_total : 0)
         setCoverage(cRes.coverage || null)
         if (nRes) setNodes(nRes.nodes || [])
+        const changedBaselines = new Set<string>()
+        for (const c of list) {
+          const key = `${c.node_id}-${c.conflict_id}`
+          if (c.status !== 'PENDING') {
+            mergeBaselines.current.delete(key)
+            continue
+          }
+          const baseline = JSON.stringify([c.local_hlc, c.local_data])
+          if (mergeBaselines.current.get(key) !== baseline) changedBaselines.add(key)
+          mergeBaselines.current.set(key, baseline)
+        }
         setMergeDrafts((prev) => {
           const next = { ...prev }
           for (const c of list) {
             const key = `${c.node_id}-${c.conflict_id}`
-            if (c.status === 'PENDING' && !next[key]) {
+            if (c.status === 'PENDING' && (!next[key] || changedBaselines.has(key))) {
               next[key] = buildInitialMergeDraft(c)
             }
           }
@@ -224,8 +237,8 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
           <>
             确定对表 <code>{c.table_name}</code> 主键 <code>{c.pk_value}</code> 按{' '}
             <strong>{resolutionLabel(choice)}</strong> 进行权威裁决吗？
-            <div style={{ marginTop: 8, fontSize: 12.5, color: '#64748b' }}>
-              确认后，权威结果将立即广播并覆盖全树所有关联节点，保证最终一致。
+            <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-muted)' }}>
+              {choice === 'KEEP_LOCAL' ? '保留提交时本节点的最新值，并将裁决结果同步到关联节点。' : '提交时会核对本节点数据；数据已变化时请复核最新记录后再提交。'}
             </div>
           </>
         ),
@@ -249,6 +262,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
           onRefresh()
         } catch (e: unknown) {
           notify(`裁决失败：${(e as Error).message}`, 'error')
+          await loadConflicts(filter, nodeFilter, debouncedSearch, page, pageSize)
         } finally {
           setBusy(false)
         }
@@ -271,7 +285,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
       <div className="card">
         <div className="card-header">
           <div className="card-title">
-            <AlertTriangle size={17} color="#d97706" />
+            <AlertTriangle size={17} color="var(--warning)" />
             <span>
               冲突审计记录与人工仲裁（
               {coverage && !coverage.complete
@@ -289,7 +303,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                 onChange={(e) => handleSearchChange(e.target.value)}
               />
             </div>
-            <select
+            <ThemeSelect
               className="select"
               style={{ width: 165 }}
               value={nodeFilter}
@@ -301,8 +315,8 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                   {levelLabel(n.level)} · {n.name}
                 </option>
               ))}
-            </select>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: '#475569' }}>
+            </ThemeSelect>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: 'var(--text-secondary)' }}>
               <input
                 type="checkbox"
                 checked={onlyDiffFields}
@@ -349,7 +363,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
             <div className="empty-state">
               {coverage && !coverage.complete ? (
                 <>
-                  <AlertTriangle size={32} color="#d97706" />
+                  <AlertTriangle size={32} color="var(--warning)" />
                   <div>
                     {coverage.queried_nodes === 0
                       ? '所选节点当前不可达，未能查询到冲突记录；请恢复连接后重新查询。'
@@ -358,7 +372,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                 </>
               ) : (
                 <>
-                  <CheckCircle2 size={32} color="#10b981" />
+                  <CheckCircle2 size={32} color="var(--success)" />
                   <div>
                     当前筛选条件下没有「{CONFLICT_STATUS_LABELS[filter] || filter}」冲突记录，全网数据同步正常。
                   </div>
@@ -388,8 +402,8 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                 <div
                   key={conflictKey}
                   style={{
-                    border: `1px solid ${c.status === 'PENDING' ? '#f59e0b' : '#e2e8f0'}`,
-                    borderRadius: 8,
+                    border: `1px solid ${c.status === 'PENDING' ? 'rgba(251, 191, 36, 0.42)' : 'var(--border)'}`,
+                    borderRadius: 12,
                     marginBottom: 12,
                     overflow: 'hidden',
                   }}
@@ -399,7 +413,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                     onClick={() => toggleExpanded(c)}
                     style={{
                       padding: '10px 14px',
-                      background: c.status === 'PENDING' ? '#fffbeb' : '#f8fafc',
+                      background: c.status === 'PENDING' ? 'rgba(251, 191, 36, 0.12)' : 'rgba(10, 22, 42, 0.55)',
                       display: 'flex',
                       justifyContent: 'space-between',
                       alignItems: 'center',
@@ -409,9 +423,9 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       {expanded ? (
-                        <ChevronDown size={15} color="#64748b" />
+                        <ChevronDown size={15} color="var(--text-muted)" />
                       ) : (
-                        <ChevronRight size={15} color="#64748b" />
+                        <ChevronRight size={15} color="var(--text-muted)" />
                       )}
                       <span
                         className={`badge ${
@@ -428,11 +442,11 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                         {c.table_name}[{c.pk_value}]
                       </strong>
                       <span className="badge badge-purple">{conflictStrategyLabel(c.strategy)}</span>
-                      <span style={{ fontSize: 12, color: '#475569' }}>
+                      <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                         检测节点：<strong>{displayNodeName(nodeNameMap, c.node_id)}</strong>
                       </span>
                       {!expanded && diffCount > 0 && (
-                        <span style={{ fontSize: 11.5, color: '#94a3b8' }}>
+                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                           ({diffCount} 个差异字段，点击展开详情)
                         </span>
                       )}
@@ -462,7 +476,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                         </button>
                       </div>
                     ) : (
-                      <span style={{ fontSize: 12, color: '#059669', fontWeight: 600 }}>
+                      <span style={{ fontSize: 12, color: 'var(--success)', fontWeight: 600 }}>
                         处理结论：{resolutionLabel(c.resolution, nodeNameMap) || c.summary || '已收敛'}
                       </span>
                     )}
@@ -476,13 +490,13 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                             <th style={{ width: '16%' }}>字段名</th>
                             <th style={{ width: '28%' }}>
                               本地快照（{displayNodeName(nodeNameMap, c.local_node)}）
-                              <div style={{ fontSize: 10.5, fontWeight: 400, color: '#64748b' }}>
+                              <div style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--text-muted)' }}>
                                 HLC: {formatHLCString(c.local_hlc)}
                               </div>
                             </th>
                             <th style={{ width: '28%' }}>
                               远端快照（{displayNodeName(nodeNameMap, c.remote_node)}）
-                              <div style={{ fontSize: 10.5, fontWeight: 400, color: '#64748b' }}>
+                              <div style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--text-muted)' }}>
                                 HLC: {formatHLCString(c.remote_hlc)}
                               </div>
                             </th>
@@ -546,7 +560,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                                       onChange={(e) => setMergeField(conflictKey, k, e.target.value)}
                                     />
                                   ) : (
-                                    <span style={{ fontWeight: 600, color: '#059669' }}>{mv}</span>
+                                    <span style={{ fontWeight: 600, color: 'var(--success)' }}>{mv}</span>
                                   )}
                                 </td>
                               </tr>

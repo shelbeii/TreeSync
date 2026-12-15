@@ -150,7 +150,7 @@ export const FieldHelp: React.FC<FieldHelpProps> = React.memo(({ doc, buttonLabe
           >
             <div className="help-popover-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <HelpCircle size={15} color="#2563eb" />
+                <HelpCircle size={15} color="var(--cyan)" />
                 <strong>{doc.title}</strong>
               </div>
               <button
@@ -181,7 +181,7 @@ export const FieldHelp: React.FC<FieldHelpProps> = React.memo(({ doc, buttonLabe
               {doc.examples.length > 0 && (
                 <div className="help-example-box">
                   <div className="help-box-title">
-                    <Sparkles size={13} color="#059669" />
+                    <Sparkles size={13} color="var(--success)" />
                     <span>举例说明</span>
                   </div>
                   <ul>
@@ -194,7 +194,7 @@ export const FieldHelp: React.FC<FieldHelpProps> = React.memo(({ doc, buttonLabe
 
               {doc.tip && (
                 <div className="help-tip-box">
-                  <Lightbulb size={13} color="#b45309" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <Lightbulb size={13} color="var(--warning)" style={{ flexShrink: 0, marginTop: 2 }} />
                   <span>{doc.tip}</span>
                 </div>
               )}
@@ -224,7 +224,7 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     title: '规则说明名称',
     summary: '面向管理员的中文备注名称，用于在规则清单和覆盖视图中快速识别该规则的业务用途，不影响底层同步逻辑。',
     examples: [
-      '例如：「横洞管理表按站点归属双向同步」、「基础字典表集团下发广播」、「整库业务表自动同步」。',
+      '例如：「工单表按节点归属双向同步」、「基础字典表根节点全局下发」、「整库业务表自动同步」。',
     ],
   },
   tableNameSingle: {
@@ -244,7 +244,7 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
       { label: 't_*_log', desc: '匹配以 t_ 开头且以 _log 结尾的表；"?" 可匹配单个任意字符。' },
     ],
     examples: [
-      '整库同步直接填 *；若库里有 Nacos/业务两套表只想同步隧道业务表，填 tnl_* 即可。',
+      '整库同步直接填 *；若库里有多套业务表且只想同步指定前缀，填 biz_* 即可。',
     ],
     tip: '无主键表在整库通配模式下会被自动安全跳过（记录在 skipped_no_pk_tables），不会阻塞其他正常表。',
   },
@@ -258,7 +258,7 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
   },
   primaryKey: {
     title: '主键列（逻辑同步键）',
-    summary: 'TreeSync 依靠主键列在全球各节点间唯一识别“同一行数据”，用于幂等写入、冲突检测与 Merkle 对账。',
+    summary: 'TreeSync 依靠主键列在全树各节点间唯一识别“同一行数据”，用于幂等写入、冲突检测与 Merkle 对账。',
     options: [
       { label: '单列主键', desc: '例如 id 或 order_id，直接选择对应主键列即可。' },
       { label: '复合联合主键', desc: '多列用英文逗号分隔（如 tenant_id,order_id），可直接点击下方字段芯片多选。' },
@@ -271,14 +271,14 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
   },
   scopeType: {
     title: '数据路由范围',
-    summary: '控制每一行数据在“集团 → 分公司 → 站级 → 子站”多级树中应该同步到哪些服务器，是实现“兄弟站数据隔离”的核心开关。',
+    summary: '控制每一行数据在“根节点 → 一级节点 → 二级节点 → 多级子节点”树形拓扑中应该同步到哪些服务器，是实现“兄弟分支数据隔离”的核心开关。',
     options: [
-      { label: '按归属子树精准路由', desc: '根据该行的「归属标识列」找到所属节点，仅同步给“归属节点 + 其所有上级祖先（如所属分公司与集团）”，兄弟分公司与兄弟站点完全隔离不可见。' },
+      { label: '按归属子树精准路由', desc: '根据该行的「归属标识列」找到所属节点，仅同步给“归属节点 + 其所有上级祖先（如所属一级节点与根节点）”，兄弟分支之间完全隔离不可见。' },
       { label: '全树全局广播', desc: '不区分归属节点，表内所有符合条件的数据行同步到全网每一台在线服务器，保证全树一致。' },
     ],
     examples: [
-      '举例（按归属子树路由）：工单表中某行的 station_id = "station-e1"（上海一号站，隶属华东分公司）。该行仅存在于「上海一号站 ↔ 华东分公司 ↔ 集团总部」三台库中，杭州二号站与华西分公司不会收到这条数据。',
-      '举例（全树全局广播）：系统字典表 sys_dict 或全局参数表，在集团修改一条字典值，华东/华西所有分公司与全部站级同时收到更新。',
+      '举例（按归属子树路由）：工单表中某行的 node_code = "edge-a1"（二级节点 A1，隶属一级节点 A）。该行仅存在于「二级节点 A1 ↔ 一级节点 A ↔ 根节点」链路中，兄弟节点 A2 与一级节点 B 不会收到这条数据。',
+      '举例（全树全局广播）：系统字典表 sys_dict 或全局参数表，在根节点修改一条字典值，所有下级节点同时收到更新。',
     ],
   },
   direction: {
@@ -286,12 +286,12 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     summary: '限制数据在树形层级中允许流动的方向，满足汇总上报、统一下发或全双向协同等不同业务模式。',
     options: [
       { label: '上下双向同步', desc: '上级和下级均可读写，修改自动双向汇聚与下发（最常用）。' },
-      { label: '仅向上汇聚', desc: '仅允许下级向上级同步（站级 → 分公司 → 集团），上级直接改库不会下发覆盖站级。' },
-      { label: '仅向下分发', desc: '仅允许上级向下级同步（集团 → 分公司 → 站级），下级误改本地数据不会污染上级库。' },
+      { label: '仅向上汇聚', desc: '仅允许下级向上级同步（二级节点 → 一级节点 → 根节点），上级直接改库不会下发覆盖下级。' },
+      { label: '仅向下分发', desc: '仅允许上级向下级同步（根节点 → 一级节点 → 二级节点），下级误改本地数据不会污染上级库。' },
     ],
     examples: [
-      '举例（仅向上汇聚）：站级设备监控遥测表 biz_device_telemetry，数据只由站级采集上报到分公司与集团。',
-      '举例（仅向下分发）：集团统一发布的标准规范/字典表 sys_dict，只允许集团维护并下发给全网各站。',
+      '举例（仅向上汇聚）：边缘设备遥测表 biz_device_telemetry，数据只由下级节点采集上报至上级与根节点。',
+      '举例（仅向下分发）：根节点统一发布的标准规范/字典表 sys_dict，只允许上级维护并下发给全树下级节点。',
     ],
   },
   conflictStrategy: {
@@ -300,13 +300,13 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     options: [
       { label: '字段无损合并（推荐）', desc: '按列级逻辑时钟逐字段合并！只要两边改的是不同列，双方修改 100% 同时保留，绝不互相覆盖。' },
       { label: '最新写入优先 (HLC_LWW)', desc: '按混合逻辑时钟（HLC）比较谁改得更晚，时间更新的整行胜出（不怕服务器时钟轻微偏差）。' },
-      { label: '上级权威优先', desc: '集团（L0）覆盖分公司（L1），分公司覆盖站级（L2），适合总部强管控业务。' },
-      { label: '现场站级优先', desc: '一线站级（L2）覆盖上级，适合以现场实测数据为准的业务。' },
+      { label: '上级权威优先', desc: '高一级节点覆盖下级（根节点覆盖一级节点，一级节点覆盖二级节点），适合中心强管控业务。' },
+      { label: '下级节点优先', desc: '低一级节点覆盖上级（二级/基层节点覆盖上级），适合以边缘现场实测数据为准的业务。' },
       { label: '人工仲裁队列', desc: '暂不覆盖本地数据，把双方快照送入「冲突仲裁中心」，由管理员逐字段对比挑选后一键广播收敛。' },
     ],
     examples: [
-      '举例（字段无损合并）：断网期间，集团把工单 status 改为 APPROVED，同时站级把 notes 改为“现场复核完毕”；恢复联网后，最终结果同时保留 status=APPROVED 且 notes=“现场复核完毕”。',
-      '举例（人工仲裁队列）：财务核销表 biz_finance_audit 中集团与站级同时改了 amount（11800 vs 13200），自动挂起等待财务人员在「冲突仲裁中心」人工裁决。',
+      '举例（字段无损合并）：断网期间，根节点把工单 status 改为 APPROVED，同时二级节点把 notes 改为“现场复核完毕”；恢复联网后，最终结果同时保留 status=APPROVED 且 notes=“现场复核完毕”。',
+      '举例（人工仲裁队列）：财务核销表 biz_finance_audit 中根节点与下级节点同时改了 amount（11800 vs 13200），自动挂起等待管理员在「冲突仲裁中心」人工裁决。',
     ],
   },
   schemaMismatchPolicy: {
@@ -317,7 +317,7 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
       { label: '严格校验（入异常队列）', desc: '目标表缺少任何源表字段都拒绝写入，并将该条事件隔离到「异常重试队列 (DLQ)」，待目标表补齐列后一键重试。' },
     ],
     examples: [
-      '举例：集团表新增了 ext_tag 列但三门峡站级暂未加列——选「忽略多出列」时，其余业务列照常毫秒级同步；选「严格校验」时，该事件会进入死信队列提醒 DBA 先加列。',
+      '举例：根节点表新增了 ext_tag 列但部分下级节点暂未加列——选「忽略多出列」时，其余业务列照常毫秒级同步；选「严格校验」时，该事件会进入死信队列提醒 DBA 先加列。',
     ],
   },
   syncDDL: {
@@ -328,7 +328,7 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
       { label: '安全护栏（零破坏）', desc: '永久拦截 DROP TABLE、DROP COLUMN、TRUNCATE 等破坏性语句，只做安全增量 DDL。' },
     ],
     examples: [
-      '举例：在集团 MySQL 执行 ALTER TABLE tnl_adit ADD COLUMN remark VARCHAR(200)，下级 PostgreSQL 节点会自动收到 DDL 事件并执行安全的 ADD COLUMN IF NOT EXISTS remark VARCHAR(200)，紧随其后的新列数据即可无缝落库。',
+      '举例：在根节点 MySQL 执行 ALTER TABLE biz_orders ADD COLUMN remark VARCHAR(200)，下级 PostgreSQL 节点会自动收到 DDL 事件并执行安全的 ADD COLUMN IF NOT EXISTS remark VARCHAR(200)，紧随其后的新列数据即可无缝落库。',
     ],
   },
   autoDiscover: {
@@ -344,61 +344,61 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     options: [
       {
         label: '边车自动追踪归属（零侵入 · 推荐）',
-        desc: '由 TreeSync 边车表 _sync_row_meta 自动记录每行数据的创建归属节点（owner_node_id）。分公司/站点写入的数据自动上报上级并严格隔离兄弟分支；上级修改该行时自动精准回推原归属分支；支持在「数据工作台」一键在线调拨归属。',
+        desc: '由 TreeSync 边车表 _sync_row_meta 自动记录每行数据的创建归属节点（owner_node_id）。下级节点写入的数据自动上报上级并严格隔离兄弟分支；上级修改该行时自动精准回推原归属分支；支持在「数据工作台」一键在线调拨归属。',
       },
       {
-        label: '按维度表动态查表路由（解决万级 site_id）',
-        desc: '通过业务表现有外键（如 wt_plan.site_id）动态查本地维度表（如 tnl_site.id → dept_id/section_id），再结合节点的「业务编码 (BizCodes)」自动定位节点，成千上万个动态站点无需手工填映射；维度表未命中时自动安全兜底为边车归属。',
+        label: '按维度表动态查表路由（解决高基数外键场景）',
+        desc: '通过业务表现有外键（如 biz_plan.unit_id）动态查本地维度表（如 dim_unit.id → org_id），再结合节点的「业务编码 (BizCodes)」自动定位节点，海量细粒度实体无需手工填映射；维度表未命中时自动安全兜底为边车归属。',
       },
       {
         label: '按业务表字段直接路由',
-        desc: '直接读取业务表自身已有的组织/节点列（如 station_id / dept_id），按「规则映射 → 节点业务编码 (BizCodes) → 节点 ID」顺序解析归属。',
+        desc: '直接读取业务表自身已有的归属列（如 node_id / dept_id），按「规则映射 → 节点业务编码 (BizCodes) → 节点 ID」顺序解析归属。',
       },
     ],
     examples: [
-      '场景 1（纯零侵入）：业务表完全没有归属列 → 直接选「边车自动追踪归属」，零配置即实现分公司 A/B 数据严格隔离。',
-      '场景 2（万级站点 + 集团下发）：wt_plan 只有 site_id，且存在 tnl_site(id, dept_id) → 选「按维度表动态查表路由」，并在三门峡分公司节点绑定业务编码 3313，集团新建计划即可精准下发三门峡！',
+      '场景 1（纯零侵入）：业务表完全没有归属列 → 直接选「边车自动追踪归属」，零配置即实现一级节点 A/B 兄弟分支数据严格隔离。',
+      '场景 2（维度表关联 + 上级下发）：业务表只有细粒度外键 unit_id，且存在维度表 dim_unit(id, org_id) → 选「按维度表动态查表路由」，并在目标节点绑定业务编码 3313，根节点新建数据即可精准下发至对应分支！',
     ],
     tip: '三种模式对业务表 100% 零侵入，且与 Merkle 一致性对账、存量快照灌数完全协同。',
   },
   ownerLookup: {
     title: '维度表动态查表配置',
-    summary: '当业务表只存高基数细粒度外键（例如成千上万个 site_id / device_id），而组织/分公司编码存在另一张维度或映射表时，配置 3 个字段即可动态关联查表（内置 TTL 缓存与自动失效）。',
+    summary: '当业务表只存高基数细粒度外键（例如成千上万个 unit_id / device_id），而归属组织编码存在另一张维度或映射表时，配置 3 个字段即可动态关联查表（内置 TTL 缓存与自动失效）。',
     options: [
-      { label: '业务表关联外键列', desc: '当前业务表中用于关联查表的列（例如 wt_plan.site_id）。' },
-      { label: '维度/映射表名', desc: '本地库中存放外键与组织编码关系的维度表（例如 tnl_site 或 tnl_dept_site）。' },
-      { label: '维度表匹配键列 → 归属码列', desc: '用业务表外键值匹配维度表的键列（如 id），取出对应的组织/机构编码列（如 dept_id 或 section_id），自动匹配各节点的「业务编码 (BizCodes)」。' },
+      { label: '业务表关联外键列', desc: '当前业务表中用于关联查表的列（例如 biz_plan.unit_id）。' },
+      { label: '维度/映射表名', desc: '本地库中存放外键与归属编码关系的维度表（例如 dim_unit）。' },
+      { label: '维度表匹配键列 → 归属码列', desc: '用业务表外键值匹配维度表的键列（如 id），取出对应的归属编码列（如 org_id / dept_id），自动匹配各节点的「业务编码 (BizCodes)」。' },
     ],
     examples: [
-      '举例：wt_plan.site_id → 查 tnl_site.id 取 dept_id（得到 3313）→ 命中三门峡分公司节点绑定的 BizCodes=["3313"] → 精准路由至三门峡分公司！',
+      '举例：biz_plan.unit_id → 查 dim_unit.id 取 org_id（得到 3313）→ 命中一级节点 A 绑定的 BizCodes=["3313"] → 精准路由至一级节点 A 所在分支！',
     ],
-    tip: '新增站点写入 tnl_site 后缓存会自动失效并即时生效，无需修改任何同步规则；若某条记录外键暂未在维度表命中，引擎会自动兜底为写入节点的边车归属，绝不泄露给兄弟分支。',
+    tip: '维度表新增记录后缓存会自动失效并即时生效，无需修改任何同步规则；若某条记录外键暂未命中，引擎会自动兜底为写入节点的边车归属，绝不泄露给兄弟分支。',
   },
   ownerColumn: {
     title: '归属标识列',
-    summary: '在「按归属子树精准路由」模式下，指定业务表中哪一列用来标识“这一行数据属于哪个节点（如站点或分公司）”。',
+    summary: '在「按归属子树精准路由」模式下，指定业务表中哪一列用来标识“这一行数据属于哪个拓扑节点”。',
     examples: [
-      '举例 1：工单表的 station_id 列存的就是节点 ID（如 "station-e1"），直接选 station_id 即可，无需再配映射。',
-      '举例 2：隧道业务表的 site_id 列存的是数字编码（如 1001、1002），选择 site_id 后在下方「业务字段值 → 节点标识映射」中把 1001 映射到对应站级节点即可。',
+      '举例 1：业务表的 node_id 列存的就是节点 ID（如 "node-edge-01"），直接选 node_id 即可，无需再配映射。',
+      '举例 2：业务表的 org_id 列存的是数字编码（如 1001、1002），选择 org_id 后在节点业务编码或下方「业务字段值 → 节点标识映射」中把 1001 映射到目标节点即可。',
     ],
-    tip: '若某行数据的归属列被修改（例如从上海站改派给杭州站），TreeSync 会自动向上海站发送「作用域撤回删除」并向杭州站补发该行数据。',
+    tip: '若某行数据的归属列被修改（例如从节点 A 改派给节点 B），TreeSync 会自动向节点 A 发送「作用域撤回删除」并向节点 B 补发该行数据。',
   },
   cascadeToDescendants: {
-    title: '归属上级数据级联下发给子站',
-    summary: '决定当某行数据的归属节点是中间层（如分公司或集团）时，是否还要继续向下分发给该节点名下的所有下属子站。',
+    title: '归属上级数据级联下发给下级节点',
+    summary: '决定当某行数据的归属节点是上级节点（如根节点或一级节点）时，是否还要继续向下分发给该节点名下的所有下属子节点。',
     options: [
-      { label: '不勾选（默认）', desc: '归属分公司的行只保存在「该分公司 + 集团」，不会下发给下属站级。' },
-      { label: '勾选开启', desc: '归属分公司的行除了上报集团外，还会自动级联下发给该分公司下属的全部站级节点（但不发给其他兄弟分公司）。' },
+      { label: '不勾选（默认）', desc: '归属一级节点的行只保存在「该一级节点 + 根节点」，不会继续下发给其下属二级节点。' },
+      { label: '勾选开启', desc: '归属一级节点的行除了上报根节点外，还会自动级联下发给该一级节点下属的全部子节点（但不发给其他兄弟分支）。' },
     ],
     examples: [
-      '举例：价格政策表 biz_pricing_policy 的 org_id = "branch-west"（华西分公司）。勾选级联下发后，集团和华西分公司以及华西下属的成都站都会收到该政策，而华东分公司与上海站不会收到。',
+      '举例：策略配置表 biz_policy 的 owner_id = "region-west"（一级节点 B）。勾选级联下发后，根节点、一级节点 B 及其下属的二级节点都会收到该记录，而兄弟分支一级节点 A 及其下属不会收到。',
     ],
   },
   ownerMapping: {
     title: '业务字段值 → 节点标识映射（表级覆写，选填）',
     summary: '将业务字段值或维度表查出的归属码映射到 TreeSync 节点 ID。推荐优先在「节点与网络配置」中为每个节点统一绑定「节点业务编码 (BizCodes)」，一处配置全库所有表自动生效；仅当某张表需要特殊覆写映射时再在此补充。',
     examples: [
-      '举例：已在三门峡分公司节点绑定 BizCodes=["3313", "325"]，则所有用到 dept_id=3313 或 section_id=325 的表均无需再逐表填写此处映射！',
+      '举例：已在一级节点 A 绑定 BizCodes=["3313", "325"]，则所有用到 org_id=3313 或 area_id=325 的表均无需再逐表填写此处映射！',
     ],
     tip: '优先级：单表映射覆写 > 节点业务编码 (BizCodes) > 直接匹配节点 ID。',
   },
@@ -407,14 +407,14 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     summary: '指定某些仅在本机有意义或涉密的列不参与跨节点传输，目标库上对应列保持各自本地值或默认值不被覆盖。',
     examples: [
       '举例：排除 local_cache_tag, local_file_path, password_hash。',
-      '效果：站级修改了业务字段并同时更新了本机缓存标记 local_cache_tag，同步到集团时只传业务字段，集团的 local_cache_tag 不会被覆盖。',
+      '效果：下级节点修改了业务字段并同时更新了本机缓存标记 local_cache_tag，同步到上级时只传业务字段，上级节点的 local_cache_tag 不会被覆盖。',
     ],
   },
   includeColumns: {
     title: '仅同步指定列（列白名单）',
     summary: '留空代表同步除黑名单外的全部列；一旦指定了白名单，则“只同步”选中的这些列（主键列与归属列会被自动保留）。',
     examples: [
-      '举例：一张用户宽表有 40 个字段，集团汇总只需要同步 user_id, station_id, real_name, status 4 个字段，在白名单点选这 4 列即可大幅节省跨网带宽。',
+      '举例：一张宽表有 40 个字段，上级汇总只需要同步 user_id, org_id, real_name, status 4 个字段，在白名单点选这 4 列即可大幅节省跨网带宽。',
     ],
     tip: '一般场景留空即可，仅在需要“只挑极少数字段同步”时使用白名单。',
   },
@@ -422,7 +422,7 @@ export const RULE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     title: '行级条件过滤',
     summary: '按字段条件筛选哪些数据行允许参与同步（多个条件之间为“且 AND”关系）。不满足条件的数据行仅保留在本地，绝不会流出本机。',
     examples: [
-      '举例 1：添加条件 status 不等于 (!=) LOCAL_DRAFT —— 站点正在编辑的草稿单留在本地，等提交后状态变为 OPEN 时自动同步上报集团。',
+      '举例 1：添加条件 status 不等于 (!=) LOCAL_DRAFT —— 本地正在编辑的草稿单留在当前节点，等提交后状态变为 OPEN 时自动同步上报上级。',
       '举例 2：添加条件 amount 大于等于 (>=) 1000 —— 仅同步金额达到 1000 元以上的记录。',
     ],
     tip: '动态撤回保护：若某行原本满足条件已同步到对端，后来被改回 LOCAL_DRAFT（退出同步条件），TreeSync 会自动向对端发送作用域撤回事件（REVOKE_DELETE）保持规则严格一致。',
@@ -434,8 +434,8 @@ export const NODE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     title: '节点唯一标识（node_id）',
     summary: '该服务器在整个多级同步树中的全局唯一英文/数字 ID，必须与目标服务器上 node.yaml 配置文件中的 node_id 保持 100% 一致。',
     examples: [
-      '分公司节点：branch-smx、branch-north、branch-east',
-      '站级/临时站节点：station-smx-tmp、station-e1、sub-station-01',
+      '一级节点示例：node-l1-east、node-l1-west、region-a',
+      '二级及以下节点示例：node-l2-01、edge-01、sub-node-01',
     ],
     tip: '创建后不建议随意更改；如业务表的归属列直接存节点 ID，归属值也应与此标识对应。',
   },
@@ -443,36 +443,36 @@ export const NODE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     title: '节点显示名称',
     summary: '在拓扑大屏、节点列表、数据工作台、冲突仲裁和对账报告中展示的中文名称，方便运维快速定位具体机器，不影响底层通信。',
     examples: [
-      '建议带上服务器 IP 或机房位置，例如：「三门峡分公司 (41.68.17.218)」、「三门峡站级-临时 (162.168.1.10)」。',
+      '建议带上服务器 IP 或机房位置，例如：「华东汇聚节点 (10.10.2.21)」、「边缘节点-01 (192.168.1.10)」。',
     ],
   },
   bizCodes: {
     title: '节点业务归属编码（BizCodes，选填）',
-    summary: '在 TreeSync 拓扑节点上统一登记该节点对应的业务组织 ID、部门 ID 或标段编码（逗号分隔）。一处绑定后，全库所有采用「业务字段直连」或「维度表查表路由」的同步规则都能 O(1) 自动识别该节点，无需在几十张表规则里重复填写映射。',
+    summary: '在 TreeSync 拓扑节点上统一登记该节点对应的业务组织 ID、租户 ID 或区域编码（逗号分隔）。一处绑定后，全库所有采用「业务字段直连」或「维度表查表路由」的同步规则都能 O(1) 自动识别该节点，无需在几十张表规则里重复填写映射。',
     examples: [
-      '三门峡分公司节点填写：3313, 325（分别对应部门 dept_id=3313、标段 section_id=325）。',
-      '郑州分公司节点填写：317（对应标段 section_id=317）。',
+      '一级节点 A 填写：3313, 325（分别对应组织 org_id=3313、区域 area_id=325）。',
+      '一级节点 B 填写：317（对应区域 area_id=317）。',
     ],
     tip: '配置完全保存在 TreeSync 侧，对业务表零侵入；若同时配置了某张表规则内的显式映射，单表映射优先于节点业务编码。',
   },
   nodeRole: {
     title: '节点层级角色',
-    summary: '标识该节点在组织架构中的业务角色，选择角色后表单会自动匹配推荐的通信方式与容灾旁路默认值（支持无限多级扩展）。',
+    summary: '标识该节点在树形拓扑中的层级角色，选择角色后表单会自动匹配推荐的通信方式与容灾旁路默认值（支持无限多级扩展）。',
     options: [
-      { label: '分公司级 (branch)', desc: '中间汇聚与中继层（L1），默认推荐「上级反拨隧道」，汇聚并隔离本分公司下属所有站点数据。' },
-      { label: '站级 (station)', desc: '一线现场业务层（L2），默认推荐「上下级双向直连」并开启越级容灾旁路。' },
-      { label: '站下属子级 (sub_station)', desc: '3 级及以下子站（L3/L4…），适合大型场站或临时作业点继续向下动态挂接。' },
+      { label: '一级节点 (branch)', desc: '中间汇聚与中继层（L1），默认推荐「上级反拨隧道」，汇聚并隔离本分支下属所有子节点数据。' },
+      { label: '二级节点 (station)', desc: '基层/边缘业务层（L2），默认推荐「上下级双向直连」并开启越级容灾旁路。' },
+      { label: '三级及以下节点 (sub_station)', desc: '更深层子树节点（L3/L4…），适合大型分布式集群继续向下动态挂接。' },
     ],
     examples: [
-      '举例：接入新分公司选「分公司级」并挂在集团下；接入现场工区/站级选「站级」并挂在所属分公司下。',
+      '举例：接入中间汇聚服务器选「一级节点」并挂在根节点下；接入边缘/终端服务器选「二级节点」并挂在所属一级节点下。',
     ],
   },
   parentId: {
     title: '归属上级节点',
     summary: '指定新节点挂载到哪台上级节点名下。系统会自动据此计算节点层级（Level）与物化路径（Path），从而决定数据向上汇聚链路与兄弟子树隔离边界。',
     examples: [
-      '挂在「集团级」下 → 成为 L1 分公司级，路径如 /group-hq/branch-smx/。',
-      '挂在「三门峡分公司」下 → 成为 L2 站级，路径如 /group-hq/branch-smx/station-smx-tmp/，与其他分公司的数据自动严格隔离。',
+      '挂在「根节点」下 → 成为一级节点（L1），路径如 /root/node-l1-a/。',
+      '挂在「一级节点 A」下 → 成为二级节点（L2），路径如 /root/node-l1-a/node-l2-01/，与其他一级节点分支的数据自动严格隔离。',
     ],
   },
   endpoint: {
@@ -480,21 +480,21 @@ export const NODE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     summary: '上级或对端节点访问本节点 treesync-node 数据面 HTTP/WebSocket 服务的完整 URL，用于同步增量事件、快照、表结构与对账分桶。',
     examples: [
       '标准格式：http://10.10.2.21:27310（不带末尾斜杠）。',
-      '容器/内网域名：http://treesync-branch-east:27310。',
+      '容器/内网域名：http://treesync-node-l1:27310。',
     ],
     tip: '⚠️ 务必填写 treesync-node 的数据面端口（默认 27310），切勿误填前端静态页面端口（如 27330）或控制面管理端口（27320）！',
   },
   transportMode: {
     title: '与上级的通信方式',
-    summary: '根据企业内网防火墙与跨级网络单向隔离限制，为当前节点选择最优的跨级传输通道：',
+    summary: '根据内网防火墙与跨级网络单向隔离限制，为当前节点选择最优的跨级传输通道：',
     options: [
       { label: '上级反拨隧道（推荐 · 免跳板低延迟）', desc: '由上级主动向下级发起 WebSocket 长连接，建成后双向实时微批推流，无需下级能访问上级，免跳板机且延迟最低。' },
       { label: '上级定时拉推（免跳板机）', desc: '由上级定时用标准短连接 HTTP 向下级拉取增量并推送下行数据，兼容最苛刻的七层防火墙/网关。' },
-      { label: '上下级双向直连', desc: '上下级网络互通时双方直接互推互拉，最适合分公司 ↔ 站级之间使用。' },
+      { label: '上下级双向直连', desc: '上下级网络互通时双方直接互推互拉，最适合同网段或专线互通节点之间使用。' },
       { label: 'SSH 跳板机隧道', desc: '合规要求必须经跳板机访问上级时使用；若跳板机意外宕机，上级还会自动降级直连保障同步不中断。' },
     ],
     examples: [
-      '经典企业组网：集团 ↔ 分公司选「上级反拨隧道」；分公司 ↔ 站级选「上下级双向直连」。',
+      '常见多级组网：根节点 ↔ 一级节点选「上级反拨隧道」；一级节点 ↔ 二级节点选「上下级双向直连」。',
     ],
   },
   dbDriver: {
@@ -506,7 +506,7 @@ export const NODE_FIELD_HELP: Record<string, FieldHelpDoc> = {
       { label: 'SQLite', desc: '轻量单文件本地库，适合边缘弱网终端或快速测试验证。' },
     ],
     examples: [
-      '举例：集团使用 PostgreSQL 17、分公司使用 MySQL 8.4、边缘临时站使用 MySQL 5.7 或 SQLite，均可直接组成同一棵树双向同步。',
+      '举例：根节点使用 PostgreSQL 17、一级节点使用 MySQL 8.4、二级边缘节点使用 MySQL 5.7 或 SQLite，均可直接组成同一棵树双向同步。',
     ],
   },
   captureMode: {
@@ -530,7 +530,7 @@ export const NODE_FIELD_HELP: Record<string, FieldHelpDoc> = {
   },
   metaDb: {
     title: '独立边车元数据库 / Schema（选填）',
-    summary: '可选将 TreeSync 自用的 9 张 _sync_* 边车表单独存放到独立数据库（MySQL）或独立 Schema（PostgreSQL），做到业务库零新增表。',
+    summary: '可选将 TreeSync 自用的边车表单独存放到独立数据库（MySQL）或独立 Schema（PostgreSQL），做到业务库零新增表。',
     examples: [
       '举例：填写 treesync_meta 后，所有 _sync_outbox、_sync_conflicts 等内部表都会创建在 treesync_meta 中，业务库里完全看不到 _sync_* 表；留空则与业务表同库存放。',
     ],
@@ -542,15 +542,15 @@ export const NODE_FIELD_HELP: Record<string, FieldHelpDoc> = {
     examples: [
       '跳板机地址填 10.0.0.10、SSH 端口 22、用户名 jumpuser、私钥路径 /root/.ssh/id_ed25519。',
     ],
-    tip: '高可用保障：若跳板机自身故障离线，集团/上级节点检测到后会立即自动降级走直连旁路接管同步，跳板机恢复后再平滑切回。',
+    tip: '高可用保障：若跳板机自身故障离线，上级节点检测到后会立即自动降级走直连旁路接管同步，跳板机恢复后再平滑切回。',
   },
   allowDirectFailover: {
     title: '允许上级越级直连容灾旁路',
-    summary: '开启后，当该节点的直接上级（如所属分公司）宕机、或分公司 ↔ 站级专线单边中断时，更高一层（如集团）会自动启用直连容灾旁路接管数据同步。',
+    summary: '开启后，当该节点的直接上级（如一级节点）宕机、或上下级专线单边中断时，更高一层（如根节点）会自动启用直连容灾旁路接管数据同步。',
     examples: [
-      '场景 1（分公司宕机）：华东分公司断电后，集团秒级直连上海一号站继续双向同步；分公司恢复上线后自动补齐断网期间的全部增量数据并无感切回。',
-      '场景 2（局部半分区）：集团能连分公司和站点，但分公司连不上站点时，集团自动激活「双向三角中继」帮两者互通。',
+      '场景 1（中间层宕机）：一级节点断电后，根节点秒级直连其下属二级节点继续双向同步；一级节点恢复上线后自动补齐断网期间的全部增量数据并无感切回。',
+      '场景 2（局部半分区）：根节点能连一级和二级节点，但一级节点连不上二级节点时，根节点自动激活「双向三角中继」帮两者互通。',
     ],
-    tip: '建议对所有站级（L2）和子站（L3+）节点保持开启。',
+    tip: '建议对所有二级节点（L2）及以下节点（L3+）保持开启。',
   },
 }

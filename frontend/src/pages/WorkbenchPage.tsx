@@ -25,10 +25,10 @@ import {
 import { api, SyncRule, TableMeta, TopologyNode, WorkbenchData, WorkbenchQueryOptions } from '../api/client'
 import { CardSkeleton, LoadingBanner, Spinner } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions, Drawer, JsonViewerModal, Modal } from '../components/Modal'
+import { ThemeSelect } from '../components/ThemeSelect'
 import {
   buildNodeNameMap,
   displayNodeName,
-  extractRowPK,
   filterOpLabel,
   findEffectiveRule,
   levelBadgeClass,
@@ -67,6 +67,9 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   const [rules, setRules] = useState<SyncRule[]>([])
   const [nodes, setNodes] = useState<TopologyNode[]>([])
   const [selectedTable, setSelectedTable] = useState('')
+  const tableRef = useRef('')
+  const queryGeneration = useRef(0)
+  const nodeRequests = useRef(new Map<string, number>())
   const [nodeData, setNodeData] = useState<Record<string, WorkbenchData>>({})
   const [nodeErrors, setNodeErrors] = useState<Record<string, string>>({})
   const [nodeLoading, setNodeLoading] = useState<Record<string, boolean>>({})
@@ -89,6 +92,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   // Write/Edit Slide-over Drawer state
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTitle, setDrawerTitle] = useState('新增 / 写入业务数据')
+  const [editPKColumns, setEditPKColumns] = useState<string[]>([])
   const [writeNodeId, setWriteNodeId] = useState('')
   const [formValues, setFormValues] = useState<Record<string, string>>({})
   const [nullCols, setNullCols] = useState<Record<string, boolean>>({})
@@ -97,6 +101,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   // Inspect JSON Modal, Ownership Transfer Modal & Confirm Dialog
   const [inspectRow, setInspectRow] = useState<{ title: string; subtitle: string; data: unknown } | null>(null)
   const [transferTarget, setTransferTarget] = useState<{
+    table: string
     sourceNodeId: string
     pkVal: string
     currentOwner: string
@@ -106,6 +111,19 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     options: ConfirmOptions
     action: () => Promise<void>
   } | null>(null)
+
+  const selectTable = (table: string) => {
+    if (tableRef.current === table) return
+    tableRef.current = table
+    queryGeneration.current++
+    setSelectedTable(table)
+    setNodeData({})
+    setNodeErrors({})
+    setNodeLoading({})
+    setDrawerOpen(false)
+    setTransferTarget(null)
+    setConfirmState(null)
+  }
 
   const nodeNameMap = useMemo(() => buildNodeNameMap(nodes), [nodes])
 
@@ -150,10 +168,16 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     limit = pageSize,
     filter = appliedSearch,
   ) => {
-    if (!table) return
+    if (!table || table !== tableRef.current) return
+    const generation = queryGeneration.current
+    const request = (nodeRequests.current.get(nodeId) ?? 0) + 1
+    nodeRequests.current.set(nodeId, request)
+    const isCurrent = () => generation === queryGeneration.current && nodeRequests.current.get(nodeId) === request
     setNodeLoading((prev) => ({ ...prev, [nodeId]: true }))
     try {
       const d = await api.workbenchQuery(nodeId, table, buildQueryOpts(afterPK, limit, filter))
+      if (!isCurrent()) return
+      if (d.table !== table || d.node_id !== nodeId) throw new Error('查询结果与选定的服务器或表不一致')
       setNodeData((prev) => ({ ...prev, [nodeId]: d }))
       setNodeErrors((prev) => {
         if (!prev[nodeId]) return prev
@@ -162,9 +186,9 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
         return next
       })
     } catch (err: unknown) {
-      setNodeErrors((prev) => ({ ...prev, [nodeId]: (err as Error).message || '查询失败' }))
+      if (isCurrent()) setNodeErrors((prev) => ({ ...prev, [nodeId]: (err as Error).message || '查询失败' }))
     } finally {
-      setNodeLoading((prev) => ({ ...prev, [nodeId]: false }))
+      if (isCurrent()) setNodeLoading((prev) => ({ ...prev, [nodeId]: false }))
     }
   }
 
@@ -177,13 +201,18 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       targetIds?: string[] | null
     },
   ) => {
+    if (tbl !== tableRef.current) return
+    const generation = ++queryGeneration.current
+    const isCurrent = () => generation === queryGeneration.current
     const effectiveLimit = opts?.limit ?? pageSize
     const effectiveFilter = opts?.filter ?? appliedSearch
     const shouldReset = opts?.resetCursors ?? true
 
     setLoading(true)
+    setNodeLoading({})
     try {
       const [tRes, nRes, rRes] = await Promise.all([api.listTables(), api.listNodes(), api.listRules()])
+      if (!isCurrent()) return
       const ruleList = rRes.rules || []
       setRules(ruleList)
 
@@ -211,7 +240,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       let activeTable = tbl
       if (!activeTable || !sortedTables.some((t) => t.name === activeTable)) {
         activeTable = sortedTables.find((t) => findEffectiveRule(ruleList, t.name))?.name || sortedTables[0]?.name || ''
-        if (activeTable) setSelectedTable(activeTable)
+        if (activeTable !== tbl) {
+          selectTable(activeTable)
+          return
+        }
       }
       if ((!writeNodeId || !nodeList.some((n) => n.id === writeNodeId)) && nodeList.length > 0) {
         setWriteNodeId(nodeList[nodeList.length - 1].id)
@@ -232,12 +264,14 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
           const cursor = stack[stack.length - 1] || ''
           try {
             const d = await api.workbenchQuery(n.id, activeTable, buildQueryOpts(cursor, effectiveLimit, effectiveFilter))
+            if (d.table !== activeTable || d.node_id !== n.id) throw new Error('查询结果与选定的服务器或表不一致')
             return { id: n.id, data: d, error: '' }
           } catch (err: unknown) {
             return { id: n.id, data: null as WorkbenchData | null, error: (err as Error).message || '查询失败' }
           }
         }),
       )
+      if (!isCurrent()) return
       const dataMap: Record<string, WorkbenchData> = {}
       const errMap: Record<string, string> = {}
       for (const item of entries) {
@@ -247,7 +281,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       setNodeData(dataMap)
       setNodeErrors(errMap)
     } finally {
-      setLoading(false)
+      if (isCurrent()) setLoading(false)
     }
   }
 
@@ -297,7 +331,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
 
   const handleNextPage = (nodeId: string) => {
     const data = nodeData[nodeId]
-    if (!data?.has_more || !data.next_after_pk) return
+    if (loading || data?.table !== selectedTable || !data.has_more || !data.next_after_pk) return
     const nextCursor = data.next_after_pk
     setCursorStackByNode((prev) => ({
       ...prev,
@@ -307,6 +341,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   }
 
   const handlePrevPage = (nodeId: string) => {
+    if (loading) return
     const stack = cursorStackByNode[nodeId] || ['']
     if (stack.length <= 1) return
     const nextStack = stack.slice(0, -1)
@@ -316,12 +351,14 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   }
 
   const handleFirstPage = (nodeId: string) => {
+    if (loading) return
     setCursorStackByNode((prev) => ({ ...prev, [nodeId]: [''] }))
     fetchSingleNode(nodeId, selectedTable, '').catch(() => {})
   }
 
   const currentTableMeta = tables.find((t) => t.name === selectedTable)
   const currentCols = currentTableMeta?.columns || []
+  const writeCols = editPKColumns.length > 0 ? Object.keys(formValues) : currentCols
   const currentRule = useMemo(() => findEffectiveRule(rules, selectedTable), [rules, selectedTable])
 
   // Build root node row map for instant cross-node visual drift highlight
@@ -329,12 +366,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   const rootRowsByPK = useMemo(() => {
     const m = new Map<string, Record<string, unknown>>()
     const rd = nodeData[rootNodeId]
-    if (!rd) return m
-    for (const row of rd.rows) {
-      m.set(extractRowPK(row, rd.pk_col), row)
-    }
+    if (!rd || rd.table !== selectedTable) return m
+    rd.row_keys?.forEach((key, index) => m.set(key, rd.rows[index]))
     return m
-  }, [nodeData, rootNodeId])
+  }, [nodeData, rootNodeId, selectedTable])
 
   const buildDefaultForm = (targetNodeId: string) => {
     const defaults: Record<string, string> = {}
@@ -379,22 +414,23 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   }
 
   const handleTransferOwner = async () => {
-    if (!transferTarget || !selectedTable || !transferTarget.targetOwner) return
+    if (!transferTarget || transferTarget.table !== tableRef.current || !transferTarget.targetOwner) return
+    const table = transferTarget.table
     setBusy(true)
     try {
       await api.assignRowOwner({
         node_id: transferTarget.sourceNodeId,
-        table_name: selectedTable,
+        table_name: table,
         pk_value: transferTarget.pkVal,
         owner_node_id: transferTarget.targetOwner,
         sync: true,
       })
       notify(
-        `记录 ${selectedTable}[${transferTarget.pkVal}] 边车归属已调拨至「${displayNodeName(nodeNameMap, transferTarget.targetOwner)}」，已自动触发跨分支撤回与同步（零改动业务表）！`,
+        `记录 ${table}[${transferTarget.pkVal}] 边车归属已调拨至「${displayNodeName(nodeNameMap, transferTarget.targetOwner)}」，已触发同步。`,
         'success',
       )
       setTransferTarget(null)
-      await loadAll(selectedTable, { resetCursors: false })
+      await loadAll(table, { resetCursors: false })
       onRefresh()
     } catch (err: unknown) {
       notify(`归属调拨失败：${(err as Error).message}`, 'error')
@@ -409,27 +445,30 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     setFormValues(buildDefaultForm(target))
     setNullCols({})
     setSourceRowTypes({})
+    setEditPKColumns([])
     setDrawerTitle(`新增 / 写入记录：${selectedTable}`)
     setDrawerOpen(true)
   }
 
   const resolveFullRowIfTruncated = async (
     nodeId: string,
+    table: string,
     row: Record<string, unknown>,
     pkVal: string,
     truncated?: boolean,
-  ): Promise<Record<string, unknown>> => {
+  ): Promise<Record<string, unknown> | null> => {
     if (!truncated) return row
-    const key = `${nodeId}:${pkVal}`
+    const key = `${table}:${nodeId}:${pkVal}`
     setRowBusyKey(key)
     try {
-      const full = await api.workbenchGetRow(nodeId, selectedTable, pkVal)
-      return full || row
+      const full = await api.workbenchGetRow(nodeId, table, pkVal)
+      if (!full) throw new Error('未取得匹配的完整记录')
+      return full
     } catch (err: unknown) {
-      notify(`加载完整记录失败，暂显示预览值：${(err as Error).message}`, 'warning')
-      return row
+      notify(`加载完整记录失败：${(err as Error).message}`, 'warning')
+      return null
     } finally {
-      setRowBusyKey(null)
+      setRowBusyKey((current) => current === key ? null : current)
     }
   }
 
@@ -439,9 +478,11 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     row: Record<string, unknown>,
     pkVal: string,
   ) => {
-    const fullRow = await resolveFullRowIfTruncated(n.id, row, pkVal, data.truncated_cols)
+    if (data.table !== tableRef.current) return
+    const fullRow = await resolveFullRowIfTruncated(n.id, data.table, row, pkVal, data.truncated_cols)
+    if (!fullRow || data.table !== tableRef.current) return
     setInspectRow({
-      title: `${n.name} · ${selectedTable}[${pkVal}]`,
+      title: `${n.name} · ${data.table}[${pkVal}]`,
       subtitle: `主键列：${data.pk_col}${data.truncated_cols ? ' · 已按主键拉取未截断完整内容' : ''}`,
       data: fullRow,
     })
@@ -449,17 +490,19 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
 
   const openEditRowDrawer = async (
     nodeId: string,
-    cols: string[],
+    data: WorkbenchData,
     row: Record<string, unknown>,
     pkVal: string,
-    truncated?: boolean,
   ) => {
-    const fullRow = await resolveFullRowIfTruncated(nodeId, row, pkVal, truncated)
+    if (data.table !== tableRef.current) return
+    const generation = queryGeneration.current
+    const fullRow = await resolveFullRowIfTruncated(nodeId, data.table, row, pkVal, data.truncated_cols)
+    if (!fullRow || generation !== queryGeneration.current || data.table !== tableRef.current) return
     setWriteNodeId(nodeId)
     const vals: Record<string, string> = {}
     const types: Record<string, string> = {}
     const nulls: Record<string, boolean> = {}
-    for (const k of cols) {
+    for (const k of data.columns) {
       const v = fullRow[k]
       if (v === null || v === undefined) {
         vals[k] = ''
@@ -474,38 +517,42 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     setFormValues(vals)
     setNullCols(nulls)
     setSourceRowTypes(types)
-    setDrawerTitle(`编辑记录：${selectedTable}[${pkVal}]`)
+    setEditPKColumns(data.pk_col.split(',').map((col) => col.trim()).filter(Boolean))
+    setDrawerTitle(`编辑记录：${data.table}[${pkVal}]`)
     setDrawerOpen(true)
   }
 
   const handleWrite = async (e: React.FormEvent) => {
     e.preventDefault()
+    const table = selectedTable
+    if (!table || table !== tableRef.current || !drawerOpen) return
     setBusy(true)
     try {
-      const knownNumeric = new Set(['amount', 'unit_price', 'metric_value', 'id', 'site_id', 'qty', 'price', 'count'])
       const payload: Record<string, unknown> = {}
-      for (const col of currentCols) {
+      for (const col of writeCols) {
         if (nullCols[col]) {
           payload[col] = null
           continue
         }
         const raw = formValues[col] ?? ''
         const origType = sourceRowTypes[col]
-        if (origType === 'number' || (knownNumeric.has(col) && origType !== 'string')) {
-          payload[col] = raw !== '' && !Number.isNaN(Number(raw)) ? Number(raw) : raw
+        if (origType === 'number') {
+          const digits = raw.match(/\d/g)?.length ?? 0
+          const number = Number(raw)
+          payload[col] = raw !== '' && Number.isFinite(number) && (Number.isSafeInteger(number) || (!Number.isInteger(number) && digits <= 15)) ? number : raw
         } else if (origType === 'boolean') {
           payload[col] = raw === 'true' || raw === '1'
         } else {
           payload[col] = raw
         }
       }
-      await api.workbenchUpsert(writeNodeId, selectedTable, payload, true)
+      await api.workbenchUpsert(writeNodeId, table, payload, true)
       notify(
         `已向「${displayNodeName(nodeNameMap, writeNodeId)}」写入表 ${selectedTable}，并触发跨级同步！`,
         'success',
       )
       setDrawerOpen(false)
-      await loadAll(selectedTable)
+      await loadAll(table)
       onRefresh()
     } catch (err: unknown) {
       notify(`写入失败：${(err as Error).message}`, 'error')
@@ -514,15 +561,16 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     }
   }
 
-  const requestDelete = (nodeId: string, pk: string) => {
+  const requestDelete = (nodeId: string, table: string, pk: string) => {
+    if (table !== tableRef.current) return
     const nodeName = displayNodeName(nodeNameMap, nodeId)
     setConfirmState({
       options: {
-        title: `删除数据行 ${selectedTable}[${pk}]`,
+        title: `删除数据行 ${table}[${pk}]`,
         message: (
           <>
-            确定要从节点 <strong>{nodeName}</strong> 删除表 <code>{selectedTable}</code> 主键为 <code>{pk}</code> 的记录吗？
-            <div style={{ marginTop: 8, fontSize: 12.5, color: '#64748b' }}>
+            确定要从节点 <strong>{nodeName}</strong> 删除表 <code>{table}</code> 主键为 <code>{pk}</code> 的记录吗？
+            <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--text-muted)' }}>
               若该表已开启同步，删除事件会自动同步至关联的上/下级服务器数据库。
             </div>
           </>
@@ -531,11 +579,12 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
         tone: 'danger',
       },
       action: async () => {
+        if (table !== tableRef.current) return
         setBusy(true)
         try {
-          await api.workbenchDelete(nodeId, selectedTable, pk, true)
-          notify(`已从「${nodeName}」删除 ${selectedTable}[${pk}]，删除事件已同步！`, 'success')
-          await loadAll(selectedTable)
+          await api.workbenchDelete(nodeId, table, pk, true)
+          notify(`已从「${nodeName}」删除 ${table}[${pk}]，并触发同步。`, 'success')
+          await loadAll(table)
           onRefresh()
         } catch (err: unknown) {
           notify(`删除失败：${(err as Error).message}`, 'error')
@@ -551,11 +600,11 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     try {
       await api.simulateConflict(scenario)
       if (scenario === 'field_merge_order') {
-        setSelectedTable('biz_work_orders')
-        notify('已模拟集团修改状态 + 站级离线修改备注的并发冲突，字段无损合并已自动完成！', 'success')
+        selectTable('biz_work_orders')
+        notify('已模拟根节点修改状态 + 下级节点离线修改备注的并发冲突，字段无损合并已自动完成！', 'success')
       } else {
-        setSelectedTable('biz_finance_audit')
-        notify('已模拟集团与站级并发修改财务金额，已进入人工仲裁队列！', 'warning')
+        selectTable('biz_finance_audit')
+        notify('已模拟根节点与下级节点并发修改金额字段，已进入人工仲裁队列！', 'warning')
         onNavigate('conflicts')
       }
       await loadAll(scenario === 'field_merge_order' ? 'biz_work_orders' : 'biz_finance_audit')
@@ -677,7 +726,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     () => (
       <div className={effectiveLayoutMode === 'single' ? 'wb-grid-single' : 'grid-2'}>
         {visibleNodeList.map((n) => {
-          const data = nodeData[n.id]
+          const data = nodeData[n.id]?.table === selectedTable ? nodeData[n.id] : undefined
           const errMsg = nodeErrors[n.id]
           const isCardLoading = !!nodeLoading[n.id]
           const isCollapsed = !!collapsedNodes[n.id]
@@ -715,7 +764,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
             <div className="card" key={n.id} style={{ marginBottom: 0 }}>
               <div className="card-header">
                 <div className="card-title">
-                  <Database size={15} color={n.level === 0 ? '#2563eb' : n.level === 1 ? '#7c3aed' : '#059669'} />
+                  <Database size={15} color={n.level === 0 ? 'var(--cyan)' : n.level === 1 ? 'var(--primary-bright)' : 'var(--success)'} />
                   <span>{n.name}</span>
                   <span className={`badge ${levelBadgeClass(n.level)}`}>{levelLabel(n.level)}</span>
                   <span className={`badge ${nodeStatusBadgeClass(resolveNodeStatus(n))}`}>
@@ -765,7 +814,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                             <th key={c}>
                               {c}
                               {pkColSet.has(c) && (
-                                <span style={{ color: '#2563eb', fontSize: 10, marginLeft: 3 }}>PK</span>
+                                <span style={{ color: 'var(--cyan)', fontSize: 10, marginLeft: 3 }}>PK</span>
                               )}
                             </th>
                           ))}
@@ -778,10 +827,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                       <tbody>
                         {errMsg ? (
                           <tr>
-                            <td colSpan={totalColSpan} style={{ textAlign: 'center', color: '#dc2626', padding: 18, fontSize: 12.5, whiteSpace: 'normal' }}>
+                            <td colSpan={totalColSpan} style={{ textAlign: 'center', color: '#fda4af', padding: 18, fontSize: 12.5, whiteSpace: 'normal' }}>
                               查询节点数据失败：{errMsg}
                               {appliedSearch.mode === 'keyword' && activeSearchVal && (
-                                <div style={{ color: '#64748b', marginTop: 4, fontSize: 11.5 }}>
+                                <div style={{ color: 'var(--text-muted)', marginTop: 4, fontSize: 11.5 }}>
                                   提示：大表全列关键字检索超过 5 秒会自动中止以保护数据库，建议切换为「按主键精查 (索引)」。
                                 </div>
                               )}
@@ -789,7 +838,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                           </tr>
                         ) : !data || rows.length === 0 ? (
                           <tr>
-                            <td colSpan={totalColSpan} style={{ textAlign: 'center', color: '#94a3b8', padding: 18, whiteSpace: 'normal' }}>
+                            <td colSpan={totalColSpan} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 18, whiteSpace: 'normal' }}>
                               {isCardLoading
                                 ? '正在查询当前页...'
                                 : activeSearchVal
@@ -799,12 +848,12 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                           </tr>
                         ) : (
                           rows.map((row, idx) => {
-                            const pkVal = extractRowPK(row, data.pk_col) || String(idx)
-                            const isDiff = wbActionsRef.current.rowDiffersFromRoot(n.id, row, pkVal, cols)
-                            const isRowBusy = rowBusyKey === `${n.id}:${pkVal}`
+                            const pkVal = data.row_keys?.[idx] ?? ''
+                            const isDiff = pkVal !== '' && wbActionsRef.current.rowDiffersFromRoot(n.id, row, pkVal, cols)
+                            const isRowBusy = rowBusyKey === `${data.table}:${n.id}:${pkVal}`
                             const rowOwner = data.row_owners?.[pkVal] || ''
                             return (
-                              <tr key={pkVal} className={isDiff ? 'row-diff-highlight' : ''}>
+                              <tr key={pkVal || `preview-${idx}`} className={isDiff ? 'row-diff-highlight' : ''}>
                                 {visibleCols.map((c) => {
                                   const rawVal = row[c]
                                   const isNull = rawVal === null || rawVal === undefined
@@ -830,7 +879,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                                         {displayNodeName(nodeNameMap, rowOwner)}
                                       </span>
                                     ) : (
-                                      <span style={{ color: '#94a3b8', fontSize: 11.5 }}>-</span>
+                                      <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>-</span>
                                     )}
                                   </td>
                                 )}
@@ -839,7 +888,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                                     <button
                                       className="btn btn-sm"
                                       title="查看完整行 JSON"
-                                      disabled={isRowBusy}
+                                      disabled={!pkVal || isRowBusy}
                                       onClick={() => wbActionsRef.current.openInspectRowModal(n, data, row, pkVal)}
                                     >
                                       <Code2 size={11} />
@@ -848,9 +897,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                                       <button
                                         className="btn btn-sm"
                                         title="在 TreeSync 边车内在线调拨该行归属节点（零修改业务表，自动撤回旧分支并同步至新分支）"
-                                        disabled={busy || isRowBusy}
+                                        disabled={!pkVal || busy || isRowBusy || loading}
                                         onClick={() =>
                                           wbActionsRef.current.setTransferTarget({
+                                            table: data.table,
                                             sourceNodeId: n.id,
                                             pkVal,
                                             currentOwner: rowOwner || n.id,
@@ -867,9 +917,9 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                                     <button
                                       className="btn btn-sm"
                                       title="在侧边抽屉中编辑此行"
-                                      disabled={isRowBusy}
+                                      disabled={!pkVal || isRowBusy || loading}
                                       onClick={() =>
-                                        wbActionsRef.current.openEditRowDrawer(n.id, data.columns, row, pkVal, data.truncated_cols)
+                                        wbActionsRef.current.openEditRowDrawer(n.id, data, row, pkVal)
                                       }
                                     >
                                       <Edit3 size={11} /> 编辑
@@ -877,8 +927,8 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                                     <button
                                       className="btn btn-sm btn-danger"
                                       title="删除此行并触发同步删除"
-                                      disabled={busy || isRowBusy}
-                                      onClick={() => wbActionsRef.current.requestDelete(n.id, pkVal)}
+                                      disabled={!pkVal || busy || isRowBusy || loading}
+                                      onClick={() => wbActionsRef.current.requestDelete(n.id, data.table, pkVal)}
                                     >
                                       <Trash2 size={11} />
                                     </button>
@@ -898,16 +948,16 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         padding: '8px 14px',
-                        borderTop: '1px solid #f1f5f9',
-                        background: '#f8fafc',
+                        borderTop: '1px solid var(--border)',
+                        background: 'rgba(6, 15, 32, 0.5)',
                         fontSize: 12,
-                        color: '#475569',
+                        color: 'var(--text-secondary)',
                       }}
                     >
                       <span>
                         第 <strong>{pageNum}</strong> 页 · 每页 {data?.limit || pageSize} 行
                         {data?.next_after_pk ? (
-                          <span style={{ color: '#94a3b8', marginLeft: 8 }}>
+                          <span style={{ color: 'var(--text-muted)', marginLeft: 8 }}>
                             游标：<code className="mono">{data.next_after_pk}</code>
                           </span>
                         ) : null}
@@ -980,7 +1030,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
           <div className="card-title">
-            <Zap size={17} color="#d97706" />
+            <Zap size={17} color="var(--warning)" />
             <span>多节点实时数据工作台</span>
             {currentRule ? (
               <span className="badge badge-green">
@@ -1013,29 +1063,29 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
               onSubmit={handleApplySearch}
               style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
             >
-              <select
+              <ThemeSelect
                 className="select"
                 style={{ minWidth: 230 }}
                 value={selectedTable}
                 onChange={(e) => {
                   setSearchInput('')
                   setAppliedSearch({ mode: searchMode, value: '' })
-                  setSelectedTable(e.target.value)
+                  selectTable(e.target.value)
                 }}
               >
                 {tableSelectOptions}
-              </select>
+              </ThemeSelect>
 
-              <select
+              <ThemeSelect
                 className="select"
-                style={{ width: 152 }}
+                style={{ width: 158 }}
                 value={searchMode}
                 onChange={(e) => setSearchMode(e.target.value as SearchMode)}
                 title="大表推荐使用「按主键精查」直走主键索引；「关键字检索」将在各节点数据库服务端执行筛选"
               >
                 <option value="keyword">服务端关键字</option>
                 <option value="pk">按主键精查 (索引)</option>
-              </select>
+              </ThemeSelect>
 
               <div className="search-box" style={{ minWidth: 230 }}>
                 <Search size={14} />
@@ -1057,7 +1107,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                       background: 'transparent',
                       border: 'none',
                       cursor: 'pointer',
-                      color: '#94a3b8',
+                      color: 'var(--text-muted)',
                       padding: 0,
                       display: 'inline-flex',
                     }}
@@ -1071,9 +1121,9 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                 <Search size={13} /> 查询
               </button>
 
-              <select
+              <ThemeSelect
                 className="select"
-                style={{ width: 108 }}
+                style={{ width: 112 }}
                 value={pageSize}
                 onChange={(e) => handlePageSizeChange(Number(e.target.value))}
                 title="每节点单页加载行数（采用主键游标分页，大表不卡顿）"
@@ -1083,7 +1133,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                     {sz} 行 / 页
                   </option>
                 ))}
-              </select>
+              </ThemeSelect>
             </form>
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -1120,7 +1170,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
           {/* Node selector pills (avoid querying unneeded or offline nodes on large tables) */}
           {nodes.length > 0 && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 10 }}>
-              <span style={{ fontSize: 12, color: '#64748b' }}>显示节点 ({visibleNodeList.length}/{nodes.length})：</span>
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>显示节点 ({visibleNodeList.length}/{nodes.length})：</span>
               {nodes.map((n) => {
                 const checked = !selectedNodeIds || selectedNodeIds.includes(n.id)
                 const st = resolveNodeStatus(n)
@@ -1156,7 +1206,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
           )}
 
           {currentRule && (
-            <div style={{ fontSize: 12, color: '#475569', marginTop: 8 }}>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 8 }}>
               规则摘要：主键 <code className="mono">{currentRule.primary_key || currentTableMeta?.primary_keys?.join(',') || '自动'}</code>
               {currentRule.exclude_columns && currentRule.exclude_columns.length > 0
                 ? ` · 排除列：${currentRule.exclude_columns.join('、')}`
@@ -1167,7 +1217,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
               {' · '}
               <span>主键游标分页（走主键索引，百万级表建议切换「按主键精查」）</span>
               {' · '}
-              <span style={{ color: '#b45309' }}>浅黄高亮行表示与集团主库当前页存在差异</span>
+              <span style={{ color: 'var(--warning)' }}>琥珀高亮行表示与根节点主库当前页存在差异</span>
             </div>
           )}
         </div>
@@ -1205,9 +1255,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
         <form id="workbench-write-form" onSubmit={handleWrite}>
           <div className="field" style={{ marginBottom: 14 }}>
             <label>目标写入服务器</label>
-            <select
+            <ThemeSelect
               className="select"
               value={writeNodeId}
+              disabled={editPKColumns.length > 0}
               onChange={(e) => setWriteNodeId(e.target.value)}
             >
               {nodes.map((n) => (
@@ -1215,19 +1266,20 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                   {levelLabel(n.level)} · {n.name}（{nodeStatusLabel(resolveNodeStatus(n), true)}）
                 </option>
               ))}
-            </select>
+            </ThemeSelect>
           </div>
 
           <div className="form-grid">
-            {currentCols.map((col) => {
+            {writeCols.map((col) => {
               const isNull = !!nullCols[col]
+              const isEditKey = editPKColumns.includes(col)
               return (
                 <div className="field" key={col}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                     <label style={{ marginBottom: 0 }}>
                       {col}
                       {excludeColSet.has(col) && (
-                        <span style={{ color: '#d97706', fontWeight: 400, marginLeft: 4 }}>（本地排除列）</span>
+                        <span style={{ color: 'var(--warning)', fontWeight: 400, marginLeft: 4 }}>（本地排除列）</span>
                       )}
                     </label>
                     <label
@@ -1237,7 +1289,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                         gap: 4,
                         fontSize: 11,
                         fontWeight: 500,
-                        color: isNull ? '#2563eb' : '#64748b',
+                        color: isNull ? 'var(--cyan)' : 'var(--text-muted)',
                         cursor: 'pointer',
                         marginBottom: 0,
                       }}
@@ -1245,6 +1297,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                       <input
                         type="checkbox"
                         checked={isNull}
+                        disabled={isEditKey}
                         onChange={(e) => setNullCols((prev) => ({ ...prev, [col]: e.target.checked }))}
                       />
                       NULL
@@ -1253,6 +1306,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                   <input
                     className="input"
                     disabled={isNull}
+                    readOnly={isEditKey}
                     placeholder={isNull ? '<SQL NULL>' : ''}
                     value={isNull ? '' : (formValues[col] ?? '')}
                     onChange={(e) => {
@@ -1281,7 +1335,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
         title="在线调拨记录归属节点（零侵入业务表）"
         subtitle={
           transferTarget
-            ? `${selectedTable}[${transferTarget.pkVal}] · 当前归属：${displayNodeName(nodeNameMap, transferTarget.currentOwner)}`
+            ? `${transferTarget.table}[${transferTarget.pkVal}] · 当前归属：${displayNodeName(nodeNameMap, transferTarget.currentOwner)}`
             : undefined
         }
         width={480}
@@ -1306,11 +1360,11 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
             <div
               style={{
                 padding: '10px 12px',
-                background: '#f0f9ff',
-                border: '1px solid #bae6fd',
-                borderRadius: 6,
+                background: 'rgba(115, 231, 255, 0.09)',
+                border: '1px solid rgba(115, 231, 255, 0.25)',
+                borderRadius: 10,
                 fontSize: 12.5,
-                color: '#0369a1',
+                color: 'var(--cyan-soft)',
                 lineHeight: 1.6,
               }}
             >
@@ -1318,7 +1372,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
             </div>
             <div className="field">
               <label>选择新的归属节点 *</label>
-              <select
+              <ThemeSelect
                 className="select"
                 value={transferTarget.targetOwner}
                 onChange={(e) =>
@@ -1330,7 +1384,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                     {levelLabel(nd.level)} · {nd.name} ({nd.id})
                   </option>
                 ))}
-              </select>
+              </ThemeSelect>
             </div>
           </div>
         )}

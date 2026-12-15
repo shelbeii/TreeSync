@@ -16,10 +16,10 @@ export const TopProgressBar: React.FC<{ active: boolean }> = ({ active }) => {
 
 export const LoadingBanner: React.FC<{ text: string; subtext?: string }> = ({ text, subtext }) => (
   <div className="loading-banner" role="status" aria-live="polite">
-    <Spinner size={18} color="#2563eb" />
+    <Spinner size={18} color="var(--cyan)" />
     <div>
-      <div style={{ fontWeight: 600, color: '#1e40af', fontSize: 13 }}>{text}</div>
-      {subtext && <div style={{ fontSize: 12, color: '#475569', marginTop: 2 }}>{subtext}</div>}
+      <div style={{ fontWeight: 600, color: 'var(--cyan-soft)', fontSize: 13 }}>{text}</div>
+      {subtext && <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>{subtext}</div>}
     </div>
   </div>
 )
