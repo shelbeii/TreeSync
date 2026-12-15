@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/treesync/treesync/internal/conflict"
 	"github.com/treesync/treesync/internal/hlc"
 	"github.com/treesync/treesync/internal/rules"
 	"github.com/treesync/treesync/internal/topology"
@@ -85,6 +86,7 @@ const (
 type RawChange struct {
 	RawID          int64          `json:"raw_id"`
 	SourceEventKey string         `json:"source_event_key,omitempty"` // Optional durable coordinate key (e.g. binlog file:pos:rowIdx) for deterministic crash-safe EventIDs
+	GTIDEventKey   bool           `json:"-"`                          // MySQL binlog identity is independent of physical source coordinates
 	TableName      string         `json:"table_name"`
 	Op             string         `json:"op"` // INSERT, UPDATE, DELETE
 	PKValue        string         `json:"pk_value"`
@@ -124,9 +126,21 @@ type SyncEvent struct {
 const (
 	GapKindBinlogPurged      = "BINLOG_PURGED"
 	GapKindOutboxForcePruned = "OUTBOX_FORCE_PRUNED"
+	GapKindOutboxReplay      = "OUTBOX_REPLAY_GAP"
 	GapStatusOpen            = "OPEN"
 	GapStatusResolved        = "RESOLVED"
 )
+
+// OutboxReplayGap is returned when a peer requests previously acknowledged
+// history that can no longer be replayed from the source.
+type OutboxReplayGap struct {
+	SourceNodeID     string `json:"source_node_id"`
+	SourceEpoch      string `json:"source_epoch"`
+	RequestedSeq     int64  `json:"requested_seq"`
+	AcknowledgedSeq  int64  `json:"acknowledged_seq"`
+	PrunedThroughSeq int64  `json:"pruned_through_seq"`
+	UnverifiedRange  bool   `json:"unverified_range,omitempty"`
+}
 
 // HistoryGapRecord durably captures an unrecoverable log/outbox truncation window so operators
 // can see exact affected coordinates and rebuild/reconcile before marking the link caught up.
@@ -269,15 +283,36 @@ type PushResponse struct {
 	Error             string `json:"error,omitempty"`
 }
 
+// SnapshotBoundary identifies the open database read view and the source outbox
+// position visible within it. The position is informational, never an ACK.
+type SnapshotBoundary struct {
+	ID            string `json:"id"`
+	SourceNodeID  string `json:"source_node_id"`
+	TargetNodeID  string `json:"target_node_id"`
+	NodeEpoch     string `json:"node_epoch"`
+	ConfigVersion int64  `json:"config_version"`
+	ConfigDigest  string `json:"config_digest"`
+	OutboxSeq     int64  `json:"outbox_seq"`
+}
+
+type SnapshotRowVersion struct {
+	HLC         hlc.Timestamp                `json:"hlc"`
+	OriginNode  string                       `json:"origin_node"`
+	OriginLevel int                          `json:"origin_level"`
+	ColStamps   map[string]conflict.ColStamp `json:"col_stamps,omitempty"`
+}
+
 // SnapshotPage is returned by GET /api/v1/sync/snapshot.
 type SnapshotPage struct {
-	TableName   string            `json:"table_name"`
-	PKColumn    string            `json:"pk_column"`
-	Rows        []map[string]any  `json:"rows"`
-	RowOwners   map[string]string `json:"row_owners,omitempty"` // Optional sidecar/resolved pk -> owner_node_id for SUBTREE_ROUTED tables
-	NextPK      string            `json:"next_pk"`
-	HasMore     bool              `json:"has_more"`
-	SnapshotHLC hlc.Timestamp     `json:"snapshot_hlc,omitempty"`
+	TableName   string                        `json:"table_name"`
+	PKColumn    string                        `json:"pk_column"`
+	Rows        []map[string]any              `json:"rows"`
+	RowOwners   map[string]string             `json:"row_owners,omitempty"` // Optional sidecar/resolved pk -> owner_node_id for SUBTREE_ROUTED tables
+	NextPK      string                        `json:"next_pk"`
+	HasMore     bool                          `json:"has_more"`
+	SnapshotHLC hlc.Timestamp                 `json:"snapshot_hlc,omitempty"`
+	Boundary    *SnapshotBoundary             `json:"boundary,omitempty"`
+	RowVersions map[string]SnapshotRowVersion `json:"row_versions,omitempty"`
 }
 
 // AuditBucket holds a deterministic Merkle-style bucket digest for a subset of rows.
@@ -291,19 +326,29 @@ type AuditBucket struct {
 
 // AuditReport summarizes consistency verification between a source (e.g. Group) and target node.
 type AuditReport struct {
-	SourceNodeID    string         `json:"source_node_id"`
-	TargetNodeID    string         `json:"target_node_id"`
-	TableName       string         `json:"table_name"`
-	CheckedAt       time.Time      `json:"checked_at"`
-	HashVersion     int            `json:"hash_version,omitempty"`
-	Consistent      bool           `json:"consistent"`
-	SourceRowCount  int            `json:"source_row_count"`
-	TargetRowCount  int            `json:"target_row_count"`
-	MatchedCount    int            `json:"matched_count"`
-	MissingOnTarget []AuditRowDiff `json:"missing_on_target"`
-	ExtraOnTarget   []AuditRowDiff `json:"extra_on_target"`
-	MismatchedRows  []AuditRowDiff `json:"mismatched_rows"`
-	Buckets         []AuditBucket  `json:"buckets"`
+	SourceNodeID     string                 `json:"source_node_id"`
+	TargetNodeID     string                 `json:"target_node_id"`
+	TableName        string                 `json:"table_name"`
+	CheckedAt        time.Time              `json:"checked_at"`
+	HashVersion      int                    `json:"hash_version,omitempty"`
+	Consistent       bool                   `json:"consistent"`
+	SourceRowCount   int                    `json:"source_row_count"`
+	TargetRowCount   int                    `json:"target_row_count"`
+	MatchedCount     int                    `json:"matched_count"`
+	MissingOnTarget  []AuditRowDiff         `json:"missing_on_target"`
+	ExtraOnTarget    []AuditRowDiff         `json:"extra_on_target"`
+	MismatchedRows   []AuditRowDiff         `json:"mismatched_rows"`
+	Buckets          []AuditBucket          `json:"buckets"`
+	DifferenceCounts *AuditDifferenceCounts `json:"difference_counts,omitempty"`
+	DetailID         string                 `json:"detail_id,omitempty"`
+	DetailsTruncated bool                   `json:"details_truncated,omitempty"`
+}
+
+// AuditDifferenceCounts holds totals independently of the returned detail page.
+type AuditDifferenceCounts struct {
+	Missing  int `json:"missing"`
+	Mismatch int `json:"mismatch"`
+	Extra    int `json:"extra"`
 }
 
 // AuditRowDiff describes a single row inconsistency found during Merkle reconciliation.
@@ -315,58 +360,73 @@ type AuditRowDiff struct {
 	TargetRow  map[string]any `json:"target_row,omitempty"`
 }
 
-// Node runtime status constants distinguish manual pause from real network unreachability.
+// Node runtime status constants distinguish manual pause, real network unreachability,
+// and asymmetric network-policy restrictions from the current console's probe perspective.
 const (
-	NodeStatusOnline      = "online"
-	NodeStatusPaused      = "paused"
-	NodeStatusUnreachable = "unreachable"
+	NodeStatusOnline           = "online"
+	NodeStatusPaused           = "paused"
+	NodeStatusUnreachable      = "unreachable"
+	NodeStatusPolicyRestricted = "policy_restricted"
 )
+
+// CaptureStatus reports whether the configured capture path can supply changes.
+type CaptureStatus struct {
+	Ready bool   `json:"ready"`
+	State string `json:"state"`
+	Code  string `json:"code,omitempty"`
+}
 
 // NodeRuntimeStats captures live metrics for a running TreeSync node.
 type NodeRuntimeStats struct {
-	NodeID            string     `json:"node_id"`
-	Name              string     `json:"name"`
-	Role              string     `json:"role"`
-	Level             int        `json:"level"`
-	ParentID          string     `json:"parent_id"`
-	Path              string     `json:"path"`
-	Endpoint          string     `json:"endpoint"`
-	Driver            string     `json:"driver"`
-	CaptureMode       string     `json:"capture_mode"`
-	TransportMode     string     `json:"transport_mode"`
-	Online            bool       `json:"online"`
-	ConfiguredOnline  bool       `json:"configured_online"`
-	Reachable         bool       `json:"reachable"`
-	Status            string     `json:"status,omitempty"`
-	ProbeError        string     `json:"probe_error,omitempty"`
-	FailoverActive    bool       `json:"failover_active"`
-	FailoverVia       string     `json:"failover_via,omitempty"`
-	ConfigVersion     int64      `json:"config_version"`
-	ConfigDigest      string     `json:"config_digest,omitempty"`
-	ConfigActivatedAt *time.Time `json:"config_activated_at,omitempty"`
-	OutboxSeq         int64      `json:"outbox_seq"`
-	AppliedCount      int64      `json:"applied_count"`
-	PendingConflicts  int64      `json:"pending_conflicts"`
-	PendingDLQ        int64      `json:"pending_dlq"`
-	OpenHistoryGaps   int        `json:"open_history_gaps,omitempty"`
-	AvgLatencyMS      int64      `json:"avg_latency_ms"`
-	LatencySamples    int64      `json:"latency_samples,omitempty"`
-	ProbeRTTMS        int64      `json:"probe_rtt_ms,omitempty"`
-	LastSyncAt        time.Time  `json:"last_sync_at"`
-	HLC               string     `json:"hlc"`
-	UnreachablePeers  []string   `json:"unreachable_peers,omitempty"`
-	LeaderActive      bool       `json:"leader_active,omitempty"`
+	NodeID            string         `json:"node_id"`
+	Name              string         `json:"name"`
+	Role              string         `json:"role"`
+	Level             int            `json:"level"`
+	ParentID          string         `json:"parent_id"`
+	Path              string         `json:"path"`
+	Endpoint          string         `json:"endpoint"`
+	Driver            string         `json:"driver"`
+	CaptureMode       string         `json:"capture_mode"`
+	Capture           *CaptureStatus `json:"capture,omitempty"`
+	TransportMode     string         `json:"transport_mode"`
+	Online            bool           `json:"online"`
+	ConfiguredOnline  bool           `json:"configured_online"`
+	Reachable         bool           `json:"reachable"`
+	Status            string         `json:"status,omitempty"`
+	ProbeError        string         `json:"probe_error,omitempty"`
+	FailoverActive    bool           `json:"failover_active"`
+	FailoverVia       string         `json:"failover_via,omitempty"`
+	ConfigVersion     int64          `json:"config_version"`
+	ConfigDigest      string         `json:"config_digest,omitempty"`
+	ConfigActivatedAt *time.Time     `json:"config_activated_at,omitempty"`
+	OutboxSeq         int64          `json:"outbox_seq"`
+	AppliedCount      int64          `json:"applied_count"`
+	PendingConflicts  int64          `json:"pending_conflicts"`
+	PendingDLQ        int64          `json:"pending_dlq"`
+	OpenHistoryGaps   int            `json:"open_history_gaps,omitempty"`
+	AvgLatencyMS      int64          `json:"avg_latency_ms"`
+	LatencySamples    int64          `json:"latency_samples,omitempty"`
+	ProbeRTTMS        int64          `json:"probe_rtt_ms,omitempty"`
+	LastSyncAt        time.Time      `json:"last_sync_at"`
+	HLC               string         `json:"hlc"`
+	UnreachablePeers             []string `json:"unreachable_peers,omitempty"`
+	LeaderActive                 bool     `json:"leader_active,omitempty"`
+	SchemaExtraColsDroppedTotal  int64    `json:"schema_extra_cols_dropped_total,omitempty"`
+	RawCapturePausedNoRules      bool     `json:"raw_capture_paused_no_rules,omitempty"`
+	RawCaptureUnmatchedDiscarded int64    `json:"raw_capture_unmatched_discarded,omitempty"`
 }
 
-// SchemaDiscoveryReport summarizes local tables and columns discovered or broadcast during a schema scan.
+// SchemaDiscoveryReport summarizes local tables and columns discovered, evolved, or healed during a schema scan.
 type SchemaDiscoveryReport struct {
-	NodeID             string              `json:"node_id"`
-	DiscoveredTables   []string            `json:"discovered_tables,omitempty"`
-	AddedColumns       map[string][]string `json:"added_columns,omitempty"`
-	DDLEventsEmitted   int                 `json:"ddl_events_emitted"`
-	SkippedNoPKTables  []string            `json:"skipped_no_pk_tables,omitempty"`
-	AutoIncWarnTables  []string            `json:"auto_inc_warn_tables,omitempty"`
-	ActiveSyncedTables []string            `json:"active_synced_tables"`
+	NodeID              string              `json:"node_id"`
+	DiscoveredTables    []string            `json:"discovered_tables,omitempty"`
+	AddedColumns        map[string][]string `json:"added_columns,omitempty"`
+	ModifiedColumns     map[string][]string `json:"modified_columns,omitempty"`
+	HealedTriggerTables []string            `json:"healed_trigger_tables,omitempty"`
+	DDLEventsEmitted    int                 `json:"ddl_events_emitted"`
+	SkippedNoPKTables   []string            `json:"skipped_no_pk_tables,omitempty"`
+	AutoIncWarnTables   []string            `json:"auto_inc_warn_tables,omitempty"`
+	ActiveSyncedTables  []string            `json:"active_synced_tables"`
 }
 
 // ColumnCompatibilityIssue describes a per-column precision, scale, length, width, or type narrowing/mismatch
@@ -474,6 +534,7 @@ type RepairBreakdown struct {
 	TargetNodeID            string              `json:"target_node_id,omitempty"`
 	VerifiedCount           int                 `json:"verified_count"`
 	Rows                    []RepairRowOutcome  `json:"rows,omitempty"`
+	RowsTruncated           bool                `json:"rows_truncated,omitempty"`
 	RepairID                string              `json:"repair_id,omitempty"`
 	RepairMode              ReconcileRepairMode `json:"repair_mode"`
 	PlannedCount            int                 `json:"planned_count"`

@@ -221,16 +221,14 @@ func TestRepairRealCountsIdempotencyAndVerifyFailure(t *testing.T) {
 	}
 	defer bAgent.Stop()
 
-	// Wrap Branch's real HTTP server in a fault-injecting reverse proxy so we can force the post-repair
-	// CompareNodes (/audit/buckets) to fail AFTER repair writes already committed!
+	// Inject an audit failure only after the repair is visible in the target database.
 	bURL, err := url.Parse(bAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	revProxy := httputil.NewSingleHostReverseProxy(bURL)
-	var failAuditAfter atomic.Int32
+	var failPostRepairAudit atomic.Bool
 	var losePushReply atomic.Bool
-	var auditCalls atomic.Int32
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/push") && losePushReply.Load() {
 			reply := httptest.NewRecorder()
@@ -238,10 +236,13 @@ func TestRepairRealCountsIdempotencyAndVerifyFailure(t *testing.T) {
 			http.Error(w, "lost response after target commit", http.StatusGatewayTimeout)
 			return
 		}
-		if strings.HasSuffix(r.URL.Path, "/audit/buckets") {
-			c := auditCalls.Add(1)
-			limit := failAuditAfter.Load()
-			if limit > 0 && c > limit {
+		if failPostRepairAudit.Load() && strings.HasPrefix(r.URL.Path, "/api/v1/sync/audit/") {
+			row, err := bDB.GetRowByPK(r.Context(), "biz_orders", "id", "R1")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if row != nil && row["status"] == "PAID" {
 				http.Error(w, "injected post-repair verify timeout", http.StatusGatewayTimeout)
 				return
 			}
@@ -273,10 +274,8 @@ func TestRepairRealCountsIdempotencyAndVerifyFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Fail post-repair verification (CompareNodes uses 2 audit calls: Phase 1 buckets + Phase 2 divergent rows;
-	//    let initial compare succeed on calls 1..2, then fail post-repair verify starting at call 3!)
-	auditCalls.Store(0)
-	failAuditAfter.Store(2)
+	// 1. Allow the initial comparison, then fail verification after the target commit.
+	failPostRepairAudit.Store(true)
 
 	_, bd, err := gAgent.RepairNodesWithID(ctx, "biz_orders", srcNode, tgtNode, model.RepairModeSourceWins, "rep-job-001")
 	if err != nil {
@@ -288,8 +287,8 @@ func TestRepairRealCountsIdempotencyAndVerifyFailure(t *testing.T) {
 	if bd.PlannedCount != 2 || bd.AppliedCount != 2 || bd.TotalRepaired != 2 {
 		t.Fatalf("expected planned=2 applied=2, got %+v", bd)
 	}
-	if bd.Verified || bd.VerifyStatus != "VERIFY_FAILED" || bd.VerifyError == "" {
-		t.Fatalf("expected VERIFY_FAILED with verify_error, got verified=%v status=%q err=%q", bd.Verified, bd.VerifyStatus, bd.VerifyError)
+	if bd.Verified || bd.VerifyStatus != "VERIFY_FAILED" || !strings.Contains(bd.VerifyError, "injected post-repair verify timeout") {
+		t.Fatalf("expected the injected post-repair verification failure, got verified=%v status=%q err=%q", bd.Verified, bd.VerifyStatus, bd.VerifyError)
 	}
 	// Verify rows were genuinely written on Branch!
 	if r1, _ := bDB.GetRowByPK(ctx, "biz_orders", "id", "R1"); r1 == nil || r1["status"] != "PAID" {
@@ -297,7 +296,7 @@ func TestRepairRealCountsIdempotencyAndVerifyFailure(t *testing.T) {
 	}
 
 	// 2. Preserve the original task counts and leave later business edits intact.
-	failAuditAfter.Store(0)
+	failPostRepairAudit.Store(false)
 	if err := bDB.DirectUpsertRow(ctx, "biz_orders", "id", map[string]any{"id": "R1", "status": "TEMP_LOCAL_EDIT"}); err != nil {
 		t.Fatal(err)
 	}

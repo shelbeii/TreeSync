@@ -23,6 +23,10 @@ type reviewSlowBusinessWrite struct {
 	resume  chan struct{}
 }
 
+func (d reviewSlowBusinessWrite) AdminRequests() storage.AdminRequestStore {
+	return storage.NewAdminRequestStore(d.DBAdapter)
+}
+
 func (d reviewSlowBusinessWrite) DirectUpsertRow(ctx context.Context, table, pk string, row map[string]any) error {
 	close(d.started)
 	select {

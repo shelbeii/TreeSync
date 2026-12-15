@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/treesync/treesync/internal/conflict"
 	"github.com/treesync/treesync/internal/hlc"
 	"github.com/treesync/treesync/internal/model"
@@ -22,6 +23,7 @@ const (
 var (
 	_ BatchCapableAdapter   = (*PostgresAdapter)(nil)
 	_ BatchRowLookupAdapter = (*PostgresAdapter)(nil)
+	_ SnapshotBatchAdapter  = (*PostgresAdapter)(nil)
 )
 
 func (a *PostgresAdapter) BatchGetRowsByPK(ctx context.Context, tableName, pkCol string, pkVals []string) (map[string]map[string]any, error) {
@@ -233,11 +235,14 @@ func (a *PostgresAdapter) commitLocalCaptureBatchTxOnce(ctx context.Context, ite
 	metas := make([]*conflict.RowMeta, 0, len(items))
 	outboxEvts := make([]*model.SyncEvent, 0, len(items))
 	originApplied := make([]model.SyncEvent, 0, len(items))
+	var clockFloor hlc.Timestamp
 	for _, it := range items {
+		clockFloor = rowMetaClock(clockFloor, it.RowMeta)
 		if it.RowMeta != nil {
 			metas = append(metas, it.RowMeta)
 		}
 		if it.Event != nil {
+			clockFloor = latestClock(clockFloor, it.Event.HLC)
 			it.Event.SeqID = 0
 			outboxEvts = append(outboxEvts, it.Event)
 			if it.MarkOrigin {
@@ -281,6 +286,9 @@ func (a *PostgresAdapter) commitLocalCaptureBatchTxOnce(ctx context.Context, ite
 			return 0, err
 		}
 	}
+	if err := persistClockFloor(ctx, tx, a.sysTable("_sync_config_store"), "postgres", clockFloor); err != nil {
+		return 0, err
+	}
 	if err := commitLeaderWrite(ctx, tx, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
 		return 0, err
 	}
@@ -290,6 +298,26 @@ func (a *PostgresAdapter) commitLocalCaptureBatchTxOnce(ctx context.Context, ite
 }
 
 func (a *PostgresAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApplyItem) (BatchApplyResult, error) {
+	return a.applyRemoteBatchTx(ctx, items, pgSnapshotNone)
+}
+
+func (a *PostgresAdapter) ApplyInsertOnlySnapshotTx(ctx context.Context, items []BatchApplyItem) (BatchApplyResult, error) {
+	for _, it := range items {
+		if it.Event.TableName != items[0].Event.TableName || it.Event.PKColumn != items[0].Event.PKColumn ||
+			it.Event.Op != model.OpRepairUpsert || !it.Event.ExpectedAbsent || it.Action != string(conflict.ActionApplyRemote) {
+			return BatchApplyResult{}, fmt.Errorf("insert-only snapshot batch requires one table and one primary key definition")
+		}
+	}
+	if len(items) != 0 && a.serverInfo.Major >= 12 {
+		res, err := a.applyRemoteBatchTx(ctx, items, pgSnapshotPrimaryKey)
+		if !pgSnapshotNeedsGuardedWrite(err) {
+			return res, err
+		}
+	}
+	return a.applyRemoteBatchTx(ctx, items, pgSnapshotGuarded)
+}
+
+func (a *PostgresAdapter) applyRemoteBatchTx(ctx context.Context, items []BatchApplyItem, mode pgSnapshotMode) (BatchApplyResult, error) {
 	if len(items) == 0 {
 		return BatchApplyResult{}, nil
 	}
@@ -306,13 +334,14 @@ func (a *PostgresAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchA
 	var res BatchApplyResult
 	err := RetryTransient(ctx, 4, func() error {
 		var txErr error
-		res, txErr = a.applyRemoteBatchTxOnce(ctx, items)
+		res, txErr = a.applyRemoteBatchTxOnce(ctx, items, mode)
 		return txErr
 	})
 	return res, err
 }
 
-func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []BatchApplyItem) (BatchApplyResult, error) {
+func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []BatchApplyItem, mode pgSnapshotMode) (BatchApplyResult, error) {
+	snapshot := mode != pgSnapshotNone
 	// Pre-fetch ALL column data types and PK types BEFORE BeginTx so open transactions NEVER request a 2nd pool connection
 	// (eliminates 100% hard connection-pool self-deadlock when the 30s colTypeCache expires under saturation!).
 	colSetByTable := make(map[string]map[string]struct{})
@@ -321,7 +350,7 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 		if it.Action != string(conflict.ActionApplyRemote) && it.Action != string(conflict.ActionApplyMerged) {
 			continue
 		}
-		if it.CheckTarget != nil {
+		if snapshot || it.CheckTarget != nil {
 			if _, ok := pkTypesByTable[it.Event.TableName]; !ok {
 				pkTypesByTable[it.Event.TableName] = a.cachedPKColTypes(ctx, it.Event.TableName)
 			}
@@ -363,19 +392,26 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 		}
 	}()
 
-	// PostgreSQL row locks do not cover a missing key. Block inserts into guarded tables
-	// until an absence check and the corresponding insert have both committed.
-	var absenceTables []string
-	for _, it := range items {
-		if it.CheckTarget != nil && it.Event.ExpectedAbsent {
-			absenceTables = append(absenceTables, a.bizTable(it.Event.TableName))
+	var primaryKey pgSnapshotKey
+	if mode == pgSnapshotPrimaryKey {
+		primaryKey, err = a.pgSnapshotInsertKey(ctx, tx, items[0].Event)
+		if err != nil {
+			return BatchApplyResult{}, err
 		}
-	}
-	sort.Strings(absenceTables)
-	for i, table := range absenceTables {
-		if i == 0 || table != absenceTables[i-1] {
-			if _, err := tx.ExecContext(ctx, "LOCK TABLE "+table+" IN SHARE ROW EXCLUSIVE MODE"); err != nil {
-				return BatchApplyResult{}, err
+	} else {
+		// PostgreSQL row locks do not cover a missing key. Guard the absence check and insert together.
+		var absenceTables []string
+		for _, it := range items {
+			if snapshot || (it.CheckTarget != nil && it.Event.ExpectedAbsent) {
+				absenceTables = append(absenceTables, a.bizTable(it.Event.TableName))
+			}
+		}
+		sort.Strings(absenceTables)
+		for i, table := range absenceTables {
+			if i == 0 || table != absenceTables[i-1] {
+				if _, err := tx.ExecContext(ctx, "LOCK TABLE "+table+" IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+					return BatchApplyResult{}, err
+				}
 			}
 		}
 	}
@@ -388,6 +424,15 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 	if err != nil {
 		return BatchApplyResult{}, err
 	}
+	var existingSnapshotRows map[string]bool
+	if snapshot {
+		event := items[0].Event
+		pkCols, _ := ParsePrimaryKeys(event.PKColumn)
+		existingSnapshotRows, err = a.pgTxCheckSnapshotRows(ctx, tx, items, appliedSet, pkCols, pkTypesByTable[event.TableName])
+		if err != nil {
+			return BatchApplyResult{}, err
+		}
+	}
 
 	var res BatchApplyResult
 	pending := make([]BatchApplyItem, 0, len(items))
@@ -398,12 +443,20 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 			continue
 		}
 		seenInBatch[it.Event.EventID] = true
-		if it.CheckTarget != nil {
+		if snapshot {
+			if existingSnapshotRows[it.Event.EventID] {
+				res.ConcurrentSkipped++
+				continue
+			}
+		} else if it.CheckTarget != nil {
 			pkCols, _ := ParsePrimaryKeys(it.Event.PKColumn)
 			where, args, err := pgPKWhereWithTypes(pkCols, it.Event.PKValue, pkTypesByTable[it.Event.TableName])
 			if err != nil {
 				return BatchApplyResult{}, err
 			}
+			// SELECT * changes its result type after live DDL. Describe the
+			// current row without reusing a prepared result shape from an older schema.
+			args = append([]any{pgx.QueryExecModeDescribeExec}, args...)
 			matches, err := checkTargetInTx(ctx, tx, it, "SELECT * FROM "+a.bizTable(it.Event.TableName)+" WHERE "+where+" FOR UPDATE", args)
 			if err != nil {
 				return BatchApplyResult{}, err
@@ -411,6 +464,19 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 			if !matches {
 				res.ConcurrentSkipped++
 				continue
+			}
+		}
+		if it.PendingConflict != nil {
+			claimed, queued, err := queueManualConflictTx(ctx, tx, "postgres", a.sysTable("_sync_applied_events"), a.sysTable("_sync_conflicts"), it)
+			if err != nil {
+				return BatchApplyResult{}, err
+			}
+			if !claimed {
+				res.SkippedIdemp++
+				continue
+			}
+			if queued {
+				res.ConflictsQueued++
 			}
 		}
 		pending = append(pending, it)
@@ -427,7 +493,15 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 	}
 
 	// 3. Coalesced Multi-Row business DML (splitting chunks on duplicate PK to avoid PG SQLSTATE 21000!)
-	if err := a.pgExecCoalescedBusinessDML(ctx, tx, pending, colTypesByTable, pkTypesByTable); err != nil {
+	if mode == pgSnapshotPrimaryKey {
+		var inserted []BatchApplyItem
+		inserted, err = a.pgInsertSnapshotRows(ctx, tx, pending, primaryKey, colTypesByTable[items[0].Event.TableName])
+		if err != nil {
+			return BatchApplyResult{}, err
+		}
+		res.ConcurrentSkipped += len(pending) - len(inserted)
+		pending = inserted
+	} else if err := a.pgExecCoalescedBusinessDML(ctx, tx, pending, colTypesByTable, pkTypesByTable); err != nil {
 		return BatchApplyResult{}, err
 	}
 
@@ -437,13 +511,22 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 	metas := make([]*conflict.RowMeta, 0, len(pending))
 	relayEvts := make([]*model.SyncEvent, 0, len(pending))
 
+	var clockFloor hlc.Timestamp
 	for _, it := range pending {
+		clockFloor = rowMetaClock(latestClock(clockFloor, it.Event.HLC), it.NewMeta)
 		status := it.ApplyStatus
 		if status == "" {
 			status = it.Action
 		}
-		appliedEvts = append(appliedEvts, it.Event)
-		appliedStatuses = append(appliedStatuses, status)
+		if it.PendingConflict == nil {
+			appliedEvts = append(appliedEvts, it.Event)
+			appliedStatuses = append(appliedStatuses, status)
+		}
+		if it.ResolveConflictID != "" {
+			if err := resolveManualConflictTx(ctx, tx, "postgres", a.sysTable("_sync_conflicts"), it); err != nil {
+				return BatchApplyResult{}, err
+			}
+		}
 		if it.NewMeta != nil {
 			metas = append(metas, it.NewMeta)
 		}
@@ -468,12 +551,56 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 	}
 	res.Relayed = len(relayEvts)
 
+	if err := persistClockFloor(ctx, tx, a.sysTable("_sync_config_store"), "postgres", clockFloor); err != nil {
+		return BatchApplyResult{}, err
+	}
 	if err := commitLeaderWrite(ctx, tx, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
 		return BatchApplyResult{}, err
 	}
 	tx = nil
 	applyCommittedSeqIDs(assignedSeqs)
 	return res, nil
+}
+
+// pgTxCheckSnapshotRows skips rows visible before the insert under the current transaction.
+// Each predicate uses the same native key coercion and SQL equality as a single-row check.
+func (a *PostgresAdapter) pgTxCheckSnapshotRows(ctx context.Context, tx *sql.Tx, items []BatchApplyItem, applied map[string]bool, pkCols []string, pkTypes map[string]LogicalType) (map[string]bool, error) {
+	existing := make(map[string]bool, len(items))
+	var events []model.SyncEvent
+	for _, item := range items {
+		event := item.Event
+		if _, seen := existing[event.EventID]; !seen && !applied[event.EventID] {
+			existing[event.EventID] = false
+			events = append(events, event)
+		}
+	}
+	table := a.bizTable(items[0].Event.TableName)
+	chunkSize := max(1, min(100, pgMaxMultiRowParams/len(pkCols)))
+	for start := 0; start < len(events); start += chunkSize {
+		chunk := events[start:min(start+chunkSize, len(events))]
+		checks := make([]string, len(chunk))
+		// Resolve parameter types again after DDL, as in the single-row condition check.
+		args := make([]any, 1, 1+len(chunk)*len(pkCols))
+		args[0] = pgx.QueryExecModeDescribeExec
+		present := make([]bool, len(chunk))
+		dest := make([]any, len(chunk))
+		for i, event := range chunk {
+			predicate, values, err := pgPKWhereWithTypesFrom(pkCols, event.PKValue, pkTypes, len(args))
+			if err != nil {
+				return nil, err
+			}
+			checks[i] = "EXISTS (SELECT 1 FROM " + table + " WHERE " + predicate + ")"
+			args = append(args, values...)
+			dest[i] = &present[i]
+		}
+		if err := tx.QueryRowContext(ctx, "SELECT "+strings.Join(checks, ", "), args...).Scan(dest...); err != nil {
+			return nil, err
+		}
+		for i, event := range chunk {
+			existing[event.EventID] = present[i]
+		}
+	}
+	return existing, nil
 }
 
 func (a *PostgresAdapter) pgTxCheckApplied(ctx context.Context, tx *sql.Tx, eventIDs []string) (map[string]bool, error) {
@@ -698,15 +825,28 @@ func (a *PostgresAdapter) pgExecMultiRowUpsert(ctx context.Context, exec sqlExec
 	}
 	conflictTarget := strings.Join(quotedPKs, ", ")
 
-	quotedCols := make([]string, len(cols))
 	updates := make([]string, 0, len(cols))
-	for i, c := range cols {
-		quotedCols[i] = fmt.Sprintf(`"%s"`, c)
+	for _, c := range cols {
 		if !pkSet[c] {
 			updates = append(updates, fmt.Sprintf(`"%s" = EXCLUDED."%s"`, c, c))
 		}
 	}
 
+	prefix, args := pgBuildMultiRowInsert(a.bizTable(tableName), cols, rows, typeMap)
+	if len(updates) > 0 {
+		prefix += " ON CONFLICT (" + conflictTarget + ") DO UPDATE SET " + strings.Join(updates, ", ")
+	} else {
+		prefix += " ON CONFLICT (" + conflictTarget + ") DO NOTHING"
+	}
+	_, err = exec.ExecContext(ctx, prefix, args...)
+	return err
+}
+
+func pgBuildMultiRowInsert(table string, cols []string, rows []map[string]any, typeMap map[string]string) (string, []any) {
+	quotedCols := make([]string, len(cols))
+	for i, col := range cols {
+		quotedCols[i] = `"` + col + `"`
+	}
 	tuples := make([]string, len(rows))
 	args := make([]any, 0, len(rows)*len(cols))
 	paramIdx := 1
@@ -720,17 +860,7 @@ func (a *PostgresAdapter) pgExecMultiRowUpsert(ctx context.Context, exec sqlExec
 		tuples[i] = "(" + strings.Join(ph, ", ") + ")"
 	}
 
-	tbl := a.bizTable(tableName)
-	var q string
-	if len(updates) > 0 {
-		q = fmt.Sprintf(`INSERT INTO %s (%s) VALUES %s ON CONFLICT (%s) DO UPDATE SET %s`,
-			tbl, strings.Join(quotedCols, ", "), strings.Join(tuples, ", "), conflictTarget, strings.Join(updates, ", "))
-	} else {
-		q = fmt.Sprintf(`INSERT INTO %s (%s) VALUES %s ON CONFLICT (%s) DO NOTHING`,
-			tbl, strings.Join(quotedCols, ", "), strings.Join(tuples, ", "), conflictTarget)
-	}
-	_, err = exec.ExecContext(ctx, q, args...)
-	return err
+	return fmt.Sprintf(`INSERT INTO %s (%s) VALUES %s`, table, strings.Join(quotedCols, ", "), strings.Join(tuples, ", ")), args
 }
 
 func (a *PostgresAdapter) pgExecBatchInsertApplied(ctx context.Context, tx *sql.Tx, evts []model.SyncEvent, statuses []string, fixedStatus string) error {

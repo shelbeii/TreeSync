@@ -30,17 +30,25 @@ type leaseRecord struct {
 //   - On sudden process crash (kill -9), the standby takes over automatically once TTL expires (default 15s).
 type LeaseGuard struct {
 	db       storage.DBAdapter
+	business storage.DBAdapter
+	source   string // pinned under mu, independent of the current lease pool
 	nodeID   string
 	holderID string
 	key      string
-	bootRef  time.Time        // Monotonic clock anchor for local lease self-fencing even across NTP jumps
+	bootRef  time.Time // Monotonic clock anchor for local lease self-fencing even across NTP jumps
 	ttlNano  atomic.Int64
 	nowFn    func() time.Time // Optional clock override for deterministic unit tests; nil in production -> DB server UTC clock!
 
-	mu                   sync.Mutex
-	isLeader             atomic.Bool
-	fencingTerm          atomic.Int64
-	leaseValidOffsetNano atomic.Int64 // Monotonic offset from bootRef after which local lease is strictly expired
+	mu          sync.Mutex
+	grant       atomic.Pointer[leaseGrant]
+	fencingTerm atomic.Int64
+}
+
+type leaseGrant struct {
+	db     storage.DBAdapter
+	source string
+	term   int64
+	until  atomic.Int64
 }
 
 // NewLeaseGuard creates a DB-backed Active-Standby LeaseGuard.
@@ -53,6 +61,7 @@ func NewLeaseGuard(db storage.DBAdapter, nodeID, holderID string, ttl time.Durat
 	}
 	g := &LeaseGuard{
 		db:       db,
+		business: db,
 		nodeID:   nodeID,
 		holderID: holderID,
 		key:      "leader_lease_" + nodeID,
@@ -84,6 +93,7 @@ func (g *LeaseGuard) SetDB(db storage.DBAdapter) {
 		return
 	}
 	g.mu.Lock()
+	g.grant.Store(nil)
 	g.db = db
 	g.mu.Unlock()
 }
@@ -91,16 +101,48 @@ func (g *LeaseGuard) SetDB(db storage.DBAdapter) {
 // IsLeader reports whether this instance currently holds an unexpired leader lease.
 // In production mode (nowFn == nil), enforces monotonic local self-fencing if a GC/IO pause exceeds lease TTL.
 func (g *LeaseGuard) IsLeader() bool {
-	if !g.isLeader.Load() {
-		return false
+	return g.activeGrant() != nil
+}
+
+func (g *LeaseGuard) activeGrant() *leaseGrant {
+	grant := g.grant.Load()
+	if grant == nil {
+		return nil
 	}
 	if g.nowFn == nil {
-		if validOff := g.leaseValidOffsetNano.Load(); validOff > 0 && int64(time.Since(g.bootRef)) >= validOff {
-			g.isLeader.Store(false)
-			return false
+		if int64(time.Since(g.bootRef)) >= grant.until.Load() {
+			return nil
 		}
 	}
-	return true
+	return grant
+}
+
+func (g *LeaseGuard) publishGrant(term int64, until time.Duration) {
+	grant := g.grant.Load()
+	if grant == nil || grant.term != term {
+		grant = &leaseGrant{db: g.db, source: g.source, term: term}
+	}
+	grant.until.Store(int64(until))
+	g.fencingTerm.Store(term)
+	g.grant.Store(grant)
+}
+
+func (g *LeaseGuard) leaseContext(ctx context.Context) (context.Context, error) {
+	business, ok := g.business.(*storage.MySQLAdapter)
+	if !ok {
+		return ctx, nil
+	}
+	if err := business.CheckHALeasePool(g.db); err != nil {
+		return ctx, err
+	}
+	if g.source == "" {
+		source, err := business.ResolveHASource(ctx)
+		if err != nil {
+			return ctx, err
+		}
+		g.source = source
+	}
+	return storage.WithMySQLBinlogSource(ctx, g.source), nil
 }
 
 // TryAcquireOrRenew attempts to acquire an unowned/expired lease or renew an already-owned lease.
@@ -109,15 +151,19 @@ func (g *LeaseGuard) TryAcquireOrRenew(ctx context.Context) (bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	wasLeader := g.IsLeader()
+	current := g.activeGrant()
+	wasLeader := current != nil
 	ttl := g.TTL()
 	reqStartOff := time.Since(g.bootRef)
 
 	handleTransientErr := func(err error) (bool, error) {
 		// Never strip leadership when a caller cancels its own context (e.g. aborted /sync/trigger)
 		// or on a single transient DB timeout while safe monotonic lease margin remains!
-		if wasLeader && g.nowFn == nil {
-			validOff := g.leaseValidOffsetNano.Load()
+		var mismatch *storage.BinlogSourceMismatch
+		sourceRejected := errors.As(err, &mismatch) ||
+			(errors.Is(err, storage.ErrMySQLHASourceUnverified) && !storage.IsTransientDBError(err))
+		if wasLeader && !sourceRejected && g.nowFn == nil {
+			validOff := current.until.Load()
 			margin := ttl / 4
 			if margin < time.Second {
 				margin = time.Second
@@ -130,9 +176,12 @@ func (g *LeaseGuard) TryAcquireOrRenew(ctx context.Context) (bool, error) {
 		if wasLeader {
 			log.Printf("[TreeSync HA] node=%s holder=%s lost leadership due to DB error: %v", g.nodeID, g.holderID, err)
 		}
-		g.isLeader.Store(false)
-		g.leaseValidOffsetNano.Store(0)
+		g.grant.Store(nil)
 		return false, err
+	}
+	ctx, err := g.leaseContext(ctx)
+	if err != nil {
+		return handleTransientErr(err)
 	}
 
 	// Fast atomic path: all production DB adapters (SQLite, MySQL, PostgreSQL) implement LeaseStoreAdapter
@@ -147,11 +196,7 @@ func (g *LeaseGuard) TryAcquireOrRenew(ctx context.Context) (bool, error) {
 			return handleTransientErr(err)
 		}
 		if acquired {
-			g.fencingTerm.Store(term)
-			if g.nowFn == nil {
-				g.leaseValidOffsetNano.Store(int64(reqStartOff + ttl))
-			}
-			g.isLeader.Store(true)
+			g.publishGrant(term, reqStartOff+ttl)
 			if !wasLeader {
 				log.Printf("[TreeSync HA] node=%s holder=%s acquired leadership (fencing_term=%d ttl=%v)", g.nodeID, g.holderID, term, ttl)
 			}
@@ -160,8 +205,7 @@ func (g *LeaseGuard) TryAcquireOrRenew(ctx context.Context) (bool, error) {
 		if wasLeader {
 			log.Printf("[TreeSync HA] node=%s holder=%s stepped down to warm standby (fencing_term=%d)", g.nodeID, g.holderID, term)
 		}
-		g.isLeader.Store(false)
-		g.leaseValidOffsetNano.Store(0)
+		g.grant.Store(nil)
 		return false, nil
 	}
 
@@ -183,8 +227,7 @@ func (g *LeaseGuard) TryAcquireOrRenew(ctx context.Context) (bool, error) {
 
 	// Another live instance holds a valid unexpired lease -> remain in warm standby.
 	if cur.HolderID != "" && cur.HolderID != g.holderID && nowMs < cur.ExpiresAt {
-		g.isLeader.Store(false)
-		g.leaseValidOffsetNano.Store(0)
+		g.grant.Store(nil)
 		return false, nil
 	}
 
@@ -203,8 +246,7 @@ func (g *LeaseGuard) TryAcquireOrRenew(ctx context.Context) (bool, error) {
 	}
 	payload, err := json.Marshal(next)
 	if err != nil {
-		g.isLeader.Store(false)
-		g.leaseValidOffsetNano.Store(0)
+		g.grant.Store(nil)
 		return false, err
 	}
 	if err := g.db.SaveConfig(ctx, g.key, nextTerm, payload); err != nil {
@@ -217,22 +259,16 @@ func (g *LeaseGuard) TryAcquireOrRenew(ctx context.Context) (bool, error) {
 		if err != nil {
 			return handleTransientErr(err)
 		}
-		g.isLeader.Store(false)
-		g.leaseValidOffsetNano.Store(0)
+		g.grant.Store(nil)
 		return false, nil
 	}
 	var verified leaseRecord
 	if err := json.Unmarshal(verifyRaw, &verified); err != nil || verified.HolderID != g.holderID {
-		g.isLeader.Store(false)
-		g.leaseValidOffsetNano.Store(0)
+		g.grant.Store(nil)
 		return false, nil
 	}
 
-	g.fencingTerm.Store(verified.FencingTerm)
-	if g.nowFn == nil {
-		g.leaseValidOffsetNano.Store(int64(reqStartOff + ttl))
-	}
-	g.isLeader.Store(true)
+	g.publishGrant(verified.FencingTerm, reqStartOff+ttl)
 	return true, nil
 }
 
@@ -241,21 +277,19 @@ func (g *LeaseGuard) Release(ctx context.Context) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if !g.isLeader.Load() {
+	grant := g.grant.Swap(nil)
+	if grant == nil {
 		return nil
 	}
-	if leaseDB, ok := g.db.(storage.LeaseStoreAdapter); ok {
+	ctx = storage.WithMySQLBinlogSource(ctx, grant.source)
+	if leaseDB, ok := grant.db.(storage.LeaseStoreAdapter); ok {
 		err := leaseDB.ReleaseLease(ctx, g.key, g.holderID)
-		g.isLeader.Store(false)
-		g.leaseValidOffsetNano.Store(0)
 		log.Printf("[TreeSync HA] node=%s holder=%s released leadership cleanly (err=%v)", g.nodeID, g.holderID, err)
 		return err
 	}
 
-	_, raw, found, err := g.db.LoadConfig(ctx, g.key)
+	_, raw, found, err := grant.db.LoadConfig(ctx, g.key)
 	if err != nil {
-		g.isLeader.Store(false)
-		g.leaseValidOffsetNano.Store(0)
 		return err
 	}
 	var cur leaseRecord
@@ -271,10 +305,8 @@ func (g *LeaseGuard) Release(ctx context.Context) error {
 			ExpiresAt:   0,
 		}
 		if payload, mErr := json.Marshal(released); mErr == nil {
-			_ = g.db.SaveConfig(ctx, g.key, cur.FencingTerm, payload)
+			_ = grant.db.SaveConfig(ctx, g.key, cur.FencingTerm, payload)
 		}
 	}
-	g.isLeader.Store(false)
-	g.leaseValidOffsetNano.Store(0)
 	return nil
 }

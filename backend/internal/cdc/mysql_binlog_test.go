@@ -2,6 +2,7 @@ package cdc
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -11,6 +12,69 @@ import (
 	"github.com/treesync/treesync/internal/rules"
 	"github.com/treesync/treesync/internal/storage"
 )
+
+func TestBinlogUsesPositionBoundColumnOrder(t *testing.T) {
+	rule := &rules.SyncRule{TableName: "biz_review", Enabled: true, PrimaryKey: "id"}
+	processor := newBinlogTxProcessor("biz", "meta", mysql.Position{Name: "mysql-bin.000001", Pos: 100}, map[string]*rules.SyncRule{"biz_review": rule}, nil)
+	processor.columns = map[string][]string{"biz_review": {"id", "title"}}
+	unnamed := makeTableMap("biz", "biz_review", nil)
+	unnamed.ColumnCount = 2
+	old := makeEvent(replication.WRITE_ROWS_EVENTv2, 110, &replication.RowsEvent{Table: unnamed, Rows: [][]any{{"1", "original title"}}})
+	rows, _, err := processor.HandleEventErr(old)
+	if err != nil || len(rows) != 1 || rows[0].AfterData["title"] != "original title" {
+		t.Fatalf("decode row with checkpoint schema: rows=%v err=%v", rows, err)
+	}
+	ddl := makeEvent(replication.QUERY_EVENT, 120, &replication.QueryEvent{Schema: []byte("biz"), Query: []byte("ALTER TABLE biz_review RENAME COLUMN title TO note")})
+	if _, _, err := processor.HandleEventErr(ddl); err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err = processor.HandleEventErr(old)
+	if err != nil || len(rows) != 1 || rows[0].AfterData["note"] != "original title" {
+		t.Fatalf("same-width DDL was not applied in binlog order: rows=%v err=%v", rows, err)
+	}
+	processor.columns = make(map[string][]string)
+	if rows, _, err := processor.HandleEventErr(old); !errors.Is(err, errBinlogColumnOrder) || len(rows) != 0 {
+		t.Fatalf("unproven schema emitted a row: rows=%v err=%v", rows, err)
+	}
+	named := makeTableMap("biz", "biz_review", []string{"id", "note"})
+	newRow := makeEvent(replication.WRITE_ROWS_EVENTv2, 130, &replication.RowsEvent{Table: named, Rows: [][]any{{"2", "new note"}}})
+	rows, _, err = processor.HandleEventErr(newRow)
+	if err != nil || len(rows) != 1 || rows[0].AfterData["note"] != "new note" {
+		t.Fatalf("decode row with event column names: rows=%v err=%v", rows, err)
+	}
+}
+
+func TestBinlogRejectsMismatchedColumnCount(t *testing.T) {
+	rule := &rules.SyncRule{TableName: "biz_review", Enabled: true, PrimaryKey: "id"}
+	processor := newBinlogTxProcessor("biz", "meta", mysql.Position{Name: "mysql-bin.000001", Pos: 100}, map[string]*rules.SyncRule{"biz_review": rule}, nil)
+	processor.columns = map[string][]string{"biz_review": {"id", "new_note", "title"}}
+	table := makeTableMap("biz", "biz_review", nil)
+	table.ColumnCount = 2
+	event := makeEvent(replication.WRITE_ROWS_EVENTv2, 110, &replication.RowsEvent{Table: table, Rows: [][]any{{"1", "original title"}}})
+	if rows, _, err := processor.HandleEventErr(event); !errors.Is(err, errBinlogColumnOrder) || len(rows) != 0 {
+		t.Fatalf("ambiguous row image emitted changes: rows=%v err=%v", rows, err)
+	}
+}
+
+func TestBinlogLegacyCheckpointCanResumeAtVerifiedCatalog(t *testing.T) {
+	rule := &rules.SyncRule{TableName: "biz_review", Enabled: true, PrimaryKey: "id"}
+	processor := newBinlogTxProcessor("biz", "meta", mysql.Position{Name: "mysql-bin.000001", Pos: 100}, map[string]*rules.SyncRule{"biz_review": rule}, nil)
+	processor.columns = make(map[string][]string)
+	processor.livePos = mysql.Position{Name: "mysql-bin.000001", Pos: 200}
+	processor.liveCatalog = map[string][]string{"biz_review": {"id", "note"}}
+	unnamed := makeTableMap("biz", "biz_review", nil)
+	unnamed.ColumnCount = 2
+	rowAt := func(pos uint32) *replication.BinlogEvent {
+		return makeEvent(replication.WRITE_ROWS_EVENTv2, pos, &replication.RowsEvent{Table: unnamed, Rows: [][]any{{"1", "note"}}})
+	}
+	if rows, _, err := processor.HandleEventErr(rowAt(180)); !errors.Is(err, errBinlogColumnOrder) || len(rows) != 0 {
+		t.Fatalf("current catalog cannot describe historical unnamed rows: rows=%v err=%v", rows, err)
+	}
+	rows, _, err := processor.HandleEventErr(rowAt(220))
+	if err != nil || len(rows) != 1 || rows[0].AfterData["note"] != "note" {
+		t.Fatalf("failed to adopt catalog after reaching its binlog position: rows=%v err=%v", rows, err)
+	}
+}
 
 func makeTableMap(schema, table string, cols []string) *replication.TableMapEvent {
 	colBytes := make([][]byte, len(cols))

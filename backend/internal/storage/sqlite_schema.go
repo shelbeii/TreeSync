@@ -8,7 +8,10 @@ import (
 	"strings"
 )
 
-var _ SchemaIntrospectAdapter = (*SQLiteAdapter)(nil)
+var (
+	_ SchemaIntrospectAdapter  = (*SQLiteAdapter)(nil)
+	_ TriggerCoverageInspector = (*SQLiteAdapter)(nil)
+)
 
 func (a *SQLiteAdapter) GetTablePrimaryKeys(ctx context.Context, tableName string) ([]string, error) {
 	if err := ValidateIdentifier(tableName); err != nil {
@@ -241,6 +244,7 @@ func (a *SQLiteAdapter) GetTableSchema(ctx context.Context, tableName string) (*
 
 	return &TableSchema{
 		TableName:    tableName,
+		SourceDriver: a.DriverName(),
 		Columns:      cols,
 		PrimaryKeys:  pks,
 		ForeignKeys:  fks,
@@ -289,4 +293,32 @@ func (a *SQLiteAdapter) BuildCreateTableDDL(schema *TableSchema) ([]string, erro
 
 func (a *SQLiteAdapter) BuildAddColumnDDL(tableName string, col ColumnSchema) (string, error) {
 	return BuildSQLiteAddColumnDDL(tableName, col)
+}
+
+// ListManagedTriggerTables returns all business tables that currently have all 3 managed TreeSync triggers
+// (_sync_trg_<table>_ai / _au / _ad) installed in O(1) sqlite_master query.
+func (a *SQLiteAdapter) ListManagedTriggerTables(ctx context.Context) (map[string]bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	rows, err := a.db.QueryContext(ctx, `
+		SELECT tbl_name, COUNT(*)
+		FROM sqlite_master
+		WHERE type = 'trigger' AND name LIKE '_sync_trg_%'
+		GROUP BY tbl_name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var tbl string
+		var cnt int
+		if err := rows.Scan(&tbl, &cnt); err != nil {
+			return nil, err
+		}
+		if cnt >= 3 {
+			out[tbl] = true
+		}
+	}
+	return out, rows.Err()
 }

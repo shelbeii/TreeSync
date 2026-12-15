@@ -7,8 +7,11 @@ import (
 )
 
 var (
-	_ SchemaIntrospectAdapter  = (*MySQLAdapter)(nil)
-	_ BatchTableSummaryAdapter = (*MySQLAdapter)(nil)
+	_ SchemaIntrospectAdapter     = (*MySQLAdapter)(nil)
+	_ SchemaModifyAdapter         = (*MySQLAdapter)(nil)
+	_ SourceAwareSchemaDDLAdapter = (*MySQLAdapter)(nil)
+	_ TriggerCoverageInspector    = (*MySQLAdapter)(nil)
+	_ BatchTableSummaryAdapter    = (*MySQLAdapter)(nil)
 )
 
 func (a *MySQLAdapter) GetTablePrimaryKeys(ctx context.Context, tableName string) ([]string, error) {
@@ -60,9 +63,12 @@ func (a *MySQLAdapter) GetTableSchema(ctx context.Context, tableName string) (*T
 			return nil, err
 		}
 		lt, maxLen, prec, scale := ClassifyRawSQLType(colType)
-		autoInc := strings.Contains(strings.ToLower(extra), "auto_increment")
+		extraLower := strings.ToLower(extra)
+		autoInc := strings.Contains(extraLower, "auto_increment")
+		generated := strings.Contains(extraLower, "generated") && (strings.Contains(extraLower, "virtual") || strings.Contains(extraLower, "stored"))
+		onUpdate := NormalizeSafeMySQLOnUpdate(extra)
 		normDef := ""
-		if defVal.Valid && !autoInc {
+		if defVal.Valid && !autoInc && !generated {
 			normDef = NormalizeSafeDefault(defVal.String, lt)
 		}
 		cols = append(cols, ColumnSchema{
@@ -75,6 +81,8 @@ func (a *MySQLAdapter) GetTableSchema(ctx context.Context, tableName string) (*T
 			Nullable:    strings.EqualFold(isNull, "YES"),
 			DefaultVal:  normDef,
 			AutoInc:     autoInc,
+			Generated:   generated,
+			OnUpdate:    onUpdate,
 			Comment:     comment,
 			OrdinalPos:  ord,
 		})
@@ -129,38 +137,72 @@ func (a *MySQLAdapter) GetTableSchema(ctx context.Context, tableName string) (*T
 		}
 	}
 
-	// Non-primary indexes
+	// Non-primary indexes (preserve SUB_PART prefix lengths and INDEX_TYPE; skip functional indexes with NULL COLUMN_NAME)
 	var idxs []IndexSchema
 	idxRows, err := a.db.QueryContext(ctx, `
-		SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME
+		SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART, INDEX_TYPE
 		FROM information_schema.STATISTICS
 		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME != 'PRIMARY'
 		ORDER BY INDEX_NAME, SEQ_IN_INDEX`, tableName)
 	if err == nil {
 		defer idxRows.Close()
 		idxMap := make(map[string]*IndexSchema)
+		invalidIdx := make(map[string]bool)
 		var idxOrder []string
 		for idxRows.Next() {
-			var idxName, colName string
-			var nonUnique int
-			if err := idxRows.Scan(&idxName, &nonUnique, &colName); err != nil {
+			var (
+				idxName, idxType string
+				colName          sql.NullString
+				subPart          sql.NullInt64
+				nonUnique        int
+			)
+			if err := idxRows.Scan(&idxName, &nonUnique, &colName, &subPart, &idxType); err != nil {
 				break
+			}
+			if !colName.Valid || strings.TrimSpace(colName.String) == "" {
+				// MySQL 8 functional index expression: skip this index cleanly without aborting remaining indexes.
+				invalidIdx[idxName] = true
+				continue
 			}
 			idx, ok := idxMap[idxName]
 			if !ok {
-				idx = &IndexSchema{Name: idxName, Unique: nonUnique == 0}
+				idx = &IndexSchema{
+					Name:      idxName,
+					Unique:    nonUnique == 0,
+					IndexType: strings.ToUpper(strings.TrimSpace(idxType)),
+				}
 				idxMap[idxName] = idx
 				idxOrder = append(idxOrder, idxName)
 			}
-			idx.Columns = append(idx.Columns, colName)
+			idx.Columns = append(idx.Columns, colName.String)
+			sp := 0
+			if subPart.Valid && subPart.Int64 > 0 {
+				sp = int(subPart.Int64)
+			}
+			idx.SubParts = append(idx.SubParts, sp)
 		}
 		for _, name := range idxOrder {
-			idxs = append(idxs, *idxMap[name])
+			if invalidIdx[name] {
+				continue
+			}
+			idx := idxMap[name]
+			hasSubPart := false
+			for _, sp := range idx.SubParts {
+				if sp > 0 {
+					hasSubPart = true
+					break
+				}
+			}
+			if !hasSubPart {
+				idx.SubParts = nil
+			}
+			idxs = append(idxs, *idx)
 		}
 	}
 
 	return &TableSchema{
 		TableName:    tableName,
+		SourceDriver: a.DriverName(),
 		Columns:      cols,
 		PrimaryKeys:  pks,
 		ForeignKeys:  fks,
@@ -199,6 +241,46 @@ func (a *MySQLAdapter) BuildCreateTableDDL(schema *TableSchema) ([]string, error
 
 func (a *MySQLAdapter) BuildAddColumnDDL(tableName string, col ColumnSchema) (string, error) {
 	return BuildMySQLAddColumnDDL(a.serverInfo, tableName, col)
+}
+
+func (a *MySQLAdapter) BuildAddColumnDDLWithSource(sourceDriver, tableName string, col ColumnSchema) (string, error) {
+	return BuildMySQLAddColumnDDLWithSource(a.serverInfo, sourceDriver, tableName, col)
+}
+
+func (a *MySQLAdapter) BuildModifyColumnDDL(tableName string, targetCol, desiredCol ColumnSchema) ([]string, error) {
+	return BuildMySQLModifyColumnDDL(a.serverInfo, "", tableName, targetCol, desiredCol)
+}
+
+func (a *MySQLAdapter) BuildModifyColumnDDLWithSource(sourceDriver, tableName string, targetCol, desiredCol ColumnSchema) ([]string, error) {
+	return BuildMySQLModifyColumnDDL(a.serverInfo, sourceDriver, tableName, targetCol, desiredCol)
+}
+
+// ListManagedTriggerTables returns all business tables that currently have all 3 managed TreeSync triggers
+// (INSERT, UPDATE, DELETE) installed in O(1) catalog query.
+func (a *MySQLAdapter) ListManagedTriggerTables(ctx context.Context) (map[string]bool, error) {
+	rows, err := a.db.QueryContext(ctx, `
+		SELECT EVENT_OBJECT_TABLE, COUNT(DISTINCT EVENT_MANIPULATION)
+		FROM information_schema.TRIGGERS
+		WHERE TRIGGER_SCHEMA = DATABASE()
+		  AND ACTION_TIMING = 'AFTER'
+		  AND (TRIGGER_NAME LIKE '\_sync\_trg\_%' OR TRIGGER_NAME LIKE '\_sync\_gen\_%')
+		GROUP BY EVENT_OBJECT_TABLE`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var tbl string
+		var cnt int
+		if err := rows.Scan(&tbl, &cnt); err != nil {
+			return nil, err
+		}
+		if cnt >= 3 {
+			out[tbl] = true
+		}
+	}
+	return out, rows.Err()
 }
 
 // ListTableSummaries loads every non-_sync_* base table's columns, primary keys, and auto_increment PK flag

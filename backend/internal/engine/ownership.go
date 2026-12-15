@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	defaultOwnerLookupTTLSec   = 60
-	defaultOwnerLookupNegTTL   = 5 * time.Second
-	maxOwnerLookupGenItems     = 25000 // 2 generations x 25,000 = 50,000 max bounded entries with zero wipe cliff!
+	defaultOwnerLookupTTLSec = 60
+	defaultOwnerLookupNegTTL = 5 * time.Second
+	maxOwnerLookupGenItems   = 25000 // 2 generations x 25,000 = 50,000 max bounded entries with zero wipe cliff!
 )
 
 type ownerLookupCacheEntry struct {
@@ -387,7 +387,13 @@ func (e *NodeEngine) resolveRowOwnerForOp(
 	if cfg != nil {
 		topo = cfg.Topology
 	}
+	return e.resolveRowOwnerWithTopology(ctx, topo, rule, op, row, existingMeta, isLocalWrite, prefetchedLookup)
+}
 
+func (e *NodeEngine) resolveRowOwnerWithTopology(ctx context.Context, topo *topology.Topology, rule *rules.SyncRule, op string, row map[string]any, existingMeta *conflict.RowMeta, isLocalWrite bool, prefetchedLookup map[string]string) string {
+	if rule.ScopeType != rules.ScopeSubtreeRouted {
+		return ""
+	}
 	switch rule.EffectiveOwnerMode() {
 	case rules.OwnerModeAutoOrigin:
 		if op == model.OpInsert && isLocalWrite {

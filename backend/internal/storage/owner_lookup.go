@@ -158,6 +158,11 @@ func (a *MySQLAdapter) LookupColumnValues(ctx context.Context, tableName, keyCol
 
 	colTypes := a.cachedPKColTypes(ctx, tableName)
 	keyType := colTypes[strings.ToLower(keyCol)]
+	reader, release, err := a.binlogSourceReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	const chunkSize = 400
 	for start := 0; start < len(keys); start += chunkSize {
@@ -181,7 +186,7 @@ func (a *MySQLAdapter) LookupColumnValues(ctx context.Context, tableName, keyCol
 		}
 		q := fmt.Sprintf("SELECT CAST(`%s` AS CHAR), CAST(`%s` AS CHAR) FROM `%s` WHERE `%s` IN (%s)",
 			keyCol, valCol, tableName, keyCol, strings.Join(ph, ","))
-		rows, err := a.db.QueryContext(ctx, q, args...)
+		rows, err := reader.QueryContext(ctx, q, args...)
 		if err != nil {
 			return nil, err
 		}

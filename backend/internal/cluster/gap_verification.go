@@ -13,6 +13,9 @@ import (
 
 func gapRecoveryLink(topo *topology.Topology, gap *model.HistoryGapRecord) (string, string, error) {
 	if gap.NodeID != "" && gap.PeerID != "" && gap.PeerID != gap.NodeID {
+		if gap.Kind == model.GapKindOutboxReplay {
+			return gap.PeerID, gap.NodeID, nil
+		}
 		return gap.NodeID, gap.PeerID, nil
 	}
 	if gap.Kind == model.GapKindBinlogPurged && gap.NodeID != "" && gap.PeerID == "" {
@@ -43,11 +46,11 @@ func (m *Manager) verifyGapRecovery(ctx context.Context, root *server.NodeAgent,
 		beforeSource.ConfigVersion != job.ConfigVersion || beforeTarget.ConfigVersion != job.ConfigVersion {
 		return fmt.Errorf("recovery nodes changed configuration or database instance")
 	}
-	if beforeSource.ConfirmedPeerSeq < beforeSource.OutboxSeq {
+	if original.Kind != model.GapKindOutboxReplay && beforeSource.ConfirmedPeerSeq < beforeSource.OutboxSeq {
 		return fmt.Errorf("目标确认游标 %d 尚未到达源端位点 %d", beforeSource.ConfirmedPeerSeq, beforeSource.OutboxSeq)
 	}
 	for _, table := range job.Tables {
-		report, err := root.CompareRecoveryNodes(ctx, table, source, target)
+		report, err := root.CompareRecoverySummary(ctx, table, source, target)
 		if err != nil {
 			return err
 		}

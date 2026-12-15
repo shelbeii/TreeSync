@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -80,29 +81,41 @@ func (c TLSConfig) BuildTLSConfigs() (serverTLS, clientTLS *tls.Config, err erro
 // RuntimeTuning exposes optional production performance, resilience, GC, and auto-reconciliation knobs.
 // All fields default to safe production values when omitted from YAML.
 type RuntimeTuning struct {
-	BatchSize                int  `yaml:"batch_size" json:"batch_size"`
-	MaxBatchesPerCycle       int  `yaml:"max_batches_per_cycle" json:"max_batches_per_cycle"`
-	MaxConcurrency           int  `yaml:"max_concurrency" json:"max_concurrency"`
-	FailoverThreshold        int  `yaml:"failover_threshold" json:"failover_threshold"`
-	CircuitBaseBackoffMS     int  `yaml:"circuit_base_backoff_ms" json:"circuit_base_backoff_ms"`
-	CircuitMaxBackoffMS      int  `yaml:"circuit_max_backoff_ms" json:"circuit_max_backoff_ms"`
-	DBMaxOpenConns           int  `yaml:"db_max_open_conns" json:"db_max_open_conns"`
-	DBMaxIdleConns           int  `yaml:"db_max_idle_conns" json:"db_max_idle_conns"`
-	OutboxRetentionDays      int  `yaml:"outbox_retention_days" json:"outbox_retention_days"`
-	OutboxMaxRetentionDays   int  `yaml:"outbox_max_retention_days" json:"outbox_max_retention_days"`
-	AppliedRetentionDays     int  `yaml:"applied_retention_days" json:"applied_retention_days"`
-	ConflictRetentionDays    int  `yaml:"conflict_retention_days" json:"conflict_retention_days"`
-	DLQRetentionDays         int  `yaml:"dlq_retention_days" json:"dlq_retention_days"`
-	RowMetaTombstoneDays     int  `yaml:"row_meta_tombstone_days" json:"row_meta_tombstone_days"`
-	GCChunkSize              int  `yaml:"gc_chunk_size" json:"gc_chunk_size"`
-	GCIntervalSec            int  `yaml:"gc_interval_sec" json:"gc_interval_sec"`
-	SchemaWatchIntervalSec   int  `yaml:"schema_watch_interval_sec" json:"schema_watch_interval_sec"`
-	AutoReconcileIntervalSec int  `yaml:"auto_reconcile_interval_sec" json:"auto_reconcile_interval_sec"`
-	AutoReconcileRepair      bool `yaml:"auto_reconcile_repair" json:"auto_reconcile_repair"`
-	MaxHTTPBodyMB            int  `yaml:"max_http_body_mb" json:"max_http_body_mb"`
-	ApplyShards              int  `yaml:"apply_shards" json:"apply_shards"`
-	EnableLeaderLease        bool `yaml:"enable_leader_lease" json:"enable_leader_lease"`
-	LeaseTTLSec              int  `yaml:"lease_ttl_sec" json:"lease_ttl_sec"`
+	BatchSize                int    `yaml:"batch_size" json:"batch_size"`
+	MaxBatchesPerCycle       int    `yaml:"max_batches_per_cycle" json:"max_batches_per_cycle"`
+	MaxConcurrency           int    `yaml:"max_concurrency" json:"max_concurrency"`
+	FailoverThreshold        int    `yaml:"failover_threshold" json:"failover_threshold"`
+	CircuitBaseBackoffMS     int    `yaml:"circuit_base_backoff_ms" json:"circuit_base_backoff_ms"`
+	CircuitMaxBackoffMS      int    `yaml:"circuit_max_backoff_ms" json:"circuit_max_backoff_ms"`
+	DBMaxOpenConns           int    `yaml:"db_max_open_conns" json:"db_max_open_conns"`
+	DBMaxIdleConns           int    `yaml:"db_max_idle_conns" json:"db_max_idle_conns"`
+	OutboxRetentionDays      int    `yaml:"outbox_retention_days" json:"outbox_retention_days"`
+	OutboxMaxRetentionDays   int    `yaml:"outbox_max_retention_days" json:"outbox_max_retention_days"`
+	OutboxWarnRows           int    `yaml:"outbox_warn_rows" json:"outbox_warn_rows"`
+	OutboxWarnAgeSec         int    `yaml:"outbox_warn_age_sec" json:"outbox_warn_age_sec"`
+	SidecarMinFreeMB         int    `yaml:"sidecar_min_free_mb" json:"sidecar_min_free_mb"`
+	SidecarCapacityPath      string `yaml:"sidecar_capacity_path" json:"sidecar_capacity_path"`
+	RepairJobMaxMB           int    `yaml:"repair_job_max_mb" json:"repair_job_max_mb"`
+	RepairNodeMaxMB          int    `yaml:"repair_node_max_mb" json:"repair_node_max_mb"`
+	RepairTempJobMaxMB       int    `yaml:"repair_temp_job_max_mb" json:"repair_temp_job_max_mb"`
+	RepairTempNodeMaxMB      int    `yaml:"repair_temp_node_max_mb" json:"repair_temp_node_max_mb"`
+	RepairTempDir            string `yaml:"repair_temp_dir" json:"repair_temp_dir"`
+	RepairReceiptKeepSec     int    `yaml:"repair_receipt_keep_sec" json:"repair_receipt_keep_sec"`
+	AppliedRetentionDays     int    `yaml:"applied_retention_days" json:"applied_retention_days"`
+	ConflictRetentionDays    int    `yaml:"conflict_retention_days" json:"conflict_retention_days"`
+	DLQRetentionDays         int    `yaml:"dlq_retention_days" json:"dlq_retention_days"`
+	RowMetaTombstoneDays     int    `yaml:"row_meta_tombstone_days" json:"row_meta_tombstone_days"`
+	GCChunkSize              int    `yaml:"gc_chunk_size" json:"gc_chunk_size"`
+	GCIntervalSec            int    `yaml:"gc_interval_sec" json:"gc_interval_sec"`
+	SchemaWatchIntervalSec   int    `yaml:"schema_watch_interval_sec" json:"schema_watch_interval_sec"`
+	AutoReconcileIntervalSec int    `yaml:"auto_reconcile_interval_sec" json:"auto_reconcile_interval_sec"`
+	AutoReconcileRepair      bool   `yaml:"auto_reconcile_repair" json:"auto_reconcile_repair"`
+	MaxHTTPBodyMB            int    `yaml:"max_http_body_mb" json:"max_http_body_mb"`
+	ApplyShards              int    `yaml:"apply_shards" json:"apply_shards"`
+	EnableLeaderLease        bool   `yaml:"enable_leader_lease" json:"enable_leader_lease"`
+	LeaseTTLSec              int    `yaml:"lease_ttl_sec" json:"lease_ttl_sec"`
+	AdminWriteMaxSkewSec     int    `yaml:"admin_write_max_skew_sec" json:"admin_write_max_skew_sec"`
+	AdminWriteAllowLegacy    bool   `yaml:"admin_write_allow_legacy" json:"admin_write_allow_legacy"`
 }
 
 // DefaultRuntimeTuning returns battle-tested production defaults.
@@ -118,6 +131,14 @@ func DefaultRuntimeTuning() RuntimeTuning {
 		DBMaxIdleConns:           15,
 		OutboxRetentionDays:      7,
 		OutboxMaxRetentionDays:   0, // 0 = strict zero-loss; set > 0 (e.g. 90) to cap permanently dead zombie-peer backlog
+		OutboxWarnRows:           50000,
+		OutboxWarnAgeSec:         3600,
+		SidecarMinFreeMB:         128,
+		RepairJobMaxMB:           512,
+		RepairNodeMaxMB:          4096,
+		RepairTempJobMaxMB:       1024,
+		RepairTempNodeMaxMB:      8192,
+		RepairReceiptKeepSec:     7 * 24 * 3600,
 		AppliedRetentionDays:     30,
 		ConflictRetentionDays:    30,
 		DLQRetentionDays:         30,
@@ -131,6 +152,7 @@ func DefaultRuntimeTuning() RuntimeTuning {
 		ApplyShards:              8,
 		EnableLeaderLease:        false,
 		LeaseTTLSec:              15,
+		AdminWriteMaxSkewSec:     300,
 	}
 }
 
@@ -173,6 +195,28 @@ func (t *RuntimeTuning) Normalize() {
 	if t.OutboxMaxRetentionDays < 0 {
 		t.OutboxMaxRetentionDays = 0
 	}
+	if t.OutboxWarnRows <= 0 {
+		t.OutboxWarnRows = def.OutboxWarnRows
+	}
+	if t.OutboxWarnAgeSec <= 0 {
+		t.OutboxWarnAgeSec = def.OutboxWarnAgeSec
+	}
+	if t.SidecarMinFreeMB <= 0 {
+		t.SidecarMinFreeMB = def.SidecarMinFreeMB
+	}
+	for _, quota := range []struct {
+		actual   *int
+		fallback int
+	}{
+		{&t.RepairJobMaxMB, def.RepairJobMaxMB}, {&t.RepairNodeMaxMB, def.RepairNodeMaxMB},
+		{&t.RepairTempJobMaxMB, def.RepairTempJobMaxMB}, {&t.RepairTempNodeMaxMB, def.RepairTempNodeMaxMB},
+		{&t.RepairReceiptKeepSec, def.RepairReceiptKeepSec},
+	} {
+		if *quota.actual <= 0 {
+			*quota.actual = quota.fallback
+		}
+		*quota.actual = min(*quota.actual, 1<<30)
+	}
 	if t.AppliedRetentionDays <= 0 {
 		t.AppliedRetentionDays = def.AppliedRetentionDays
 	}
@@ -214,30 +258,46 @@ func (t *RuntimeTuning) Normalize() {
 	} else if t.LeaseTTLSec < 3 {
 		t.LeaseTTLSec = 3
 	}
+	if t.AdminWriteMaxSkewSec <= 0 {
+		t.AdminWriteMaxSkewSec = def.AdminWriteMaxSkewSec
+	} else if t.AdminWriteMaxSkewSec < 30 {
+		t.AdminWriteMaxSkewSec = 30
+	} else if t.AdminWriteMaxSkewSec > 3600 {
+		t.AdminWriteMaxSkewSec = 3600
+	}
 }
 
 // NodeFileConfig is the production YAML configuration schema for `treesync serve --config node.yaml`.
 type NodeFileConfig struct {
-	NodeID                   string            `yaml:"node_id"`
-	ListenAddr               string            `yaml:"listen_addr"`                 // Data plane bind address, e.g., ":27310"
-	ConsoleAddr              string            `yaml:"console_addr"`                // Optional Control Plane API bind address, e.g., ":27320"
-	ClusterSecret            string            `yaml:"cluster_secret"`              // Shared HMAC-SHA256 secret across nodes
-	PreviousClusterSecret    string            `yaml:"previous_cluster_secret"`     // Optional previous HMAC secret accepted during rolling zero-downtime key rotation
-	AllowInsecureEmptySecret bool              `yaml:"allow_insecure_empty_secret"` // Opt-in override only for air-gapped local testing
-	ConsoleToken             string            `yaml:"console_token"`               // Admin Bearer token for the Control Plane API
-	ConsoleReadOnlyToken     string            `yaml:"console_readonly_token"`      // Optional Read-Only Viewer Bearer token (GET-only)
-	CORSAllowedOrigins       []string          `yaml:"cors_allowed_origins"`        // Optional CORS origin allowlist (empty = "*")
-	EnableDemoEndpoints      bool              `yaml:"enable_demo_endpoints"`       // Default false in `serve`; enables /workbench/inject-drift & /simulate-conflict
-	ConfigVersion            int64             `yaml:"config_version"`              // Optional initial YAML config version (default 1)
-	EnforceFirewall          bool              `yaml:"enforce_firewall"`            // Enforce asymmetric firewall guard
-	SyncIntervalMS           int               `yaml:"sync_interval_ms"`            // Sync loop interval in ms (default 1500)
-	TLS                      TLSConfig         `yaml:"tls,omitempty"`               // Optional TLS/mTLS for Data Plane & Control Plane
-	Tuning                   RuntimeTuning     `yaml:"tuning,omitempty"`            // Optional performance, resilience & GC tuning
-	Nodes                    []*topology.Node  `yaml:"nodes"`                       // Full tree topology nodes
-	Rules                    []*rules.SyncRule `yaml:"rules"`                       // Selective table/column/row sync rules
+	NodeID                      string            `yaml:"node_id"`
+	BinlogRecoveryWatermarkPath string            `yaml:"binlog_recovery_watermark_path,omitempty"`
+	MySQLBinlogGTIDEventKeys    bool              `yaml:"mysql_binlog_gtid_event_keys,omitempty"`
+	ListenAddr                  string            `yaml:"listen_addr"`                 // Data plane bind address, e.g., ":27310"
+	ConsoleAddr                 string            `yaml:"console_addr"`                // Optional Control Plane API bind address, e.g., ":27320"
+	ClusterSecret               string            `yaml:"cluster_secret"`              // Shared HMAC-SHA256 secret across nodes
+	PreviousClusterSecret       string            `yaml:"previous_cluster_secret"`     // Optional previous HMAC secret accepted during rolling zero-downtime key rotation
+	AllowInsecureEmptySecret    bool              `yaml:"allow_insecure_empty_secret"` // Opt-in override only for air-gapped local testing
+	ConsoleToken                string            `yaml:"console_token"`               // DEPRECATED & ignored: Control Plane now uses sidecar DB account login
+	ConsoleReadOnlyToken        string            `yaml:"console_readonly_token"`      // DEPRECATED & ignored: Control Plane now uses sidecar DB account login
+	ConsoleAdminUsername        string            `yaml:"console_admin_username"`      // Optional initial admin username (default "admin")
+	ConsoleAdminPassword        string            `yaml:"console_admin_password"`      // Optional initial admin password (default "Admin@123", first-login change required)
+	ConsoleSessionTTLHours      int               `yaml:"console_session_ttl_hours"`   // Optional login session TTL in hours (default 24, max 720)
+	ConsoleMetricsToken         string            `yaml:"console_metrics_token"`       // Optional dedicated Prometheus /metrics-only Bearer token
+	CORSAllowedOrigins          []string          `yaml:"cors_allowed_origins"`        // Optional CORS origin allowlist (empty = "*")
+	EnableDemoEndpoints         bool              `yaml:"enable_demo_endpoints"`       // Default false in `serve`; enables /workbench/inject-drift & /simulate-conflict
+	ConfigVersion               int64             `yaml:"config_version"`              // Optional initial YAML config version (default 1)
+	EnforceFirewall             bool              `yaml:"enforce_firewall"`            // Enforce asymmetric firewall guard
+	SyncIntervalMS              int               `yaml:"sync_interval_ms"`            // Sync loop interval in ms (default 1500)
+	TLS                         TLSConfig         `yaml:"tls,omitempty"`               // Optional TLS/mTLS for Data Plane & Control Plane
+	Tuning                      RuntimeTuning     `yaml:"tuning,omitempty"`            // Optional performance, resilience & GC tuning
+	Nodes                       []*topology.Node  `yaml:"nodes"`                       // Full tree topology nodes
+	Rules                       []*rules.SyncRule `yaml:"rules"`                       // Selective table/column/row sync rules
 }
 
-var bracedEnvRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
+var (
+	bracedEnvRe          = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}`)
+	consoleAdminUserRe   = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,64}$`)
+)
 
 // expandBracedEnv expands ONLY explicit `${VAR}` and `${VAR:-default}` placeholders.
 // Unlike os.ExpandEnv, literal `$` characters inside DB passwords (e.g. `Pass$123!`) are preserved untouched,
@@ -290,8 +350,19 @@ func LoadNodeFileConfig(path string) (*NodeFileConfig, *model.ClusterConfig, err
 	}
 	fc.ConsoleToken = strings.TrimSpace(fc.ConsoleToken)
 	fc.ConsoleReadOnlyToken = strings.TrimSpace(fc.ConsoleReadOnlyToken)
-	if strings.TrimSpace(fc.ConsoleAddr) != "" && fc.ConsoleToken == "" && fc.ConsoleReadOnlyToken == "" {
-		return nil, nil, fmt.Errorf("console_addr requires console_token or console_readonly_token in %s", path)
+	fc.ConsoleAdminUsername = strings.ToLower(strings.TrimSpace(fc.ConsoleAdminUsername))
+	fc.ConsoleMetricsToken = strings.TrimSpace(fc.ConsoleMetricsToken)
+	if fc.ConsoleAdminUsername != "" && !consoleAdminUserRe.MatchString(fc.ConsoleAdminUsername) {
+		return nil, nil, fmt.Errorf("console_admin_username %q must be 3-64 characters of [a-zA-Z0-9._-] in %s", fc.ConsoleAdminUsername, path)
+	}
+	if fc.ConsoleAdminPassword != "" && (len(fc.ConsoleAdminPassword) < 8 || len([]byte(fc.ConsoleAdminPassword)) > 72) {
+		return nil, nil, fmt.Errorf("console_admin_password must be 8-72 bytes in %s", path)
+	}
+	if fc.ConsoleSessionTTLHours < 0 || fc.ConsoleSessionTTLHours > 720 {
+		return nil, nil, fmt.Errorf("console_session_ttl_hours must be between 0 and 720 in %s", path)
+	}
+	if fc.ConsoleSessionTTLHours == 0 {
+		fc.ConsoleSessionTTLHours = 24
 	}
 	if strings.TrimSpace(fc.ClusterSecret) == "" && !fc.AllowInsecureEmptySecret {
 		return nil, nil, fmt.Errorf("cluster_secret is required in %s (set a shared HMAC secret or explicitly set allow_insecure_empty_secret: true for local testing)", path)
@@ -315,8 +386,24 @@ func LoadNodeFileConfig(path string) (*NodeFileConfig, *model.ClusterConfig, err
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid topology in %s: %w", path, err)
 	}
-	if _, ok := topo.Get(fc.NodeID); !ok {
+	local, ok := topo.Get(fc.NodeID)
+	if !ok {
 		return nil, nil, fmt.Errorf("node_id %q not found in topology nodes list", fc.NodeID)
+	}
+	driver := strings.ToLower(strings.TrimSpace(local.DB.Driver))
+	if fc.MySQLBinlogGTIDEventKeys && (driver != "mysql" || fc.BinlogRecoveryWatermarkPath == "") {
+		return nil, nil, fmt.Errorf("mysql_binlog_gtid_event_keys requires native MySQL and binlog_recovery_watermark_path")
+	}
+	if path := fc.BinlogRecoveryWatermarkPath; path != "" {
+		if !filepath.IsAbs(path) {
+			return nil, nil, fmt.Errorf("binlog_recovery_watermark_path requires an absolute local file path")
+		}
+		if local.DB.CaptureMode != topology.CaptureMySQLBinlog || (driver != "mysql" && driver != "mariadb") {
+			return nil, nil, fmt.Errorf("binlog_recovery_watermark_path requires mysql_binlog capture on MySQL or MariaDB")
+		}
+		if fc.Tuning.EnableLeaderLease {
+			return nil, nil, fmt.Errorf("a local binlog recovery watermark cannot be used with enable_leader_lease")
+		}
 	}
 	for _, r := range fc.Rules {
 		if r == nil {
@@ -349,4 +436,12 @@ func (fc *NodeFileConfig) SyncInterval() time.Duration {
 		return 1500 * time.Millisecond
 	}
 	return time.Duration(fc.SyncIntervalMS) * time.Millisecond
+}
+
+// ConsoleSessionTTL returns the configured Control Plane login session TTL (defaults to 24h).
+func (fc *NodeFileConfig) ConsoleSessionTTL() time.Duration {
+	if fc.ConsoleSessionTTLHours <= 0 {
+		return 24 * time.Hour
+	}
+	return time.Duration(fc.ConsoleSessionTTLHours) * time.Hour
 }

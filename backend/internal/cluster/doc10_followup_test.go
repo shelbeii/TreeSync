@@ -106,6 +106,55 @@ func TestDoc10RebuildBindsRecordedLink(t *testing.T) {
 	}
 }
 
+func TestRebuildReceiverOutboxReplayGapBeforeResume(t *testing.T) {
+	ctx, tree := setupFourNodeOwnershipCluster(t, []string{
+		"CREATE TABLE replay_orders (id TEXT PRIMARY KEY, status TEXT)",
+	}, []*rules.SyncRule{{
+		ID: "replay-orders", TableName: "replay_orders", PrimaryKey: "id", Enabled: true,
+		ScopeType: rules.ScopeBroadcast, Direction: rules.DirectionBidirectional,
+	}}, nil, nil)
+	cfg := tree.gEng.Config()
+	manager := NewStandaloneManager(tree.gAgent, cfg)
+	t.Cleanup(manager.Close)
+	source, target := tree.gEng.NodeID(), tree.smxEng.NodeID()
+	for _, id := range []string{"one", "two"} {
+		if err := tree.gDB.DirectUpsertRow(ctx, "replay_orders", "id", map[string]any{"id": id, "status": "published"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := tree.gEng.DrainLocalChanges(ctx, 100, 10); err != nil || n != 2 {
+		t.Fatalf("capture: %d %v", n, err)
+	}
+	// Represent a receiver restored before the source's durable acknowledgment.
+	if err := tree.gDB.SetCheckpoint(ctx, target, "peer_pull_ack", 1); err != nil {
+		t.Fatal(err)
+	}
+	gap := model.HistoryGapRecord{
+		GapID: "receiver-replay-gap", Kind: model.GapKindOutboxReplay,
+		NodeID: target, PeerID: source, SourceEpoch: tree.gEng.NodeEpoch(),
+		ExpectedPos: "seq:0", ActualPos: "seq:1", RemovedThroughSeq: 1,
+	}
+	if err := tree.smxEng.RecordHistoryGap(ctx, gap); err != nil {
+		t.Fatal(err)
+	}
+	job, err := manager.RebuildHistoryGap(ctx, target, gap.GapID, GapRebuildOptions{
+		SourceNodeID: source, TargetNodeID: target, RepairMode: model.RepairModeSourceWins,
+	})
+	if err != nil || job == nil || job.Status != model.GapJobVerified || !job.CurrentStateVerified || job.HistoryComplete {
+		t.Fatalf("verified rebuild could not resolve receiver gap: %+v %v", job, err)
+	}
+	for _, id := range []string{"one", "two"} {
+		row, err := tree.smxDB.GetRowByPK(ctx, "replay_orders", "id", id)
+		if err != nil || row["status"] != "published" {
+			t.Fatalf("receiver row %s remains inconsistent: %v %v", id, row, err)
+		}
+	}
+	gaps, err := tree.smxEng.HistoryGaps(ctx)
+	if err != nil || len(gaps) != 1 || gaps[0].Status != model.GapStatusResolved {
+		t.Fatalf("receiver gap remains open after verification: %+v %v", gaps, err)
+	}
+}
+
 func TestDoc10RepairNoopSurvivesControlPlaneRestart(t *testing.T) {
 	ctx, tree := setupFourNodeOwnershipCluster(t, []string{
 		"CREATE TABLE noop_orders (id TEXT PRIMARY KEY, status TEXT)",
@@ -149,5 +198,45 @@ func TestDoc10RepairNoopSurvivesControlPlaneRestart(t *testing.T) {
 	_, fresh, err := restarted.RepairNodesWithID(ctx, "noop_orders", source, target, mode, "new-repair")
 	if err != nil || fresh.AppliedCount != 1 || fresh.VerifyStatus != "CONSISTENT" {
 		t.Fatalf("a new repair ID did not process new drift: %+v %v", fresh, err)
+	}
+}
+
+func TestRepairWholeDBExpiredChildReceiptsKeepOriginalWork(t *testing.T) {
+	ctx, tree := setupFourNodeOwnershipCluster(t, []string{
+		"CREATE TABLE quota_orders (id TEXT PRIMARY KEY, status TEXT)",
+		"CREATE TABLE quota_items (id TEXT PRIMARY KEY, status TEXT)",
+	}, []*rules.SyncRule{
+		{ID: "orders", TableName: "quota_orders", PrimaryKey: "id", Enabled: true, ScopeType: rules.ScopeBroadcast},
+		{ID: "items", TableName: "quota_items", PrimaryKey: "id", Enabled: true, ScopeType: rules.ScopeBroadcast},
+	}, nil, nil)
+	topo := tree.gEng.Config().Topology
+	source, target := topo.Nodes["group-hq"], topo.Nodes["branch-smx"]
+	const id, mode = "whole-repair-expiry", model.RepairModeSourceWins
+	for _, table := range []string{"quota_orders", "quota_items"} {
+		if err := tree.gDB.DirectUpsertRow(ctx, table, "id", map[string]any{"id": "planned", "status": "draft"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := tree.gAgent.RepairWholeDatabaseBetweenWithID(ctx, source, target, mode, id)
+	if err != nil || !report.Consistent || report.TotalAppliedRows != 2 {
+		t.Fatalf("initial phased repair: %+v %v", report, err)
+	}
+	if err := tree.gDB.ExecDDL(ctx, "UPDATE _sync_config_store SET version=0 WHERE substr(config_key,1,14)='repair_expiry:'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tree.gAgent.RunSidecarGC(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.gDB.DirectUpsertRow(ctx, "quota_items", "id", map[string]any{"id": "new", "status": "draft"}); err != nil {
+		t.Fatal(err)
+	}
+	restarted := server.NewNodeAgent(tree.gEng, "ownership-sec", false, time.Second)
+	t.Cleanup(restarted.Stop)
+	report, err = restarted.RepairWholeDatabaseBetweenWithID(ctx, source, target, mode, id)
+	if err != nil || report.VerifyStatus != "DRIFT_REMAINING" || report.TotalAppliedRows != 2 {
+		t.Fatalf("retry lost the original phase outcomes: %+v %v", report, err)
+	}
+	if row, err := tree.smxDB.GetRowByPK(ctx, "quota_items", "id", "new"); err != nil || row != nil {
+		t.Fatalf("retry changed the new row: %v %v", row, err)
 	}
 }

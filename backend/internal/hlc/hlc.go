@@ -144,10 +144,31 @@ func (c *Clock) bumpLogicalLocked() {
 	c.last.Logical++
 }
 
-// Now generates a monotonically increasing HLC timestamp for a local event.
-func (c *Clock) Now() Timestamp {
+// Restore accepts a trusted committed timestamp from this node's storage.
+// A wall-clock correction must not lower a previously committed version.
+func (c *Clock) Restore(floor Timestamp) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.restoreLocked(floor)
+}
+
+func (c *Clock) restoreLocked(floor Timestamp) {
+	floor.NodeID = c.nodeID
+	if Compare(floor, c.last) > 0 {
+		c.last = floor
+	}
+}
+
+// Now generates a monotonically increasing HLC timestamp for a local event.
+func (c *Clock) Now() Timestamp {
+	return c.NowAfter(Timestamp{})
+}
+
+// NowAfter issues a timestamp above a committed row version as well as the node clock.
+func (c *Clock) NowAfter(floor Timestamp) Timestamp {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.restoreLocked(floor)
 
 	pt := c.safeNowMS()
 	if pt > c.last.PhysicalMS {
@@ -207,16 +228,26 @@ func (c *Clock) Update(remote Timestamp) Timestamp {
 	return c.last
 }
 
+// CheckFutureDrift atomically inspects whether remote's physical timestamp exceeds
+// local physical time + maxDriftMS, returning (exceeds, signedDrift, maxDrift).
+func (c *Clock) CheckFutureDrift(remote Timestamp) (bool, time.Duration, time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.maxDriftMS <= 0 || remote.IsZero() {
+		return false, 0, time.Duration(c.maxDriftMS) * time.Millisecond
+	}
+	nowMS := c.safeNowMS()
+	drift := time.Duration(remote.PhysicalMS-nowMS) * time.Millisecond
+	maxDrift := time.Duration(c.maxDriftMS) * time.Millisecond
+	return remote.PhysicalMS > nowMS+c.maxDriftMS, drift, maxDrift
+}
+
 // ExceedsMaxDrift reports whether remote's physical timestamp exceeds local physical time + maxDriftMS.
 // Receivers use this to reject runaway future-clock events (e.g. broken CMOS year 2099) into DLQ
 // before persisting unclamped future timestamps into _sync_row_meta or relaying them across the tree.
 func (c *Clock) ExceedsMaxDrift(remote Timestamp) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.maxDriftMS <= 0 || remote.IsZero() {
-		return false
-	}
-	return remote.PhysicalMS > c.safeNowMS()+c.maxDriftMS
+	exceeds, _, _ := c.CheckFutureDrift(remote)
+	return exceeds
 }
 
 // Current returns the most recent HLC timestamp without advancing it.

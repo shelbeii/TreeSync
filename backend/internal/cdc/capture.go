@@ -502,6 +502,12 @@ func (c *WatermarkPollCapture) Poll(ctx context.Context, db storage.DBAdapter, l
 		seen := c.confirmedSnapshot[r.TableName]
 		lastScannedPK := afterPK
 
+		if len(rows) > 0 {
+			if _, ok := rows[0][c.watermarkCol]; !ok {
+				readErrors = append(readErrors, fmt.Errorf("watermark scan %s: required column %q is missing", r.TableName, c.watermarkCol))
+				continue
+			}
+		}
 		for idx, row := range rows {
 			pk := extractWatermarkPK(row, pkCols)
 			lastScannedPK = pk

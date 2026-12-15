@@ -239,7 +239,9 @@ func (a *SQLiteAdapter) commitLocalCaptureBatchInternal(ctx context.Context, ite
 	}()
 
 	emitted := 0
+	var clockFloor hlc.Timestamp
 	for _, it := range items {
+		clockFloor = rowMetaClock(clockFloor, it.RowMeta)
 		if it.RowMeta != nil {
 			isDel := 0
 			if conflict.IsDeletedRowMeta(it.RowMeta) {
@@ -265,6 +267,8 @@ func (a *SQLiteAdapter) commitLocalCaptureBatchInternal(ctx context.Context, ite
 		}
 		if it.Event != nil {
 			evt := it.Event
+			clockFloor = latestClock(clockFloor, evt.HLC)
+			evt.SeqID = 0
 			res, err := tx.ExecContext(ctx, `
 				INSERT OR IGNORE INTO _sync_outbox(
 					event_id, table_name, op, pk_column, pk_value, owner_node_id, old_owner_node_id,
@@ -320,6 +324,9 @@ func (a *SQLiteAdapter) commitLocalCaptureBatchInternal(ctx context.Context, ite
 		}
 	}
 
+	if err := persistClockFloor(ctx, tx, "_sync_config_store", "sqlite", clockFloor); err != nil {
+		return 0, err
+	}
 	if err := commitLeaderWrite(ctx, tx, "_sync_leader_lease", "sqlite"); err != nil {
 		return 0, err
 	}
@@ -387,6 +394,7 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 		return BatchApplyResult{}, err
 	}
 
+	var clockFloor hlc.Timestamp
 	for _, it := range pending {
 		if it.CheckTarget != nil {
 			pkCols, _ := ParsePrimaryKeys(it.Event.PKColumn)
@@ -403,6 +411,20 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 				continue
 			}
 		}
+		if it.PendingConflict != nil {
+			claimed, queued, err := queueManualConflictTx(ctx, tx, "sqlite", "_sync_applied_events", "_sync_conflicts", it)
+			if err != nil {
+				return BatchApplyResult{}, err
+			}
+			if !claimed {
+				res.SkippedIdemp++
+				continue
+			}
+			if queued {
+				res.ConflictsQueued++
+			}
+		}
+		clockFloor = rowMetaClock(latestClock(clockFloor, it.Event.HLC), it.NewMeta)
 		if it.Action == string(conflict.ActionApplyRemote) || it.Action == string(conflict.ActionApplyMerged) {
 			switch it.Event.Op {
 			case model.OpDelete, model.OpRevokeDelete:
@@ -427,11 +449,18 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 		if status == "" {
 			status = it.Action
 		}
-		if _, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO _sync_applied_events(event_id, table_name, pk_value, origin_node_id, hlc, status)
-			VALUES (?, ?, ?, ?, ?, ?)`,
-			it.Event.EventID, it.Event.TableName, it.Event.PKValue, it.Event.OriginNodeID, it.Event.HLC.String(), status); err != nil {
-			return BatchApplyResult{}, err
+		if it.PendingConflict == nil {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT OR IGNORE INTO _sync_applied_events(event_id, table_name, pk_value, origin_node_id, hlc, status)
+				VALUES (?, ?, ?, ?, ?, ?)`,
+				it.Event.EventID, it.Event.TableName, it.Event.PKValue, it.Event.OriginNodeID, it.Event.HLC.String(), status); err != nil {
+				return BatchApplyResult{}, err
+			}
+		}
+		if it.ResolveConflictID != "" {
+			if err := resolveManualConflictTx(ctx, tx, "sqlite", "_sync_conflicts", it); err != nil {
+				return BatchApplyResult{}, err
+			}
 		}
 		if it.Action == string(conflict.ActionApplyRemote) || it.Action == string(conflict.ActionApplyMerged) || it.Action == string(conflict.ActionKeepLocal) {
 			res.Applied++
@@ -491,6 +520,9 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 		return BatchApplyResult{}, err
 	}
 
+	if err := persistClockFloor(ctx, tx, "_sync_config_store", "sqlite", clockFloor); err != nil {
+		return BatchApplyResult{}, err
+	}
 	if err := commitLeaderWrite(ctx, tx, "_sync_leader_lease", "sqlite"); err != nil {
 		return BatchApplyResult{}, err
 	}

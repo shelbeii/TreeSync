@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/treesync/treesync/internal/conflict"
+	"github.com/treesync/treesync/internal/hlc"
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/rules"
 )
@@ -52,6 +53,8 @@ type DBAdapter interface {
 
 	// Sync-guarded atomic apply: checks idempotency, applies DML with loop suppression, updates _sync_applied_events & _sync_row_meta
 	IsEventApplied(ctx context.Context, eventID string) (bool, error)
+	// For REPAIR_UPSERT with ExpectedAbsent, an existing target counts as skipped.
+	// The primary key absence check and insert must share the write transaction.
 	ApplyRemoteEventTx(ctx context.Context, evt model.SyncEvent, action string, finalData map[string]any, newMeta *conflict.RowMeta) (alreadyApplied bool, err error)
 	MarkEventApplied(ctx context.Context, evt model.SyncEvent, status string) error
 
@@ -72,6 +75,7 @@ type DBAdapter interface {
 
 	// Conflicts
 	SaveConflict(ctx context.Context, rec model.ConflictRecord) error
+	QueueManualConflict(ctx context.Context, evt model.SyncEvent, rec model.ConflictRecord) (queued bool, err error)
 	ListConflicts(ctx context.Context, status string, limit int) ([]model.ConflictRecord, error)
 	GetConflict(ctx context.Context, conflictID string) (*model.ConflictRecord, error)
 	UpdateConflictResolution(ctx context.Context, conflictID, status, resolution string, mergedData map[string]any) error
@@ -87,6 +91,7 @@ type DBAdapter interface {
 	// Config persistence
 	SaveConfig(ctx context.Context, key string, version int64, payload []byte) error
 	LoadConfig(ctx context.Context, key string) (version int64, payload []byte, found bool, err error)
+	LoadClockFloor(ctx context.Context) (hlc.Timestamp, error)
 
 	// Safe watermark-bounded history retention GC (never deletes outbox events above min peer checkpoint)
 	PruneHistory(ctx context.Context, maxOutboxSeq int64, outboxBefore, appliedBefore time.Time) (outboxDeleted int64, appliedDeleted int64, err error)
@@ -131,8 +136,15 @@ func OpenAdapterWithAdapterOptions(driver string, opts AdapterOptions) (DBAdapte
 // FilterColumnsForTarget filters row columns against existing target table columns
 // according to the rule's SchemaMismatchPolicy.
 func FilterColumnsForTarget(row map[string]any, targetCols []string, policy rules.SchemaMismatchPolicy) (map[string]any, error) {
+	filtered, _, err := FilterColumnsForTargetWithDropped(row, targetCols, policy)
+	return filtered, err
+}
+
+// FilterColumnsForTargetWithDropped filters row columns against existing target table columns
+// according to the rule's SchemaMismatchPolicy and returns the sorted list of dropped missing columns.
+func FilterColumnsForTargetWithDropped(row map[string]any, targetCols []string, policy rules.SchemaMismatchPolicy) (map[string]any, []string, error) {
 	if row == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	colSet := make(map[string]bool, len(targetCols))
 	for _, c := range targetCols {
@@ -147,11 +159,13 @@ func FilterColumnsForTarget(row map[string]any, targetCols []string, policy rule
 			missing = append(missing, k)
 		}
 	}
-	if len(missing) > 0 && policy == rules.SchemaSendToDLQ {
+	if len(missing) > 0 {
 		sort.Strings(missing)
-		return nil, fmt.Errorf("schema mismatch: target table missing columns %v", missing)
+		if policy == rules.SchemaSendToDLQ {
+			return nil, missing, fmt.Errorf("schema mismatch: target table missing columns %v", missing)
+		}
 	}
-	return filtered, nil
+	return filtered, missing, nil
 }
 
 func marshalJSON(v any) string {

@@ -9,6 +9,8 @@ import (
 
 var ErrLeaseFenced = errors.New("write rejected because the leader lease changed or expired")
 
+const mysqlLeaseClockMillis = "TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(3)) DIV 1000"
+
 type leaderFence struct {
 	key, holder string
 	term        int64
@@ -41,7 +43,7 @@ func checkLeaderFence(ctx context.Context, tx *sql.Tx, table, dialect string) er
 	lock := ""
 	switch dialect {
 	case "mysql":
-		clock = "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)"
+		clock = mysqlLeaseClockMillis
 		lock = " LOCK IN SHARE MODE"
 	case "postgres":
 		arg = "$1"
@@ -73,11 +75,30 @@ func commitLeaderWrite(ctx context.Context, tx *sql.Tx, table, dialect string) e
 	return tx.Commit()
 }
 
+// beginFencedWrite checks the actual connection before MySQL statements can
+// change either transactional or non-transactional tables.
+func beginFencedWrite(ctx context.Context, db interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}, dialect string, options *sql.TxOptions) (*sql.Tx, error) {
+	tx, err := db.BeginTx(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	if dialect == "mysql" {
+		if err := checkMySQLBinlogSource(ctx, tx); err != nil {
+			_ = tx.Rollback()
+			return nil, err
+		}
+	}
+	return tx, nil
+}
+
 func withLeaderWrite(ctx context.Context, db *sql.DB, table, dialect string, write func(sqlExecer) error) error {
-	if _, ok := ctx.Value(leaderFenceKey{}).(leaderFence); !ok {
+	checkSource := dialect == "mysql" && mysqlBinlogSource(ctx) != ""
+	if _, ok := ctx.Value(leaderFenceKey{}).(leaderFence); !ok && !checkSource {
 		return write(db)
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := beginFencedWrite(ctx, db, dialect, nil)
 	if err != nil {
 		return err
 	}
@@ -89,7 +110,7 @@ func withLeaderWrite(ctx context.Context, db *sql.DB, table, dialect string, wri
 }
 
 func execLeaderWrite(ctx context.Context, db *sql.DB, table, dialect, query string, args ...any) (sql.Result, error) {
-	if _, ok := ctx.Value(leaderFenceKey{}).(leaderFence); !ok {
+	if _, ok := ctx.Value(leaderFenceKey{}).(leaderFence); !ok && (dialect != "mysql" || mysqlBinlogSource(ctx) == "") {
 		return db.ExecContext(ctx, query, args...)
 	}
 	var result sql.Result
@@ -125,6 +146,9 @@ func (a *MySQLAdapter) withLeaderDDL(ctx context.Context, ddl func() error) erro
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkMySQLBinlogSource(ctx, tx); err != nil {
+		return err
+	}
 	if err := checkLeaderFence(ctx, tx, a.sysTable("_sync_leader_lease"), "mysql"); err != nil {
 		return err
 	}

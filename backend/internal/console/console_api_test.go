@@ -25,6 +25,31 @@ import (
 	"github.com/treesync/treesync/internal/transport"
 )
 
+func TestWorkbenchPreservesExactKeysAndCells(t *testing.T) {
+	rows := &transport.RemoteTableRowsResponse{
+		PKCol: "id", Rows: []map[string]any{
+			{"id": int64(9007199254740992), "count": int64(12)},
+			{"id": int64(9007199254740993), "count": uint64(18446744073709551615)},
+		},
+	}
+	prepareWorkbenchRows(rows)
+	if rows.RowKeys[0] != "9007199254740992" || rows.RowKeys[1] != "9007199254740993" ||
+		rows.Rows[0]["count"] != int64(12) || rows.Rows[1]["count"] != "18446744073709551615" {
+		t.Fatalf("workbench response lost precision: %+v", rows)
+	}
+	composite := &transport.RemoteTableRowsResponse{
+		PKCol: "dept,ticket", Rows: []map[string]any{
+			{"dept": "a|b", "ticket": "c"},
+			{"dept": "a", "ticket": "b|c"},
+		},
+	}
+	prepareWorkbenchRows(composite)
+	if composite.RowKeys[0] != storage.EncodePKValues([]string{"a|b", "c"}) ||
+		composite.RowKeys[1] != storage.EncodePKValues([]string{"a", "b|c"}) || composite.RowKeys[0] == composite.RowKeys[1] {
+		t.Fatalf("workbench did not use canonical composite keys: %v", composite.RowKeys)
+	}
+}
+
 // REG-13: Control Plane HTTP API (API-Only), DSN Redaction, Prometheus Metrics & Data-Plane HMAC Auth Verification
 func TestREG13_ControlPlaneAPIAndHMACSecurity(t *testing.T) {
 	mgr, err := cluster.NewDemoClusterManager(t.TempDir(), "api-secret", 30*time.Second)
@@ -71,6 +96,9 @@ func TestREG13_ControlPlaneAPIAndHMACSecurity(t *testing.T) {
 		`treesync_gc_pruned_total{table="dlq"}`,
 		`treesync_gc_pruned_total{table="row_meta_tombstones"}`,
 		"treesync_outbox_backlog_rows ",
+		`treesync_schema_extra_cols_dropped_total{node="group-hq"}`,
+		`treesync_raw_capture_paused_no_rules{node="group-hq"}`,
+		`treesync_raw_capture_unmatched_discarded_total{node="group-hq"}`,
 	} {
 		if rec.Code != http.StatusOK || !strings.Contains(metricsBody, want) {
 			t.Fatalf("metrics missing %q: code=%d body=%s", want, rec.Code, metricsBody)
@@ -531,6 +559,7 @@ func TestREG17_NodeThreeStateStatusToggleAndProbe(t *testing.T) {
 
 	// 6. Bring up a live mock peer endpoint, point branch-dead to it, and call /probe -> online + config_synced!
 	var configApplied atomic.Bool
+	var captureUnavailable atomic.Bool
 	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/sync/health":
@@ -545,6 +574,13 @@ func TestREG17_NodeThreeStateStatusToggleAndProbe(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(model.PullResponse{FromNodeID: "branch-dead", Events: []model.SyncEvent{}})
 		case "/api/v1/sync/push":
 			_ = json.NewEncoder(w).Encode(model.PushResponse{Applied: 0})
+		case "/api/v1/sync/trigger":
+			if captureUnavailable.Load() {
+				w.Header().Set("X-TreeSync-Error", transport.CaptureUnavailableCode)
+				http.Error(w, "capture reconnecting", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "synced"})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 		}
@@ -568,6 +604,21 @@ func TestREG17_NodeThreeStateStatusToggleAndProbe(t *testing.T) {
 	}
 	if !probeRes.Online || !probeRes.Reachable || probeRes.Status != model.NodeStatusOnline || !probeRes.ConfigSynced || !configApplied.Load() {
 		t.Fatalf("expected probe on recovered peer to succeed and push config, got %+v (configApplied=%v)", probeRes, configApplied.Load())
+	}
+	captureUnavailable.Store(true)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/sync/trigger", nil))
+	if err := json.Unmarshal(rec.Body.Bytes(), &syncResp); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || syncResp.Status != "incomplete" || !strings.Contains(syncResp.Errors["branch-dead"], "capture reconnecting") {
+		t.Fatalf("expected a reported capture failure from the reachable peer: HTTP %d %+v", rec.Code, syncResp)
+	}
+	_, currentNodes := mgr.ListNodesWithStatus(context.Background())
+	for _, node := range currentNodes {
+		if node.ID == "branch-dead" && (!node.Reachable || !node.Online || node.Status != model.NodeStatusOnline) {
+			t.Fatalf("capture error incorrectly marked the node unreachable: %+v", node)
+		}
 	}
 }
 
@@ -745,12 +796,12 @@ func TestREG18_WorkbenchPaginationSearchTruncationAndRemoteProxy(t *testing.T) {
 
 // REG-19: Verify pairwise Merkle reconciliation repair propagates cleanly to ALL other relevant
 // nodes in the N-level tree across EVERY combination:
-//   1. Station -> Branch (orchestrated from Group HQ) => propagates UP to Group HQ (both upsert & SOURCE_WINS delete)
-//   2. Branch -> Station (orchestrated from Group HQ) => propagates UP to Group HQ (origin relay seed, zero DML on origin)
-//   3. Group -> Branch => propagates DOWN to Station
-//   4. Group -> Station => propagates through intermediate Branch
-//   5. Branch -> Group => propagates DOWN to Station (origin relay seed)
-//   6. BROADCAST table (sys_dict) Station -> Branch => propagates across ALL 6 nodes (incl. sibling branch & stations)
+//  1. Station -> Branch (orchestrated from Group HQ) => propagates UP to Group HQ (both upsert & SOURCE_WINS delete)
+//  2. Branch -> Station (orchestrated from Group HQ) => propagates UP to Group HQ (origin relay seed, zero DML on origin)
+//  3. Group -> Branch => propagates DOWN to Station
+//  4. Group -> Station => propagates through intermediate Branch
+//  5. Branch -> Group => propagates DOWN to Station (origin relay seed)
+//  6. BROADCAST table (sys_dict) Station -> Branch => propagates across ALL 6 nodes (incl. sibling branch & stations)
 func TestREG19_ReconcileRepairFullTreePropagation(t *testing.T) {
 	mgr, err := cluster.NewDemoClusterManager(t.TempDir(), "reconcile-tree-sec", 30*time.Second)
 	if err != nil {
@@ -1047,11 +1098,15 @@ func TestREG21_ControlPlaneAuthRBACRedactionAndSecurityHardening(t *testing.T) {
 	defer mgr.Close()
 
 	srv := NewServerWithOptions(mgr, ServerOptions{
-		AdminToken:          "admin-tok-2026",
-		ReadOnlyToken:       "ro-tok-2026",
-		EnableDemoEndpoints: false,
+		DefaultAdminUsername:           "admin",
+		DefaultAdminPassword:           "AdminTok#2026",
+		DefaultAdminMustChangePassword: boolPtr(false),
+		EnableDemoEndpoints:            false,
 	})
 	handler := srv.Handler()
+
+	adminTok, _ := testLogin(t, handler, "admin", "AdminTok#2026")
+	roTok, _ := testCreateAndLoginUser(t, handler, adminTok, "ro_user", "ViewerInit#1", "ViewerTok#2026", "viewer")
 
 	// 1. Public /healthz, /readyz, /api/v1/auth/status work without token
 	for _, p := range []string{"/healthz", "/readyz", "/api/v1/auth/status"} {
@@ -1069,20 +1124,20 @@ func TestREG21_ControlPlaneAuthRBACRedactionAndSecurityHardening(t *testing.T) {
 		t.Fatalf("expected 401 without token, got %d", rec.Code)
 	}
 
-	// 3. ReadOnlyToken allows GET but blocks POST with 403
+	// 3. Viewer role allows GET but blocks POST with 403
 	reqRO := httptest.NewRequest(http.MethodGet, "/api/v1/cluster/overview", nil)
-	reqRO.Header.Set("Authorization", "Bearer ro-tok-2026")
+	reqRO.Header.Set("Authorization", "Bearer "+roTok)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, reqRO)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("readonly token GET expected 200, got %d", rec.Code)
+		t.Fatalf("viewer session GET expected 200, got %d", rec.Code)
 	}
 	reqROWrite := httptest.NewRequest(http.MethodPost, "/api/v1/sync/trigger", nil)
-	reqROWrite.Header.Set("Authorization", "Bearer ro-tok-2026")
+	reqROWrite.Header.Set("Authorization", "Bearer "+roTok)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, reqROWrite)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("readonly token POST expected 403, got %d", rec.Code)
+		t.Fatalf("viewer session POST expected 403, got %d", rec.Code)
 	}
 
 	doAdmin := func(method, path, body string) *httptest.ResponseRecorder {
@@ -1093,7 +1148,7 @@ func TestREG21_ControlPlaneAuthRBACRedactionAndSecurityHardening(t *testing.T) {
 			rdr = bytes.NewReader(nil)
 		}
 		req := httptest.NewRequest(method, path, rdr)
-		req.Header.Set("Authorization", "Bearer admin-tok-2026")
+		req.Header.Set("Authorization", "Bearer "+adminTok)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
 		return rr

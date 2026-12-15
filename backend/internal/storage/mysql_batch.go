@@ -108,6 +108,11 @@ func (a *MySQLAdapter) BatchCheckApplied(ctx context.Context, eventIDs []string)
 	if len(eventIDs) == 0 {
 		return result, nil
 	}
+	reader, release, err := a.binlogSourceReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	const chunkSize = 500
 	for start := 0; start < len(eventIDs); start += chunkSize {
 		end := start + chunkSize
@@ -122,7 +127,7 @@ func (a *MySQLAdapter) BatchCheckApplied(ctx context.Context, eventIDs []string)
 			args[i] = id
 		}
 		q := fmt.Sprintf(`SELECT event_id FROM %s WHERE event_id IN (%s)`, a.sysTable("_sync_applied_events"), strings.Join(ph, ","))
-		rows, err := a.db.QueryContext(ctx, q, args...)
+		rows, err := reader.QueryContext(ctx, q, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -148,6 +153,11 @@ func (a *MySQLAdapter) BatchGetRowMeta(ctx context.Context, tableName string, pk
 	if len(pkVals) == 0 {
 		return result, nil
 	}
+	reader, release, err := a.binlogSourceReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	const chunkSize = 400
 	for start := 0; start < len(pkVals); start += chunkSize {
 		end := start + chunkSize
@@ -165,7 +175,7 @@ func (a *MySQLAdapter) BatchGetRowMeta(ctx context.Context, tableName string, pk
 		q := fmt.Sprintf(`
 			SELECT pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
 			FROM %s WHERE table_name = ? AND pk_value IN (%s)`, a.sysTable("_sync_row_meta"), strings.Join(ph, ","))
-		rows, err := a.db.QueryContext(ctx, q, args...)
+		rows, err := reader.QueryContext(ctx, q, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -221,7 +231,7 @@ func (a *MySQLAdapter) commitLocalCaptureBatchInternal(ctx context.Context, item
 }
 
 func (a *MySQLAdapter) commitLocalCaptureBatchTxOnce(ctx context.Context, items []BatchCaptureItem, deleteRawUpTo int64, deleteRawIDs []int64) (int, error) {
-	tx, err := a.db.BeginTx(ctx, nil)
+	tx, err := beginFencedWrite(ctx, a.db, "mysql", nil)
 	if err != nil {
 		return 0, err
 	}
@@ -230,15 +240,17 @@ func (a *MySQLAdapter) commitLocalCaptureBatchTxOnce(ctx context.Context, items 
 			_ = tx.Rollback()
 		}
 	}()
-
 	metas := make([]*conflict.RowMeta, 0, len(items))
 	outboxEvts := make([]*model.SyncEvent, 0, len(items))
 	originApplied := make([]model.SyncEvent, 0, len(items))
+	var clockFloor hlc.Timestamp
 	for _, it := range items {
+		clockFloor = rowMetaClock(clockFloor, it.RowMeta)
 		if it.RowMeta != nil {
 			metas = append(metas, it.RowMeta)
 		}
 		if it.Event != nil {
+			clockFloor = latestClock(clockFloor, it.Event.HLC)
 			it.Event.SeqID = 0
 			outboxEvts = append(outboxEvts, it.Event)
 			if it.MarkOrigin {
@@ -281,6 +293,9 @@ func (a *MySQLAdapter) commitLocalCaptureBatchTxOnce(ctx context.Context, items 
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE raw_id <= ?`, a.sysTable("_sync_raw_capture")), deleteRawUpTo); err != nil {
 			return 0, err
 		}
+	}
+	if err := persistClockFloor(ctx, tx, a.sysTable("_sync_config_store"), "mysql", clockFloor); err != nil {
+		return 0, err
 	}
 	if err := commitLeaderWrite(ctx, tx, a.sysTable("_sync_leader_lease"), "mysql"); err != nil {
 		return 0, err
@@ -368,7 +383,7 @@ func (a *MySQLAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Batch
 	}
 	defer resetMySQLApplyingSession(conn)
 
-	tx, err := conn.BeginTx(ctx, txOptions)
+	tx, err := beginFencedWrite(ctx, conn, "mysql", txOptions)
 	if err != nil {
 		return BatchApplyResult{}, err
 	}
@@ -412,6 +427,19 @@ func (a *MySQLAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Batch
 				continue
 			}
 		}
+		if it.PendingConflict != nil {
+			claimed, queued, err := queueManualConflictTx(ctx, tx, "mysql", a.sysTable("_sync_applied_events"), a.sysTable("_sync_conflicts"), it)
+			if err != nil {
+				return BatchApplyResult{}, err
+			}
+			if !claimed {
+				res.SkippedIdemp++
+				continue
+			}
+			if queued {
+				res.ConflictsQueued++
+			}
+		}
 		pending = append(pending, it)
 	}
 	if len(pending) == 0 {
@@ -433,13 +461,22 @@ func (a *MySQLAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Batch
 	relayEvts := make([]*model.SyncEvent, 0, len(pending))
 
 	didBusinessDML := false
+	var clockFloor hlc.Timestamp
 	for _, it := range pending {
+		clockFloor = rowMetaClock(latestClock(clockFloor, it.Event.HLC), it.NewMeta)
 		status := it.ApplyStatus
 		if status == "" {
 			status = it.Action
 		}
-		appliedEvts = append(appliedEvts, it.Event)
-		appliedStatuses = append(appliedStatuses, status)
+		if it.PendingConflict == nil {
+			appliedEvts = append(appliedEvts, it.Event)
+			appliedStatuses = append(appliedStatuses, status)
+		}
+		if it.ResolveConflictID != "" {
+			if err := resolveManualConflictTx(ctx, tx, "mysql", a.sysTable("_sync_conflicts"), it); err != nil {
+				return BatchApplyResult{}, err
+			}
+		}
 		if it.NewMeta != nil {
 			metas = append(metas, it.NewMeta)
 		}
@@ -478,6 +515,9 @@ func (a *MySQLAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Batch
 		}
 	}
 
+	if err := persistClockFloor(ctx, tx, a.sysTable("_sync_config_store"), "mysql", clockFloor); err != nil {
+		return BatchApplyResult{}, err
+	}
 	if err := commitLeaderWrite(ctx, tx, a.sysTable("_sync_leader_lease"), "mysql"); err != nil {
 		return BatchApplyResult{}, err
 	}
@@ -794,7 +834,7 @@ func (a *MySQLAdapter) execMultiRowUpsert(ctx context.Context, tx *sql.Tx, table
 		if err != nil {
 			return err
 		}
-		if err := execMySQLPKBoundUpsert(ctx, tx, tableName, pkCols, pk, row, meta.pkTypes, meta.colTypes, loc, offsetTimestamp); err != nil {
+		if err := execMySQLPKBoundUpsert(ctx, tx, tableName, pkCols, pk, row, meta.pkTypes, meta.colTypes, loc, offsetTimestamp, false); err != nil {
 			return err
 		}
 	}

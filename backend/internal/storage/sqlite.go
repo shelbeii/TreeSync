@@ -30,6 +30,7 @@ func init() {
 // SQLiteAdapter implements DBAdapter using pure-Go modernc.org/sqlite (zero CGO).
 type SQLiteAdapter struct {
 	db          *sql.DB
+	dsn         string
 	mu          sync.Mutex // Serializes writes and session-guarded transactions cleanly for SQLite
 	pkTypeCache map[string]map[string]LogicalType
 }
@@ -49,7 +50,7 @@ func NewSQLiteAdapter(dsn string) (*SQLiteAdapter, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
-	return &SQLiteAdapter{db: db}, nil
+	return &SQLiteAdapter{db: db, dsn: dsn}, nil
 }
 
 func (a *SQLiteAdapter) DriverName() string { return "sqlite" }
@@ -186,6 +187,32 @@ func (a *SQLiteAdapter) InitSystemTables(ctx context.Context) error {
 			expires_at_ms INTEGER NOT NULL DEFAULT 0,
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		);`,
+		`CREATE TABLE IF NOT EXISTS _sync_users (
+			user_id TEXT PRIMARY KEY,
+			username TEXT NOT NULL UNIQUE,
+			display_name TEXT NOT NULL DEFAULT '',
+			password_hash TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT 'viewer',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			must_change_password INTEGER NOT NULL DEFAULT 0,
+			failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+			locked_until_ms INTEGER NOT NULL DEFAULT 0,
+			last_login_at_ms INTEGER NOT NULL DEFAULT 0,
+			created_at_ms INTEGER NOT NULL DEFAULT 0,
+			updated_at_ms INTEGER NOT NULL DEFAULT 0,
+			created_by TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE TABLE IF NOT EXISTS _sync_sessions (
+			token_hash TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			created_at_ms INTEGER NOT NULL DEFAULT 0,
+			expires_at_ms INTEGER NOT NULL DEFAULT 0,
+			last_seen_at_ms INTEGER NOT NULL DEFAULT 0,
+			client_ip TEXT NOT NULL DEFAULT '',
+			user_agent TEXT NOT NULL DEFAULT ''
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_sync_sessions_user ON _sync_sessions(user_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_sync_sessions_expires ON _sync_sessions(expires_at_ms);`,
 	}
 
 	for _, stmt := range stmts {
@@ -258,6 +285,45 @@ func (a *SQLiteAdapter) runSQLiteMigrationsLocked(ctx context.Context) error {
 			return err
 		}
 		if _, err := a.db.ExecContext(ctx, `INSERT OR IGNORE INTO _sync_schema_migrations(version, name) VALUES (2, 'row_meta_owner_node_id')`); err != nil {
+			return err
+		}
+	}
+	// Migration 3: Ensure _sync_users and _sync_sessions tables exist on upgraded SQLite nodes.
+	applied = 0
+	if err := a.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM _sync_schema_migrations WHERE version = 3`).Scan(&applied); err == nil && applied == 0 {
+		for _, ddl := range []string{
+			`CREATE TABLE IF NOT EXISTS _sync_users (
+				user_id TEXT PRIMARY KEY,
+				username TEXT NOT NULL UNIQUE,
+				display_name TEXT NOT NULL DEFAULT '',
+				password_hash TEXT NOT NULL,
+				role TEXT NOT NULL DEFAULT 'viewer',
+				enabled INTEGER NOT NULL DEFAULT 1,
+				must_change_password INTEGER NOT NULL DEFAULT 0,
+				failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+				locked_until_ms INTEGER NOT NULL DEFAULT 0,
+				last_login_at_ms INTEGER NOT NULL DEFAULT 0,
+				created_at_ms INTEGER NOT NULL DEFAULT 0,
+				updated_at_ms INTEGER NOT NULL DEFAULT 0,
+				created_by TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE TABLE IF NOT EXISTS _sync_sessions (
+				token_hash TEXT PRIMARY KEY,
+				user_id TEXT NOT NULL,
+				created_at_ms INTEGER NOT NULL DEFAULT 0,
+				expires_at_ms INTEGER NOT NULL DEFAULT 0,
+				last_seen_at_ms INTEGER NOT NULL DEFAULT 0,
+				client_ip TEXT NOT NULL DEFAULT '',
+				user_agent TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_sync_sessions_user ON _sync_sessions(user_id)`,
+			`CREATE INDEX IF NOT EXISTS idx_sync_sessions_expires ON _sync_sessions(expires_at_ms)`,
+		} {
+			if _, err := a.db.ExecContext(ctx, ddl); err != nil {
+				return err
+			}
+		}
+		if _, err := a.db.ExecContext(ctx, `INSERT OR IGNORE INTO _sync_schema_migrations(version, name) VALUES (3, 'console_users_and_sessions')`); err != nil {
 			return err
 		}
 	}
@@ -863,6 +929,9 @@ func (a *SQLiteAdapter) IsEventApplied(ctx context.Context, eventID string) (boo
 }
 
 func (a *SQLiteAdapter) ApplyRemoteEventTx(ctx context.Context, evt model.SyncEvent, action string, finalData map[string]any, newMeta *conflict.RowMeta) (bool, error) {
+	if evt.Op == model.OpRepairUpsert && evt.ExpectedAbsent {
+		return applyAbsentRow(ctx, a, BatchApplyItem{Event: evt, Action: action, FinalData: finalData, NewMeta: newMeta})
+	}
 	if err := ValidateIdentifier(evt.TableName); err != nil {
 		return false, err
 	}
@@ -958,6 +1027,9 @@ func (a *SQLiteAdapter) ApplyRemoteEventTx(ctx context.Context, evt model.SyncEv
 		}
 	}
 
+	if err := persistClockFloor(ctx, tx, "_sync_config_store", "sqlite", rowMetaClock(evt.HLC, newMeta)); err != nil {
+		return false, err
+	}
 	if err := commitLeaderWrite(ctx, tx, "_sync_leader_lease", "sqlite"); err != nil {
 		return false, err
 	}
@@ -1031,29 +1103,10 @@ func (a *SQLiteAdapter) UpsertRowMeta(ctx context.Context, meta *conflict.RowMet
 }
 
 func (a *SQLiteAdapter) AppendOutbox(ctx context.Context, evt *model.SyncEvent) (int64, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	res, err := execLeaderWrite(ctx, a.db, "_sync_leader_lease", "sqlite", `
-		INSERT OR IGNORE INTO _sync_outbox(
-			event_id, table_name, op, pk_column, pk_value, owner_node_id, old_owner_node_id,
-			target_nodes_json, origin_node_id, origin_level, received_from, hops_json,
-			hlc_ts, hlc_logical, hlc_node, base_hlc, before_json, after_json, changed_cols_json, config_version
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		evt.EventID, evt.TableName, evt.Op, evt.PKColumn, evt.PKValue,
-		evt.OwnerNodeID, evt.OldOwnerNodeID, marshalJSON(evt.TargetNodes),
-		evt.OriginNodeID, evt.OriginLevel, evt.ReceivedFrom, marshalJSON(evt.Hops),
-		evt.HLC.PhysicalMS, evt.HLC.Logical, evt.HLC.NodeID, evt.BaseHLC.String(),
-		marshalJSON(evt.BeforeData), marshalJSON(evt.AfterData), marshalJSON(evt.ChangedCols), evt.ConfigVersion)
-	if err != nil {
+	if _, err := a.CommitLocalCaptureBatchTx(ctx, []BatchCaptureItem{{Event: evt}}, 0); err != nil {
 		return 0, err
 	}
-	if ra, _ := res.RowsAffected(); ra == 0 {
-		evt.SeqID = 0
-		return 0, nil
-	}
-	id, _ := res.LastInsertId()
-	evt.SeqID = id
-	return id, nil
+	return evt.SeqID, nil
 }
 
 func scanOutboxRows(rows *sql.Rows) ([]model.SyncEvent, error) {
@@ -1445,20 +1498,20 @@ func (a *SQLiteAdapter) PruneSidecar(ctx context.Context, policy SidecarPrunePol
 	chunk := normalizeGCChunkSize(policy.ChunkSize)
 
 	if policy.MaxOutboxSeq > 0 && !policy.OutboxBefore.IsZero() {
-		n, err := a.sqliteExecChunkedDelete(ctx, chunk,
-			`DELETE FROM _sync_outbox WHERE rowid IN (SELECT rowid FROM _sync_outbox WHERE seq_id <= ? AND created_at < ? LIMIT ?)`,
-			policy.MaxOutboxSeq, formatSQLiteUTC(policy.OutboxBefore))
+		n, err := pruneOutbox(ctx, a.db, "sqlite", "_sync_leader_lease", "_sync_outbox", "_sync_config_store",
+			formatSQLiteUTC(policy.OutboxBefore), min(chunk, DefaultGCChunkSize), false, policy)
+		rep.OutboxDeleted += n
 		if err != nil {
 			return rep, err
 		}
-		rep.OutboxDeleted += n
 	}
 	if !policy.ForceOutboxBefore.IsZero() {
-		n, err := pruneExpiredOutbox(ctx, a.db, "sqlite", "_sync_leader_lease", "_sync_outbox", "_sync_config_store", formatSQLiteUTC(policy.ForceOutboxBefore), min(chunk, 500), policy.BuildOutboxGaps)
+		n, err := pruneOutbox(ctx, a.db, "sqlite", "_sync_leader_lease", "_sync_outbox", "_sync_config_store",
+			formatSQLiteUTC(policy.ForceOutboxBefore), min(chunk, 500), true, policy)
+		rep.OutboxDeleted += n
 		if err != nil {
 			return rep, err
 		}
-		rep.OutboxDeleted += n
 	}
 	if !policy.AppliedBefore.IsZero() {
 		n, err := a.sqliteExecChunkedDelete(ctx, chunk,

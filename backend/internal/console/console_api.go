@@ -2,7 +2,6 @@ package console
 
 import (
 	"context"
-	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -34,26 +33,36 @@ import (
 
 const defaultControlPlaneMaxBodyBytes int64 = 4 * 1024 * 1024
 
-// ServerOptions configures optional security, RBAC, CORS, and TLS settings for the Control Plane API.
-// All security fields are opt-in: leaving AdminToken and ReadOnlyToken empty keeps zero-login-friction behavior.
+// ServerOptions configures security, account authentication, RBAC, CORS, and TLS settings for the Control Plane API.
+// By default, account-based authentication backed by the sidecar database is enabled.
 type ServerOptions struct {
-	AdminToken          string
-	ReadOnlyToken       string
-	AllowedOrigins      []string
-	EnableDemoEndpoints bool
-	MaxBodyBytes        int64
-	TLSConfig           *tls.Config
+	DisableAuth                    bool
+	DefaultAdminUsername           string
+	DefaultAdminPassword           string
+	DefaultAdminMustChangePassword *bool
+	SessionTTL                     time.Duration
+	MetricsToken                   string
+	AllowedOrigins                 []string
+	EnableDemoEndpoints            bool
+	MaxBodyBytes                   int64
+	TLSConfig                      *tls.Config
 }
 
 // Server exposes the TreeSync Control Plane REST API and Prometheus /metrics endpoint.
 // Frontend UI is deployed independently (e.g. via Ferry static/Nginx deployment) and talks to this API.
 type Server struct {
-	mgr  *cluster.Manager
-	opts ServerOptions
+	mgr   *cluster.Manager
+	opts  ServerOptions
+	store storage.AuthStore
+
+	adminSeedMu  sync.Mutex
+	adminChecked bool
+	adminSeeded  bool
 
 	tablesCacheMu sync.RWMutex
 	tablesCache   []storage.TableSummary
 	tablesCacheAt time.Time
+	auditReports  auditReportCache
 }
 
 func (s *Server) invalidateTablesCache() {
@@ -63,34 +72,60 @@ func (s *Server) invalidateTablesCache() {
 	s.tablesCacheMu.Unlock()
 }
 
-// NewServer creates a pure API Control Plane server with default demo/test options (no login wall, demo endpoints enabled).
+// NewServer creates an internal/test Control Plane server with authentication bypassed and demo endpoints enabled.
+// Production `serve` and `demo` entrypoints use NewServerWithOptions with sidecar account authentication enabled.
 func NewServer(mgr *cluster.Manager) *Server {
 	return NewServerWithOptions(mgr, ServerOptions{
+		DisableAuth:         true,
 		EnableDemoEndpoints: true,
 		MaxBodyBytes:        defaultControlPlaneMaxBodyBytes,
 	})
 }
 
-// NewServerWithOptions creates a Control Plane server with explicit optional auth, CORS, TLS, and production gating.
+// NewServerWithOptions creates a Control Plane server with sidecar DB account auth, RBAC, CORS, TLS, and production gating.
 func NewServerWithOptions(mgr *cluster.Manager, opts ServerOptions) *Server {
 	if opts.MaxBodyBytes <= 0 {
 		opts.MaxBodyBytes = defaultControlPlaneMaxBodyBytes
 	}
-	opts.AdminToken = strings.TrimSpace(opts.AdminToken)
-	opts.ReadOnlyToken = strings.TrimSpace(opts.ReadOnlyToken)
-	return &Server{mgr: mgr, opts: opts}
+	opts.DefaultAdminUsername = strings.TrimSpace(opts.DefaultAdminUsername)
+	opts.MetricsToken = strings.TrimSpace(opts.MetricsToken)
+	s := &Server{mgr: mgr, opts: opts}
+	if mgr != nil {
+		if root := mgr.RootAgent(); root != nil && root.Engine != nil {
+			s.store = storage.NewAuthStore(root.Engine.DB())
+			if !opts.DisableAuth && root.IsLeader() {
+				seedCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if err := s.ensureDefaultAdminSeeded(seedCtx); err != nil {
+					log.Printf("[TreeSync Auth] WARN: initial default admin seeding deferred: %v", err)
+				}
+				cancel()
+			}
+		}
+	}
+	return s
 }
 
-// Handler returns the root HTTP handler with recovery, CORS, body-size guard, optional Bearer RBAC auth, and API routing.
+// Handler returns the root HTTP handler with recovery, CORS, body-size guard, audit log, account RBAC auth, and API routing.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Service Info, Auth Status & Observability
+	// Service Info, Account Auth & Observability
 	mux.HandleFunc("GET /{$}", s.handleRoot)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	mux.HandleFunc("POST /api/v1/auth/change-password", s.handleChangePassword)
+
+	// Admin-Only User & Role Management (sidecar DB backed)
+	mux.HandleFunc("GET /api/v1/users", s.handleListUsers)
+	mux.HandleFunc("POST /api/v1/users", s.handleCreateUser)
+	mux.HandleFunc("PATCH /api/v1/users/{id}", s.handleUpdateUser)
+	mux.HandleFunc("POST /api/v1/users/{id}/reset-password", s.handleResetUserPassword)
+	mux.HandleFunc("POST /api/v1/users/{id}/unlock", s.handleUnlockUser)
+	mux.HandleFunc("DELETE /api/v1/users/{id}", s.handleDeleteUser)
 
 	// Overview, Runtime Diagnostics & Topology
 	mux.HandleFunc("GET /api/v1/cluster/overview", s.handleOverview)
@@ -142,6 +177,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/reconcile/repair", s.handleReconcileRepair)
 	mux.HandleFunc("POST /api/v1/reconcile/compare-db", s.handleReconcileCompareDB)
 	mux.HandleFunc("POST /api/v1/reconcile/repair-db", s.handleReconcileRepairDB)
+	mux.HandleFunc("GET "+auditReportPath+"{id}", s.handleAuditReportDetails)
+	mux.HandleFunc("GET "+auditReportPath+"{id}/rows/{row}", s.handleAuditReportDetails)
+	mux.HandleFunc("DELETE "+auditReportPath+"{id}", s.handleDiscardAuditReport)
 
 	// Event Ledger & DLQ
 	mux.HandleFunc("GET /api/v1/events", s.handleListEvents)
@@ -194,78 +232,10 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 				w.Header().Set("Vary", "Origin")
 			}
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-TreeSync-Token")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func (s *Server) authEnabled() bool {
-	return s.opts.AdminToken != "" || s.opts.ReadOnlyToken != ""
-}
-
-func extractRequestToken(r *http.Request) string {
-	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
-		if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
-			return strings.TrimSpace(auth[7:])
-		}
-		return auth
-	}
-	if tok := strings.TrimSpace(r.Header.Get("X-TreeSync-Token")); tok != "" {
-		return tok
-	}
-	// Support ?token= ONLY on /metrics for convenient Prometheus scrape config
-	if r.URL.Path == "/metrics" {
-		return strings.TrimSpace(r.URL.Query().Get("token"))
-	}
-	return ""
-}
-
-func (s *Server) resolveTokenRole(token string) string {
-	if !s.authEnabled() {
-		return "admin"
-	}
-	if token == "" {
-		return ""
-	}
-	if s.opts.AdminToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.opts.AdminToken)) == 1 {
-		return "admin"
-	}
-	if s.opts.ReadOnlyToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.opts.ReadOnlyToken)) == 1 {
-		return "readonly"
-	}
-	return ""
-}
-
-func (s *Server) withAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.authEnabled() {
-			next.ServeHTTP(w, r)
-			return
-		}
-		// Public health, readiness, root info, and auth status check remain open for probes & UI login detection.
-		switch r.URL.Path {
-		case "/", "/healthz", "/readyz", "/api/v1/auth/status":
-			next.ServeHTTP(w, r)
-			return
-		}
-		role := s.resolveTokenRole(extractRequestToken(r))
-		if role == "" {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{
-				"error":         "需要认证访问控制面接口，请在右上角或登录框输入 console_token",
-				"auth_required": true,
-			})
-			return
-		}
-		if role == "readonly" && r.Method != http.MethodGet && r.Method != http.MethodHead {
-			writeJSON(w, http.StatusForbidden, map[string]any{
-				"error": "当前为只读令牌（readonly），无权执行写操作或配置变更",
-				"role":  "readonly",
-			})
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -302,14 +272,12 @@ func (s *Server) withAuditLog(next http.Handler) http.Handler {
 			return
 		}
 		start := time.Now()
+		ident := &auditIdentity{Username: "anonymous", Role: "anonymous"}
+		r = r.WithContext(context.WithValue(r.Context(), auditIdentityKey{}, ident))
 		aw := &auditStatusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(aw, r)
-		role := s.resolveTokenRole(extractRequestToken(r))
-		if role == "" {
-			role = "anonymous"
-		}
-		log.Printf("[TreeSync Audit] method=%s path=%s status=%d role=%s remote=%s dur_ms=%d",
-			r.Method, r.URL.Path, aw.status, role, r.RemoteAddr, time.Since(start).Milliseconds())
+		log.Printf("[TreeSync Audit] method=%s path=%s status=%d user=%s role=%s remote=%s dur_ms=%d",
+			r.Method, r.URL.Path, aw.status, ident.Username, ident.Role, r.RemoteAddr, time.Since(start).Milliseconds())
 	})
 }
 
@@ -327,18 +295,6 @@ func (s *Server) withLeaderGuard(next http.Handler) http.Handler {
 			r = r.WithContext(ctx)
 		}
 		next.ServeHTTP(w, r)
-	})
-}
-
-func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
-	authReq := s.authEnabled()
-	role := s.resolveTokenRole(extractRequestToken(r))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"auth_required":  authReq,
-		"authenticated":  !authReq || role != "",
-		"role":           role,
-		"demo_endpoints": s.opts.EnableDemoEndpoints,
-		"version":        version.Version,
 	})
 }
 
@@ -369,12 +325,17 @@ func (s *Server) handleRoot(w http.ResponseWriter, _ *http.Request) {
 		"mode":           "api-only",
 		"status":         "ok",
 		"auth_required":  s.authEnabled(),
+		"auth_mode":      "account",
 		"config_version": ver,
 		"endpoints": []string{
 			"/healthz",
 			"/readyz",
 			"/metrics",
 			"/api/v1/auth/status",
+			"/api/v1/auth/login",
+			"/api/v1/auth/logout",
+			"/api/v1/auth/change-password",
+			"/api/v1/users",
 			"/api/v1/cluster/overview",
 			"/api/v1/cluster/runtime",
 			"/api/v1/gc/run",
@@ -396,37 +357,19 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "treesync", "time": time.Now().Format(time.RFC3339)})
 }
 
-// handleReadyz returns 200 OK only when the local root agent is online, DB-reachable, and holds active HA leadership (503 on warm standby).
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
-	root := s.mgr.RootAgent()
-	online := root != nil && root.IsOnline()
-	leader := root != nil && root.IsLeader()
-	var dbErr error
-	if root != nil {
-		dbErr = root.CheckDBAlive(r.Context())
+	ready := server.NodeReadiness{Capture: model.CaptureStatus{State: "unavailable"}}
+	if root := s.mgr.RootAgent(); root != nil {
+		ready = root.Readiness(r.Context())
 	}
-	dbOK := root != nil && dbErr == nil
-	ready := online && leader && dbOK
 	code := http.StatusOK
-	if !ready {
+	if !ready.Ready {
 		code = http.StatusServiceUnavailable
 	}
-	nodeID := ""
-	if root != nil && root.Engine != nil {
-		nodeID = root.Engine.NodeID()
-	}
-	resp := map[string]any{
-		"ready":   ready,
-		"online":  online,
-		"leader":  leader,
-		"db_ok":   dbOK,
-		"node_id": nodeID,
-		"time":    time.Now().Format(time.RFC3339),
-	}
-	if dbErr != nil {
-		resp["db_error"] = dbErr.Error()
-	}
-	writeJSON(w, code, resp)
+	writeJSON(w, code, struct {
+		server.NodeReadiness
+		Time string `json:"time"`
+	}{ready, time.Now().Format(time.RFC3339)})
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -435,9 +378,21 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP treesync_nodes_total Total configured nodes in hierarchy\n")
 	fmt.Fprintf(w, "# TYPE treesync_nodes_total gauge\n")
 	fmt.Fprintf(w, "treesync_nodes_total %d\n", ov.TotalNodes)
-	fmt.Fprintf(w, "# HELP treesync_nodes_online Currently online nodes\n")
+	fmt.Fprintf(w, "# HELP treesync_nodes_online Currently online nodes from this console observer perspective\n")
 	fmt.Fprintf(w, "# TYPE treesync_nodes_online gauge\n")
 	fmt.Fprintf(w, "treesync_nodes_online %d\n", ov.OnlineNodes)
+	fmt.Fprintf(w, "# HELP treesync_nodes_observable Configured nodes directly observable by this console under network policy\n")
+	fmt.Fprintf(w, "# TYPE treesync_nodes_observable gauge\n")
+	fmt.Fprintf(w, "treesync_nodes_observable %d\n", ov.ObservableNodes)
+	fmt.Fprintf(w, "# HELP treesync_nodes_policy_restricted Configured nodes blocked from direct probe by asymmetric network policy\n")
+	fmt.Fprintf(w, "# TYPE treesync_nodes_policy_restricted gauge\n")
+	fmt.Fprintf(w, "treesync_nodes_policy_restricted %d\n", ov.PolicyRestrictedNodes)
+	fmt.Fprintf(w, "# HELP treesync_nodes_unreachable Observable nodes that failed live reachability probes\n")
+	fmt.Fprintf(w, "# TYPE treesync_nodes_unreachable gauge\n")
+	fmt.Fprintf(w, "treesync_nodes_unreachable %d\n", ov.UnreachableNodes)
+	fmt.Fprintf(w, "# HELP treesync_nodes_paused Manually paused nodes\n")
+	fmt.Fprintf(w, "# TYPE treesync_nodes_paused gauge\n")
+	fmt.Fprintf(w, "treesync_nodes_paused %d\n", ov.PausedNodes)
 	fmt.Fprintf(w, "# HELP treesync_config_version Current cluster configuration version\n")
 	fmt.Fprintf(w, "# TYPE treesync_config_version gauge\n")
 	fmt.Fprintf(w, "treesync_config_version %d\n", ov.ConfigVersion)
@@ -464,6 +419,25 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP treesync_open_history_gaps Number of unresolved durable history gaps (binlog purged / outbox force-pruned) across the cluster\n")
 	fmt.Fprintf(w, "# TYPE treesync_open_history_gaps gauge\n")
 	fmt.Fprintf(w, "treesync_open_history_gaps %d\n", ov.OpenHistoryGaps)
+	fmt.Fprintf(w, "# HELP treesync_schema_extra_cols_dropped_total Cumulative missing target columns stripped under IGNORE_EXTRA_COLS per node\n")
+	fmt.Fprintf(w, "# TYPE treesync_schema_extra_cols_dropped_total counter\n")
+	for _, n := range ov.Nodes {
+		fmt.Fprintf(w, "treesync_schema_extra_cols_dropped_total{node=%q} %d\n", n.NodeID, n.SchemaExtraColsDroppedTotal)
+	}
+	fmt.Fprintf(w, "# HELP treesync_raw_capture_paused_no_rules Whether trigger_outbox raw capture draining is paused because no sync rules are configured (1=paused, 0=active)\n")
+	fmt.Fprintf(w, "# TYPE treesync_raw_capture_paused_no_rules gauge\n")
+	for _, n := range ov.Nodes {
+		pausedVal := 0
+		if n.RawCapturePausedNoRules {
+			pausedVal = 1
+		}
+		fmt.Fprintf(w, "treesync_raw_capture_paused_no_rules{node=%q} %d\n", n.NodeID, pausedVal)
+	}
+	fmt.Fprintf(w, "# HELP treesync_raw_capture_unmatched_discarded_total Cumulative raw capture rows discarded for tables without any configured sync rule per node\n")
+	fmt.Fprintf(w, "# TYPE treesync_raw_capture_unmatched_discarded_total counter\n")
+	for _, n := range ov.Nodes {
+		fmt.Fprintf(w, "treesync_raw_capture_unmatched_discarded_total{node=%q} %d\n", n.NodeID, n.RawCaptureUnmatchedDiscarded)
+	}
 	if root := s.mgr.RootAgent(); root != nil {
 		openCount := len(root.CircuitBreaker().OpenPeers())
 		gcStats := root.GCStats()
@@ -483,6 +457,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "# HELP treesync_outbox_backlog_rows Remaining _sync_outbox rows retained after the last GC pass (guards against stuck offline peers)\n")
 		fmt.Fprintf(w, "# TYPE treesync_outbox_backlog_rows gauge\n")
 		fmt.Fprintf(w, "treesync_outbox_backlog_rows %d\n", gcStats.OutboxBacklogRows)
+		root.WriteSidecarMetrics(w)
 		leaderVal := 0
 		if root.IsLeader() {
 			leaderVal = 1
@@ -563,11 +538,12 @@ func (s *Server) handleResolveHistoryGap(w http.ResponseWriter, r *http.Request)
 	nodeID := r.PathValue("nodeId")
 	gapID := r.PathValue("gapId")
 	var body struct {
-		Note            string `json:"note,omitempty"`
-		HistoryComplete *bool  `json:"history_complete,omitempty"`
+		Note             string `json:"note,omitempty"`
+		HistoryComplete  *bool  `json:"history_complete,omitempty"`
+		ExpectedRevision *int64 `json:"expected_revision,omitempty"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
-	if err := s.mgr.ResolveHistoryGapWithNote(r.Context(), nodeID, gapID, body.Note, body.HistoryComplete); err != nil {
+	if err := s.mgr.ResolveHistoryGapWithNote(r.Context(), nodeID, gapID, body.Note, body.HistoryComplete, body.ExpectedRevision); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -715,12 +691,26 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	created, _, err := s.mgr.AddNodeWithStatus(r.Context(), &node)
+	created, pub, err := s.mgr.AddNodeWithReport(r.Context(), &node)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, created)
+	type nodeCreateResp struct {
+		*cluster.TopologyNodeView
+		ConfigVersion   int64                      `json:"config_version,omitempty"`
+		Publish         *model.ConfigPublishResult `json:"publish,omitempty"`
+		PropagateErrors map[string]string          `json:"propagate_errors,omitempty"`
+	}
+	resp := nodeCreateResp{
+		TopologyNodeView: created,
+		Publish:          pub,
+	}
+	if pub != nil {
+		resp.ConfigVersion = pub.ConfigVersion
+		resp.PropagateErrors = pub.PropagateErrors
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
@@ -754,7 +744,7 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 			_, hasDBMetaDB = dbFields["meta_db"]
 		}
 	}
-	updated, err := s.mgr.UpdateNodeMasked(r.Context(), id, &patch, cluster.NodeUpdateMask{
+	updated, pub, err := s.mgr.UpdateNodeMaskedWithReport(r.Context(), id, &patch, cluster.NodeUpdateMask{
 		HasAllowDirectFailover: hasFailover,
 		HasBastion:             hasBastion,
 		HasDBSchema:            hasDBSchema,
@@ -764,16 +754,39 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	type nodeUpdateResp struct {
+		*topology.Node
+		ConfigVersion   int64                      `json:"config_version,omitempty"`
+		Publish         *model.ConfigPublishResult `json:"publish,omitempty"`
+		PropagateErrors map[string]string          `json:"propagate_errors,omitempty"`
+	}
+	resp := nodeUpdateResp{
+		Node:    updated,
+		Publish: pub,
+	}
+	if pub != nil {
+		resp.ConfigVersion = pub.ConfigVersion
+		resp.PropagateErrors = pub.PropagateErrors
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := s.mgr.DeleteNode(r.Context(), id); err != nil {
+	pub, err := s.mgr.DeleteNodeWithReport(r.Context(), id)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+	out := map[string]any{"deleted": id}
+	if pub != nil {
+		out["config_version"] = pub.ConfigVersion
+		out["publish"] = pub
+		if len(pub.PropagateErrors) > 0 {
+			out["propagate_errors"] = pub.PropagateErrors
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleToggleNode(w http.ResponseWriter, r *http.Request) {
@@ -1030,8 +1043,12 @@ func (s *Server) handleListTables(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTriggerSync(w http.ResponseWriter, r *http.Request) {
 	errs := s.mgr.TriggerFullSyncReport(r.Context(), 3)
+	status := "synced"
+	if len(errs) > 0 {
+		status = "incomplete"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":   "synced",
+		"status":   status,
 		"errors":   errs,
 		"overview": s.mgr.Overview(r.Context()),
 	})
@@ -1056,7 +1073,12 @@ func (s *Server) handleTriggerSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := s.mgr.BootstrapSnapshot(r.Context(), body.TableName, body.SourceNodeID, body.TargetNodeID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		status := http.StatusInternalServerError
+		if server.IsSnapshotClockDrift(err) {
+			w.Header().Set("X-TreeSync-Error", server.SnapshotClockDriftCode)
+			status = http.StatusBadRequest
+		}
+		writeErr(w, status, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"applied_rows": n, "table_name": body.TableName, "target_node_id": body.TargetNodeID})
@@ -1312,7 +1334,30 @@ func (s *Server) handleWorkbenchQuery(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, code, err)
 		return
 	}
+	prepareWorkbenchRows(resp)
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// The browser uses the same canonical keys as sync and storage. Large numeric
+// cells are encoded as strings so a read/edit round trip preserves their value.
+func prepareWorkbenchRows(resp *transport.RemoteTableRowsResponse) {
+	const maxSafeInteger = 1<<53 - 1
+	resp.RowKeys = make([]string, len(resp.Rows))
+	for i, row := range resp.Rows {
+		resp.RowKeys[i] = reconcile.ExtractPKValue(row, resp.PKCol)
+		for col, value := range row {
+			switch n := value.(type) {
+			case int64:
+				if n < -maxSafeInteger || n > maxSafeInteger {
+					row[col] = strconv.FormatInt(n, 10)
+				}
+			case uint64:
+				if n > maxSafeInteger {
+					row[col] = strconv.FormatUint(n, 10)
+				}
+			}
+		}
+	}
 }
 
 func (s *Server) handleWorkbenchGetRow(w http.ResponseWriter, r *http.Request) {
@@ -1333,6 +1378,7 @@ func (s *Server) handleWorkbenchGetRow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("row %q not found in %s on %s", pkVal, table, nodeID))
 		return
 	}
+	prepareWorkbenchRows(resp)
 	out := map[string]any{
 		"node_id": resp.NodeID,
 		"table":   resp.Table,
@@ -1751,6 +1797,7 @@ func (s *Server) handleReconcileCompare(w http.ResponseWriter, r *http.Request) 
 		SourceNodeID string `json:"source_node_id"`
 		TargetNodeID string `json:"target_node_id"`
 		TableName    string `json:"table_name"`
+		Paged        bool   `json:"paged"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1759,6 +1806,13 @@ func (s *Server) handleReconcileCompare(w http.ResponseWriter, r *http.Request) 
 	runner, srcNode, tgtNode, code, err := s.resolveReconcileRunner(body.SourceNodeID, body.TargetNodeID)
 	if err != nil {
 		writeErr(w, code, err)
+		return
+	}
+	if body.Paged {
+		s.writePagedAudit(w, r, func(file *server.AuditDetails) ([]*model.AuditReport, any, error) {
+			report, err := runner.CompareNodesWithDetails(r.Context(), body.TableName, srcNode, tgtNode, file)
+			return []*model.AuditReport{report}, report, err
+		})
 		return
 	}
 	report, err := runner.CompareNodes(r.Context(), body.TableName, srcNode, tgtNode)
@@ -1776,6 +1830,7 @@ func (s *Server) handleReconcileRepair(w http.ResponseWriter, r *http.Request) {
 		TableName    string                    `json:"table_name"`
 		RepairMode   model.ReconcileRepairMode `json:"repair_mode,omitempty"`
 		RepairID     string                    `json:"repair_id,omitempty"`
+		MaxPages     int                       `json:"max_pages_per_run,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1786,17 +1841,30 @@ func (s *Server) handleReconcileRepair(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if body.MaxPages < 0 || (body.MaxPages > 0 && strings.TrimSpace(body.RepairID) == "") {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("分批修复需要非空 repair_id 和正数 max_pages_per_run"))
+		return
+	}
 	runner, srcNode, tgtNode, code, err := s.resolveReconcileRunner(body.SourceNodeID, body.TargetNodeID)
 	if err != nil {
 		writeErr(w, code, err)
 		return
 	}
-	report, bd, err := runner.RepairNodesWithID(r.Context(), body.TableName, srcNode, tgtNode, validatedMode, body.RepairID)
+	report, bd, err := runner.RepairNodesBatch(r.Context(), body.TableName, srcNode, tgtNode, validatedMode, body.RepairID, body.MaxPages)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		if writeRepairStorageError(w, err) {
+			return
+		}
+		code := http.StatusInternalServerError
+		var peerErr *transport.PeerHTTPError
+		if errors.Is(err, server.ErrSidecarCapacity) || storage.IsCapacityError(err) ||
+			(errors.As(err, &peerErr) && peerErr.ErrorCode == transport.SidecarCapacityCode) {
+			code = http.StatusServiceUnavailable
+		}
+		writeErr(w, code, err)
 		return
 	}
-	if bd.AppliedCount > 0 {
+	if bd.AppliedCount > 0 && bd.PendingCount == 0 && bd.PagesProcessed > 0 {
 		syncCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		s.mgr.TriggerFullSync(syncCtx, 2)
 		cancel()
@@ -1820,6 +1888,9 @@ func (s *Server) handleReconcileRepair(w http.ResponseWriter, r *http.Request) {
 		"source_node_id":            bd.SourceNodeID,
 		"target_node_id":            bd.TargetNodeID,
 		"rows":                      bd.Rows,
+		"rows_truncated":            bd.RowsTruncated,
+		"pending_count":             bd.PendingCount,
+		"pages_processed":           bd.PagesProcessed,
 		"verify_error":              bd.VerifyError,
 		"report":                    report,
 	})
@@ -1829,6 +1900,7 @@ func (s *Server) handleReconcileCompareDB(w http.ResponseWriter, r *http.Request
 	var body struct {
 		SourceNodeID string `json:"source_node_id"`
 		TargetNodeID string `json:"target_node_id"`
+		Paged        bool   `json:"paged"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1837,6 +1909,20 @@ func (s *Server) handleReconcileCompareDB(w http.ResponseWriter, r *http.Request
 	runner, srcNode, tgtNode, code, err := s.resolveReconcileRunner(body.SourceNodeID, body.TargetNodeID)
 	if err != nil {
 		writeErr(w, code, err)
+		return
+	}
+	if body.Paged {
+		s.writePagedAudit(w, r, func(file *server.AuditDetails) ([]*model.AuditReport, any, error) {
+			report, err := runner.CompareWholeDatabaseWithDetails(r.Context(), srcNode, tgtNode, file)
+			if err != nil {
+				return nil, nil, err
+			}
+			tables := make([]*model.AuditReport, len(report.Reports))
+			for i := range report.Reports {
+				tables[i] = &report.Reports[i]
+			}
+			return tables, report, nil
+		})
 		return
 	}
 	report, err := runner.CompareWholeDatabaseBetween(r.Context(), srcNode, tgtNode)
@@ -1870,6 +1956,9 @@ func (s *Server) handleReconcileRepairDB(w http.ResponseWriter, r *http.Request)
 	}
 	report, err := runner.RepairWholeDatabaseBetweenWithID(r.Context(), srcNode, tgtNode, validatedMode, body.RepairID)
 	if err != nil {
+		if writeRepairStorageError(w, err) {
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1879,6 +1968,18 @@ func (s *Server) handleReconcileRepairDB(w http.ResponseWriter, r *http.Request)
 		cancel()
 	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+func writeRepairStorageError(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, storage.ErrRepairQuota):
+		writeJSON(w, http.StatusInsufficientStorage, map[string]string{"code": "REPAIR_QUOTA_EXCEEDED", "error": err.Error()})
+	case errors.Is(err, server.ErrRepairReceiptExpired):
+		writeJSON(w, http.StatusGone, map[string]string{"code": "REPAIR_RECEIPT_EXPIRED", "error": err.Error()})
+	default:
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
@@ -2005,6 +2106,7 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 
 // ListenAndServe starts the console HTTP(S) server with hardened timeouts and blocks until context cancellation.
 func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
+	defer s.auditReports.close()
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -2020,6 +2122,38 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}
+	seedCtx, cancelSeed := context.WithCancel(ctx)
+	seedDone := make(chan struct{})
+	if s.consoleAuthEnabled() && s.mgr != nil {
+		go func() {
+			defer close(seedDone)
+			ticker := time.NewTicker(150 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				if root := s.mgr.RootAgent(); root == nil || root.IsLeader() {
+					callCtx, callCancel := context.WithTimeout(seedCtx, 10*time.Second)
+					err := s.ensureDefaultAdminSeeded(callCtx)
+					callCancel()
+					if err == nil {
+						return
+					}
+					log.Printf("[TreeSync Auth] WARN: leader default admin seeding retry pending: %v", err)
+				}
+				select {
+				case <-seedCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	} else {
+		close(seedDone)
+	}
+	defer func() {
+		cancelSeed()
+		<-seedDone
+	}()
+
 	shutDone := make(chan struct{})
 	go func() {
 		defer close(shutDone)

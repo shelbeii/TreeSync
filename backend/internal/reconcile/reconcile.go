@@ -511,6 +511,30 @@ func ComputeScopedBucketsForNodeVersioned(
 	hashVersion int,
 	consistent ...bool,
 ) ([]model.AuditBucket, map[string]map[string]any, error) {
+	return computeScopedBuckets(ctx, db, topo, rule, localNodeID, scopeNodeID, includeRowHashes, filterBuckets,
+		resolveOwners, hashVersion, len(consistent) > 0 && consistent[0], nil)
+}
+
+// StreamScopedAuditRows visits rows from the requested buckets and computes all
+// bucket digests from that same read view. The caller owns the row visitor's storage.
+func StreamScopedAuditRows(ctx context.Context, db storage.DBAdapter, topo *topology.Topology, rule *rules.SyncRule,
+	localNodeID, scopeNodeID string, hashVersion int, selected map[int]bool,
+	visit func(pk, hash string, row map[string]any) error,
+) ([]model.AuditBucket, error) {
+	buckets, _, err := computeScopedBuckets(ctx, db, topo, rule, localNodeID, scopeNodeID, false, nil, nil, hashVersion, true,
+		func(bucket int, pk, hash string, row map[string]any) error {
+			if selected[bucket] {
+				return visit(pk, hash, row)
+			}
+			return nil
+		})
+	return buckets, err
+}
+
+func computeScopedBuckets(ctx context.Context, db storage.DBAdapter, topo *topology.Topology, rule *rules.SyncRule,
+	localNodeID, scopeNodeID string, includeRowHashes bool, filterBuckets map[int]bool, resolveOwners BatchOwnerResolver,
+	hashVersion int, consistent bool, visit func(int, string, string, map[string]any) error,
+) ([]model.AuditBucket, map[string]map[string]any, error) {
 	if hashVersion <= 0 {
 		hashVersion = HashVersion1
 	}
@@ -520,9 +544,15 @@ func ComputeScopedBucketsForNodeVersioned(
 	}
 	readRows := db.QueryRows
 	var snapshot *storage.AuditSnapshot
-	if len(consistent) > 0 && consistent[0] {
+	pageSize := 500
+	if consistent {
+		open := storage.OpenAuditSnapshot
+		if visit != nil {
+			open = storage.OpenOnlineSnapshot
+			pageSize = 200
+		}
 		var err error
-		snapshot, err = storage.OpenAuditSnapshot(ctx, db, rule)
+		snapshot, err = open(ctx, db, rule)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -556,7 +586,7 @@ func ComputeScopedBucketsForNodeVersioned(
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
 		}
-		rows, err := readRows(ctx, rule.TableName, rule.PrimaryKey, afterPK, 500)
+		rows, err := readRows(ctx, rule.TableName, rule.PrimaryKey, afterPK, pageSize)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -618,8 +648,13 @@ func ComputeScopedBucketsForNodeVersioned(
 				buckets[b].RowHash[pkVal] = rh
 				rowByPK[pkVal] = projected
 			}
+			if visit != nil {
+				if err := visit(b, pkVal, rh, projected); err != nil {
+					return nil, nil, err
+				}
+			}
 		}
-		if len(rows) < 500 {
+		if len(rows) < pageSize {
 			break
 		}
 	}
@@ -744,6 +779,54 @@ func FetchScopedSnapshotPageWithResolver(
 	limit int,
 	resolveOwners BatchOwnerResolver,
 ) (*model.SnapshotPage, error) {
+	var resolve scopedSnapshotOwners
+	if resolveOwners != nil {
+		resolve = func(ctx context.Context, rows []map[string]any, keys []string) (map[string]string, error) {
+			return resolveOwners(ctx, rows, keys), nil
+		}
+	}
+	return fetchScopedSnapshotPage(ctx, db.QueryRows, topo, rule, targetNodeID, afterPK, limit, 0, resolve)
+}
+
+type scopedSnapshotOwners func(context.Context, []map[string]any, []string) (map[string]string, error)
+
+// ReadScopedSnapshotPage reads both rows and their synchronization metadata from
+// the same open view.
+func ReadScopedSnapshotPage(ctx context.Context, view *storage.AuditSnapshot, topo *topology.Topology, rule *rules.SyncRule, source, target, afterPK string, limit int) (*model.SnapshotPage, error) {
+	read := func(ctx context.Context, table, _, after string, limit int) ([]map[string]any, error) {
+		return view.ReadPage(ctx, table, after, limit)
+	}
+	resolve := func(ctx context.Context, rows []map[string]any, keys []string) (map[string]string, error) {
+		return view.ResolveOwners(ctx, rule, topo, source, rows, keys)
+	}
+	// Return a cursor even for a sparse scope instead of scanning an entire
+	// table while a peer waits for one HTTP response.
+	page, err := fetchScopedSnapshotPage(ctx, read, topo, rule, target, afterPK, limit, 8, resolve)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, len(page.Rows))
+	for i, row := range page.Rows {
+		keys[i] = ExtractPKValue(row, rule.PrimaryKey)
+	}
+	page.RowVersions, err = view.ReadRowVersions(ctx, rule.TableName, keys)
+	if err != nil {
+		return nil, err
+	}
+	for i, key := range keys {
+		for col := range page.RowVersions[key].ColStamps {
+			if _, shared := page.Rows[i][col]; !shared {
+				delete(page.RowVersions[key].ColStamps, col)
+			}
+		}
+	}
+	return page, nil
+}
+
+func fetchScopedSnapshotPage(
+	ctx context.Context, read func(context.Context, string, string, string, int) ([]map[string]any, error),
+	topo *topology.Topology, rule *rules.SyncRule, targetNodeID, afterPK string, limit, maxRawPages int, resolveOwners scopedSnapshotOwners,
+) (*model.SnapshotPage, error) {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -755,8 +838,8 @@ func FetchScopedSnapshotPageWithResolver(
 	cursor := afterPK
 	hasMore := false
 
-	for len(matched) < limit {
-		rawRows, err := db.QueryRows(ctx, rule.TableName, rule.PrimaryKey, cursor, limit)
+	for scanned := 0; len(matched) < limit && (maxRawPages == 0 || scanned < maxRawPages); scanned++ {
+		rawRows, err := read(ctx, rule.TableName, rule.PrimaryKey, cursor, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -774,7 +857,10 @@ func FetchScopedSnapshotPageWithResolver(
 		}
 		var ownersByPK map[string]string
 		if rule.ScopeType == rules.ScopeSubtreeRouted && resolveOwners != nil {
-			ownersByPK = resolveOwners(ctx, candRows, candPKs)
+			ownersByPK, err = resolveOwners(ctx, candRows, candPKs)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		stoppedEarly := false

@@ -459,14 +459,33 @@ func (m *Manager) seedDemoData(ctx context.Context) error {
 	return nil
 }
 
-// Close shuts down all managed node agents and databases.
+// Close gracefully drains all managed node agents before cancelling the shared manager context
+// and closing database handles, preserving NodeAgent.Stop()'s in-flight commit and HA lease release window.
 func (m *Manager) Close() {
-	m.cancel()
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	agents := make([]*server.NodeAgent, 0, len(m.agents))
 	for _, a := range m.agents {
-		a.Stop()
-		_ = a.Engine.DB().Close()
+		if a != nil {
+			agents = append(agents, a)
+		}
+	}
+	m.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, a := range agents {
+		wg.Add(1)
+		go func(agent *server.NodeAgent) {
+			defer wg.Done()
+			agent.Stop()
+		}(a)
+	}
+	wg.Wait()
+
+	m.cancel()
+	for _, a := range agents {
+		if a.Engine != nil && a.Engine.DB() != nil {
+			_ = a.Engine.DB().Close()
+		}
 	}
 }
 
@@ -651,6 +670,10 @@ func (m *Manager) probeRemoteStatsWithErr(ctx context.Context, root *server.Node
 	} else {
 		err = fmt.Errorf("empty health response")
 	}
+	status := model.NodeStatusUnreachable
+	if _, blocked := transport.IsPolicyBlockedError(err); blocked {
+		status = model.NodeStatusPolicyRestricted
+	}
 	return model.NodeRuntimeStats{
 		NodeID:           target.ID,
 		Name:             target.Name,
@@ -665,7 +688,7 @@ func (m *Manager) probeRemoteStatsWithErr(ctx context.Context, root *server.Node
 		Online:           false,
 		ConfiguredOnline: true,
 		Reachable:        false,
-		Status:           model.NodeStatusUnreachable,
+		Status:           status,
 		ProbeError:       errMsg,
 	}, err
 }
@@ -675,18 +698,18 @@ func (m *Manager) TriggerFullSync(ctx context.Context, rounds int) {
 	_ = m.TriggerFullSyncReport(ctx, rounds)
 }
 
-// TriggerFullSyncReport runs `rounds` ordered sync waves and returns a map of unreachable remote peer errors.
+// TriggerFullSyncReport runs ordered sync waves and returns the unresolved node errors.
 // Any remote peer that fails once during the invocation is skipped on subsequent passes/rounds so dead or
 // firewalled endpoints do not stall the request with repeated dial timeouts.
 func (m *Manager) TriggerFullSyncReport(ctx context.Context, rounds int) map[string]string {
 	if rounds <= 0 {
 		rounds = 2
 	}
-	failedRemote := make(map[string]string)
+	syncErrors := make(map[string]string)
 	const perRemoteTimeout = 4 * time.Second
 
 	triggerRemote := func(root *server.NodeAgent, topo *topology.Topology, target, rootNode *topology.Node) {
-		if _, alreadyFailed := failedRemote[target.ID]; alreadyFailed {
+		if _, alreadyFailed := syncErrors[target.ID]; alreadyFailed {
 			return
 		}
 		reqCtx := ctx
@@ -696,16 +719,32 @@ func (m *Manager) TriggerFullSyncReport(ctx context.Context, rounds int) map[str
 			defer cancel()
 		}
 		if err := root.Client.TriggerRemoteSync(reqCtx, topo, target, rootNode); err != nil {
-			failedRemote[target.ID] = err.Error()
+			syncErrors[target.ID] = err.Error()
 			root.RecordPeerProbe(target.ID, err)
+			if transport.IsCaptureUnavailableResponse(err) {
+				return
+			}
+			status := model.NodeStatusUnreachable
+			if _, blocked := transport.IsPolicyBlockedError(err); blocked {
+				status = model.NodeStatusPolicyRestricted
+			}
 			m.setProbeSnapshot(target.ID, nodeProbeSnapshot{
 				ConfiguredOnline: target.Online,
 				Reachable:        false,
 				Online:           false,
-				Status:           model.NodeStatusUnreachable,
+				Status:           status,
 				ProbeError:       err.Error(),
 				ProbedAt:         time.Now(),
 			})
+		}
+	}
+	syncLocal := func(a *server.NodeAgent, nodeID string) {
+		if a.IsOnline() {
+			if err := a.SyncOnce(ctx); err != nil {
+				syncErrors[nodeID] = err.Error()
+			} else {
+				delete(syncErrors, nodeID)
+			}
 		}
 	}
 
@@ -736,9 +775,7 @@ func (m *Manager) TriggerFullSyncReport(ctx context.Context, rounds int) map[str
 		for i := len(nodes) - 1; i >= 0; i-- {
 			n := nodes[i]
 			if a, ok := agents[n.ID]; ok {
-				if a.IsOnline() {
-					_ = a.SyncOnce(ctx)
-				}
+				syncLocal(a, n.ID)
 			} else if root != nil && rootNode != nil && n.Online && n.Endpoint != "" {
 				triggerRemote(root, topo, n, rootNode)
 			}
@@ -746,15 +783,13 @@ func (m *Manager) TriggerFullSyncReport(ctx context.Context, rounds int) map[str
 		// Top-down pass (Group -> Branch -> Station)
 		for _, n := range nodes {
 			if a, ok := agents[n.ID]; ok {
-				if a.IsOnline() {
-					_ = a.SyncOnce(ctx)
-				}
+				syncLocal(a, n.ID)
 			} else if root != nil && rootNode != nil && n.Online && n.Endpoint != "" {
 				triggerRemote(root, topo, n, rootNode)
 			}
 		}
 	}
-	return failedRemote
+	return syncErrors
 }
 
 // AddNode dynamically adds a new node at ANY level (including Level 3+ sub-stations!) to the topology,
@@ -773,9 +808,9 @@ func (m *Manager) AddNode(ctx context.Context, node *topology.Node) (*topology.N
 	return nil, fmt.Errorf("node %q not found after add", view.ID)
 }
 
-// AddNodeWithStatus mounts a new node, propagates config outside the manager lock, and reports
-// immediate reachability so callers know whether the newly mounted remote node actually responded.
-func (m *Manager) AddNodeWithStatus(ctx context.Context, node *topology.Node) (*TopologyNodeView, map[string]string, error) {
+// AddNodeWithReport mounts a new node, propagates config outside the manager lock, records
+// per-node publish receipts, and reports immediate reachability for the new node.
+func (m *Manager) AddNodeWithReport(ctx context.Context, node *topology.Node) (*TopologyNodeView, *model.ConfigPublishResult, error) {
 	m.mu.Lock()
 	m.syncCfgFromRootWriteLocked()
 
@@ -878,6 +913,10 @@ func (m *Manager) AddNodeWithStatus(ctx context.Context, node *topology.Node) (*
 	cfgSnap := m.cloneConfigLocked()
 	root := m.agents[m.rootID]
 	newAgent, isLocal := m.agents[node.ID]
+	localAgents := make(map[string]*server.NodeAgent, len(m.agents))
+	for k, v := range m.agents {
+		localAgents[k] = v
+	}
 	var parentNodeCopy *topology.Node
 	if p, ok := nextCfg.Topology.Get(createdCopy.ParentID); ok {
 		cp := *p
@@ -885,15 +924,7 @@ func (m *Manager) AddNodeWithStatus(ctx context.Context, node *topology.Node) (*
 	}
 	m.mu.Unlock()
 
-	propErrs := make(map[string]string)
-	if root != nil {
-		for nid, err := range root.PropagateConfigDown(ctx, cfgSnap) {
-			if err != nil {
-				propErrs[nid] = err.Error()
-			}
-		}
-	}
-
+	pub := m.propagateAndBuildPublishResult(ctx, root, cfgSnap, localAgents)
 	// Bootstrap global broadcast & applicable tables from parent into the new local agent
 	if isLocal && newAgent != nil && parentNodeCopy != nil {
 		for _, rule := range cfgSnap.Rules {
@@ -910,17 +941,33 @@ func (m *Manager) AddNodeWithStatus(ctx context.Context, node *topology.Node) (*
 		Status:           model.NodeStatusOnline,
 		ProbedAt:         time.Now(),
 	}
-	if !isLocal && createdCopy.Endpoint != "" {
-		if errMsg, failed := propErrs[createdCopy.ID]; failed {
-			snap.Reachable = false
-			snap.Online = false
-			snap.Status = model.NodeStatusUnreachable
-			snap.ProbeError = errMsg
-		}
+	if !isLocal && root != nil && createdCopy.Endpoint != "" {
+		rootNode, _ := cfgSnap.Topology.Get(root.Engine.NodeID())
+		stats := m.probeRemoteStats(ctx, root, cfgSnap.Topology, &createdCopy, rootNode)
+		snap.Reachable = stats.Reachable
+		snap.Online = stats.Online
+		snap.Status = stats.Status
+		snap.ProbeError = stats.ProbeError
 	}
 	m.setProbeSnapshot(createdCopy.ID, snap)
 	view := makeTopologyNodeView(&createdCopy, snap)
-	return &view, propErrs, nil
+	return &view, pub, nil
+}
+
+// AddNodeWithStatus mounts a new node, propagates config outside the manager lock, and reports
+// immediate reachability so callers know whether the newly mounted remote node actually responded.
+func (m *Manager) AddNodeWithStatus(ctx context.Context, node *topology.Node) (*TopologyNodeView, map[string]string, error) {
+	view, pub, err := m.AddNodeWithReport(ctx, node)
+	if err != nil {
+		return nil, nil, err
+	}
+	propErrs := make(map[string]string)
+	if pub != nil {
+		for nid, errMsg := range pub.PropagateErrors {
+			propErrs[nid] = errMsg
+		}
+	}
+	return view, propErrs, nil
 }
 
 // NodeUpdateMask controls which non-pointer fields (booleans/structs/optional DB fields whose zero values are valid)
@@ -945,6 +992,13 @@ func (m *Manager) UpdateNode(ctx context.Context, nodeID string, patch *topology
 // UpdateNodeMasked applies a partial or full node update according to mask so omitting "bastion" or
 // "allow_direct_failover" in JSON (e.g. updating only biz_codes or name) never wipes existing bastion settings.
 func (m *Manager) UpdateNodeMasked(ctx context.Context, nodeID string, patch *topology.Node, mask NodeUpdateMask) (*topology.Node, error) {
+	updated, _, err := m.UpdateNodeMaskedWithReport(ctx, nodeID, patch, mask)
+	return updated, err
+}
+
+// UpdateNodeMaskedWithReport applies a node update, hot-reloads local agents, propagates the new config
+// version to all surviving remote nodes, and returns the persisted per-node ConfigPublishResult.
+func (m *Manager) UpdateNodeMaskedWithReport(ctx context.Context, nodeID string, patch *topology.Node, mask NodeUpdateMask) (*topology.Node, *model.ConfigPublishResult, error) {
 	m.mu.Lock()
 	m.syncCfgFromRootWriteLocked()
 
@@ -952,7 +1006,7 @@ func (m *Manager) UpdateNodeMasked(ctx context.Context, nodeID string, patch *to
 	cur, ok := nextCfg.Topology.Get(nodeID)
 	if !ok {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("node %q not found", nodeID)
+		return nil, nil, fmt.Errorf("node %q not found", nodeID)
 	}
 
 	if patch.Name != "" {
@@ -968,7 +1022,7 @@ func (m *Manager) UpdateNodeMasked(ctx context.Context, nodeID string, patch *to
 		ep := strings.TrimRight(strings.TrimSpace(patch.Endpoint), "/")
 		if !strings.HasPrefix(ep, "http://") && !strings.HasPrefix(ep, "https://") {
 			m.mu.Unlock()
-			return nil, fmt.Errorf("endpoint %q must start with http:// or https://", ep)
+			return nil, nil, fmt.Errorf("endpoint %q must start with http:// or https://", ep)
 		}
 		cur.Endpoint = ep
 	}
@@ -1004,14 +1058,14 @@ func (m *Manager) UpdateNodeMasked(ctx context.Context, nodeID string, patch *to
 	if patch.DB.CaptureMode != "" && patch.DB.CaptureMode != cur.DB.CaptureMode &&
 		!(cur.DB.CaptureMode == "" && patch.DB.CaptureMode == topology.CaptureTriggerOutbox) {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("capture_mode on %s is a startup setting; update the node configuration and restart to change it", nodeID)
+		return nil, nil, fmt.Errorf("capture_mode on %s is a startup setting; update the node configuration and restart to change it", nodeID)
 	}
 	if mask.HasDBSchema {
 		sc := strings.TrimSpace(patch.DB.Schema)
 		if sc != "" {
 			if err := storage.ValidateIdentifier(sc); err != nil {
 				m.mu.Unlock()
-				return nil, fmt.Errorf("invalid db.schema %q: %w", sc, err)
+				return nil, nil, fmt.Errorf("invalid db.schema %q: %w", sc, err)
 			}
 		}
 		cur.DB.Schema = sc
@@ -1021,7 +1075,7 @@ func (m *Manager) UpdateNodeMasked(ctx context.Context, nodeID string, patch *to
 		if md != "" {
 			if err := storage.ValidateIdentifier(md); err != nil {
 				m.mu.Unlock()
-				return nil, fmt.Errorf("invalid db.meta_db %q: %w", md, err)
+				return nil, nil, fmt.Errorf("invalid db.meta_db %q: %w", md, err)
 			}
 		}
 		cur.DB.MetaDB = md
@@ -1034,14 +1088,14 @@ func (m *Manager) UpdateNodeMasked(ctx context.Context, nodeID string, patch *to
 	nextCfg.Topology.Version = nextCfg.Version
 	if err := nextCfg.Topology.Recompute(); err != nil {
 		m.mu.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Hot-reload across all local agents on immutable candidate config before swapping m.cfg!
 	for _, a := range m.agents {
 		if err := a.Engine.HotReloadConfig(ctx, nextCfg); err != nil {
 			m.mu.Unlock()
-			return nil, fmt.Errorf("hot-reload node %s failed: %w", a.Engine.NodeID(), err)
+			return nil, nil, fmt.Errorf("hot-reload node %s failed: %w", a.Engine.NodeID(), err)
 		}
 	}
 	m.cfg = nextCfg
@@ -1049,31 +1103,40 @@ func (m *Manager) UpdateNodeMasked(ctx context.Context, nodeID string, patch *to
 	updatedCopy := *cur
 	cfgSnap := m.cloneConfigLocked()
 	root := m.agents[m.rootID]
+	localAgents := make(map[string]*server.NodeAgent, len(m.agents))
+	for k, v := range m.agents {
+		localAgents[k] = v
+	}
 	m.mu.Unlock()
 
-	if root != nil {
-		root.PropagateConfigDown(ctx, cfgSnap)
-	}
+	pub := m.propagateAndBuildPublishResult(ctx, root, cfgSnap, localAgents)
 	m.deleteProbeSnapshot(nodeID)
-	return &updatedCopy, nil
+	return &updatedCopy, pub, nil
 }
 
 // DeleteNode removes a leaf node from topology.
 func (m *Manager) DeleteNode(ctx context.Context, nodeID string) error {
+	_, err := m.DeleteNodeWithReport(ctx, nodeID)
+	return err
+}
+
+// DeleteNodeWithReport removes a leaf node from topology, propagates the updated config to all
+// surviving nodes, and returns the persisted per-node ConfigPublishResult.
+func (m *Manager) DeleteNodeWithReport(ctx context.Context, nodeID string) (*model.ConfigPublishResult, error) {
 	m.mu.Lock()
 	m.syncCfgFromRootWriteLocked()
 
 	if nodeID == m.rootID {
 		m.mu.Unlock()
-		return fmt.Errorf("cannot delete root node")
+		return nil, fmt.Errorf("cannot delete root node")
 	}
 	if len(m.cfg.Topology.ChildrenOf(nodeID)) > 0 {
 		m.mu.Unlock()
-		return fmt.Errorf("cannot delete node %q with active child nodes; remove children first", nodeID)
+		return nil, fmt.Errorf("cannot delete node %q with active child nodes; remove children first", nodeID)
 	}
 	if _, ok := m.cfg.Topology.Get(nodeID); !ok {
 		m.mu.Unlock()
-		return fmt.Errorf("node %q not found", nodeID)
+		return nil, fmt.Errorf("node %q not found", nodeID)
 	}
 	nextCfg := m.cloneConfigLocked()
 	delete(nextCfg.Topology.Nodes, nodeID)
@@ -1081,7 +1144,7 @@ func (m *Manager) DeleteNode(ctx context.Context, nodeID string) error {
 	nextCfg.Topology.Version = nextCfg.Version
 	if err := nextCfg.Topology.Recompute(); err != nil {
 		m.mu.Unlock()
-		return err
+		return nil, err
 	}
 
 	// Reload surviving local agents BEFORE stopping the deleted local agent so a reload error never leaves a dead agent!
@@ -1091,7 +1154,7 @@ func (m *Manager) DeleteNode(ctx context.Context, nodeID string) error {
 		}
 		if err := a.Engine.HotReloadConfig(ctx, nextCfg); err != nil {
 			m.mu.Unlock()
-			return fmt.Errorf("hot-reload node %s failed: %w", a.Engine.NodeID(), err)
+			return nil, fmt.Errorf("hot-reload node %s failed: %w", a.Engine.NodeID(), err)
 		}
 	}
 	var removedAgent *server.NodeAgent
@@ -1103,6 +1166,10 @@ func (m *Manager) DeleteNode(ctx context.Context, nodeID string) error {
 	m.invalidateOverviewCache()
 	cfgSnap := m.cloneConfigLocked()
 	root := m.agents[m.rootID]
+	localAgents := make(map[string]*server.NodeAgent, len(m.agents))
+	for k, v := range m.agents {
+		localAgents[k] = v
+	}
 	m.mu.Unlock()
 
 	if removedAgent != nil {
@@ -1111,10 +1178,8 @@ func (m *Manager) DeleteNode(ctx context.Context, nodeID string) error {
 	}
 
 	m.deleteProbeSnapshot(nodeID)
-	if root != nil {
-		root.PropagateConfigDown(ctx, cfgSnap)
-	}
-	return nil
+	pub := m.propagateAndBuildPublishResult(ctx, root, cfgSnap, localAgents)
+	return pub, nil
 }
 
 // ToggleNodeOnline toggles a node's paused/enabled state, triggering direct failover bypass or recovery.
@@ -1224,9 +1289,14 @@ func (m *Manager) ToggleNodeOnlineWithReport(ctx context.Context, nodeID string,
 		if errMsg, failed := propErrs[nodeID]; failed {
 			res.Online = false
 			res.Reachable = false
-			res.Status = model.NodeStatusUnreachable
+			rawErr := rawPropErrs[nodeID]
+			if _, blocked := transport.IsPolicyBlockedError(rawErr); blocked {
+				res.Status = model.NodeStatusPolicyRestricted
+			} else {
+				res.Status = model.NodeStatusUnreachable
+			}
 			res.ProbeError = errMsg
-			if rawErr := rawPropErrs[nodeID]; rawErr != nil {
+			if rawErr != nil {
 				root.RecordPeerProbe(nodeID, rawErr)
 			}
 		} else {
@@ -1724,19 +1794,27 @@ func (m *Manager) DeleteRuleWithReport(ctx context.Context, ruleID string) (*mod
 	return pub, nil
 }
 
-// ClusterOverview aggregates real-time status, links, and KPIs across all nodes.
+// ClusterOverview aggregates real-time status, links, and KPIs across all nodes
+// from the observing console node's network perspective.
 type ClusterOverview struct {
-	ConfigVersion    int64                    `json:"config_version"`
-	Nodes            []model.NodeRuntimeStats `json:"nodes"`
-	Links            []TopologyLink           `json:"links"`
-	TotalOutbox      int64                    `json:"total_outbox"`
-	TotalApplied     int64                    `json:"total_applied"`
-	PendingConflicts int64                    `json:"pending_conflicts"`
-	PendingDLQ       int64                    `json:"pending_dlq"`
-	OpenHistoryGaps  int                      `json:"open_history_gaps,omitempty"`
-	OnlineNodes      int                      `json:"online_nodes"`
-	TotalNodes       int                      `json:"total_nodes"`
-	FailoverActive   bool                     `json:"failover_active"`
+	ConfigVersion         int64                    `json:"config_version"`
+	ObserverNodeID        string                   `json:"observer_node_id,omitempty"`
+	ObserverNodeName      string                   `json:"observer_node_name,omitempty"`
+	ObserverLevel         int                      `json:"observer_level"`
+	Nodes                 []model.NodeRuntimeStats `json:"nodes"`
+	Links                 []TopologyLink           `json:"links"`
+	TotalOutbox           int64                    `json:"total_outbox"`
+	TotalApplied          int64                    `json:"total_applied"`
+	PendingConflicts      int64                    `json:"pending_conflicts"`
+	PendingDLQ            int64                    `json:"pending_dlq"`
+	OpenHistoryGaps       int                      `json:"open_history_gaps,omitempty"`
+	OnlineNodes           int                      `json:"online_nodes"`
+	TotalNodes            int                      `json:"total_nodes"`
+	ObservableNodes       int                      `json:"observable_nodes"`
+	PolicyRestrictedNodes int                      `json:"policy_restricted_nodes,omitempty"`
+	PausedNodes           int                      `json:"paused_nodes,omitempty"`
+	UnreachableNodes      int                      `json:"unreachable_nodes,omitempty"`
+	FailoverActive        bool                     `json:"failover_active"`
 }
 
 type TopologyLink struct {
@@ -1745,6 +1823,7 @@ type TopologyLink struct {
 	TransportMode string `json:"transport_mode"`
 	DialDirection string `json:"dial_direction"` // "parent_to_child" | "bidirectional" | "bastion_to_parent" | "failover_bypass"
 	Active        bool   `json:"active"`
+	Status        string `json:"status"`
 	IsFailover    bool   `json:"is_failover"`
 	PolicyNote    string `json:"policy_note"`
 }
@@ -1781,12 +1860,18 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 	var rootNode *topology.Node
 	if root != nil {
 		rootNode, _ = topo.Get(root.Engine.NodeID())
+		if rootNode != nil {
+			ov.ObserverNodeID = rootNode.ID
+			ov.ObserverNodeName = rootNode.Name
+			ov.ObserverLevel = rootNode.Level
+		}
 	}
 
 	// Probe enabled remote nodes in parallel so multi-node deployments report live health & auto-failover!
+	// Collect online remote targets first and write parallel probe results into disjoint slice slots,
+	// then merge into remoteStats on the single caller goroutine (zero concurrent map access).
 	remoteStats := make(map[string]model.NodeRuntimeStats)
-	var rmu sync.Mutex
-	var wg sync.WaitGroup
+	var toProbe []*topology.Node
 	for _, n := range topo.AllSorted() {
 		if _, isLocal := agents[n.ID]; isLocal || root == nil || rootNode == nil || n.Endpoint == "" {
 			continue
@@ -1795,20 +1880,29 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 			remoteStats[n.ID] = m.probeRemoteStats(ctx, root, topo, n, rootNode)
 			continue
 		}
-		wg.Add(1)
-		go func(target *topology.Node) {
-			defer wg.Done()
-			st := m.probeRemoteStats(ctx, root, topo, target, rootNode)
-			rmu.Lock()
-			remoteStats[target.ID] = st
-			rmu.Unlock()
-		}(n)
+		toProbe = append(toProbe, n)
 	}
-	wg.Wait()
+	if len(toProbe) > 0 {
+		probed := make([]model.NodeRuntimeStats, len(toProbe))
+		var wg sync.WaitGroup
+		for i, target := range toProbe {
+			wg.Add(1)
+			go func(idx int, t *topology.Node) {
+				defer wg.Done()
+				probed[idx] = m.probeRemoteStats(ctx, root, topo, t, rootNode)
+			}(i, target)
+		}
+		wg.Wait()
+		for i, target := range toProbe {
+			remoteStats[target.ID] = probed[i]
+		}
+	}
 
 	// Build effective live topology reflecting real container crashes vs manual pauses
 	now := time.Now()
 	liveTopo := topo.Clone()
+	nodeStatus := make(map[string]string, len(topo.Nodes))
+	reportedDown := make(map[[2]string]bool)
 	for _, n := range topo.AllSorted() {
 		var st model.NodeRuntimeStats
 		if a, ok := agents[n.ID]; ok {
@@ -1868,8 +1962,23 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 			ln.Online = st.Online
 		}
 		ov.Nodes = append(ov.Nodes, st)
-		if st.Online {
+		nodeStatus[n.ID] = st.Status
+		for _, peerID := range st.UnreachablePeers {
+			reportedDown[[2]string{n.ID, peerID}] = true
+		}
+		switch st.Status {
+		case model.NodeStatusOnline:
 			ov.OnlineNodes++
+		case model.NodeStatusPolicyRestricted:
+			ov.PolicyRestrictedNodes++
+		case model.NodeStatusPaused:
+			ov.PausedNodes++
+		case model.NodeStatusUnreachable:
+			ov.UnreachableNodes++
+		default:
+			if st.Online {
+				ov.OnlineNodes++
+			}
 		}
 		ov.TotalOutbox += st.OutboxSeq
 		ov.TotalApplied += st.AppliedCount
@@ -1877,8 +1986,12 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 		ov.PendingDLQ += st.PendingDLQ
 		ov.OpenHistoryGaps += st.OpenHistoryGaps
 	}
+	ov.ObservableNodes = ov.TotalNodes - ov.PolicyRestrictedNodes
+	if ov.ObservableNodes < 0 {
+		ov.ObservableNodes = 0
+	}
 
-	// Build primary tree links using liveTopo status
+	// Evaluate primary links independently of whether a bypass is available.
 	for _, n := range liveTopo.AllSorted() {
 		if n.ParentID == "" {
 			continue
@@ -1897,19 +2010,34 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 			dialDir = "bastion_to_parent"
 			note = "经 SSH 跳板机加密隧道主动上报"
 		}
+		fromStatus, toStatus := nodeStatus[n.ParentID], nodeStatus[n.ID]
+		var status string
+		switch {
+		case parent == nil || reportedDown[[2]string{n.ParentID, n.ID}] || reportedDown[[2]string{n.ID, n.ParentID}],
+			fromStatus == model.NodeStatusUnreachable || toStatus == model.NodeStatusUnreachable,
+			fromStatus == model.NodeStatusPaused || toStatus == model.NodeStatusPaused:
+			status = "inactive"
+		case fromStatus == model.NodeStatusPolicyRestricted || toStatus == model.NodeStatusPolicyRestricted:
+			status = "policy_restricted"
+		default:
+			status = "active"
+		}
 		ov.Links = append(ov.Links, TopologyLink{
 			FromID:        n.ParentID,
 			ToID:          n.ID,
 			TransportMode: string(n.TransportMode),
 			DialDirection: dialDir,
-			Active:        parent != nil && parent.Online && n.Online,
+			Active:        status == "active",
+			Status:        status,
 			IsFailover:    false,
 			PolicyNote:    note,
 		})
 	}
 
 	// Add active direct failover bypass links (covers BOTH whole-branch outages AND partial-partition per-edge bypasses!)
-	if rootLive := liveTopo.Root(); rootLive != nil && rootLive.Online {
+	// Only compute global root failover bypass arcs when observing from root (Level 0) or an in-process demo cluster;
+	// a non-root observer cannot probe cross-branch/upper nodes due to asymmetric firewall policy and must not fabricate failover arcs.
+	if rootLive := liveTopo.Root(); rootLive != nil && rootLive.Online && (rootNode == nil || rootNode.Level == 0) {
 		bypassAdded := make(map[string]bool)
 		appendBypassLink := func(targetID, note string) {
 			if targetID == "" || targetID == rootLive.ID || bypassAdded[targetID] {
@@ -1927,6 +2055,7 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 				TransportMode: "failover_direct",
 				DialDirection: "failover_bypass",
 				Active:        true,
+				Status:        "active",
 				IsFailover:    true,
 				PolicyNote:    note,
 			})
@@ -1941,24 +2070,8 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 			}
 		}
 
-		// Reconcile primary link active state & node failover flags with live bypass routes so UI badges and arcs stay 100% consistent.
+		// Align bypass badges with the reported active routes.
 		if len(bypassAdded) > 0 {
-			unreachByParent := make(map[string]map[string]bool)
-			for _, st := range ov.Nodes {
-				if len(st.UnreachablePeers) > 0 {
-					set := make(map[string]bool, len(st.UnreachablePeers))
-					for _, u := range st.UnreachablePeers {
-						set[u] = true
-					}
-					unreachByParent[st.NodeID] = set
-				}
-			}
-			for i := range ov.Links {
-				lk := &ov.Links[i]
-				if !lk.IsFailover && unreachByParent[lk.FromID][lk.ToID] {
-					lk.Active = false
-				}
-			}
 			for i := range ov.Nodes {
 				if ov.Nodes[i].NodeID == rootLive.ID || bypassAdded[ov.Nodes[i].NodeID] {
 					ov.Nodes[i].FailoverActive = true
@@ -2034,10 +2147,11 @@ func (e *ClusterEventItem) UnmarshalJSON(data []byte) error {
 
 // NodeQueryStatus constants describe per-node execution outcomes for federated cluster queries.
 const (
-	NodeQueryOK      = "ok"
-	NodeQueryOffline = "offline"
-	NodeQueryTimeout = "timeout"
-	NodeQueryFailed  = "failed"
+	NodeQueryOK               = "ok"
+	NodeQueryOffline          = "offline"
+	NodeQueryTimeout          = "timeout"
+	NodeQueryPolicyRestricted = "policy_restricted"
+	NodeQueryFailed           = "failed"
 
 	CountScopeAllRequested = "all_requested_nodes"
 	CountScopeReachable    = "reachable_nodes_only"
@@ -2111,6 +2225,9 @@ func normalizeClusterPage(page, pageSize, defaultSize, maxSize int) (int, int) {
 func classifyNodeQueryError(err error) string {
 	if err == nil {
 		return NodeQueryOK
+	}
+	if _, blocked := transport.IsPolicyBlockedError(err); blocked {
+		return NodeQueryPolicyRestricted
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return NodeQueryTimeout
@@ -3201,7 +3318,7 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 		if bd.Verified && afterRep != nil && !afterRep.Consistent {
 			// A resumed plan can finish while newer rows are still in the retained outbox.
 			m.catchUpRecovery(ctx)
-			if refreshed, err := root.CompareRecoveryNodes(ctx, tbl, srcNode, tgtNode); err == nil {
+			if refreshed, err := root.CompareRecoverySummary(ctx, tbl, srcNode, tgtNode); err == nil {
 				afterRep = refreshed
 			}
 		}

@@ -15,6 +15,17 @@ import (
 	"github.com/treesync/treesync/internal/transport"
 )
 
+func (a *NodeAgent) verifyWholeRepairTable(ctx context.Context, table string, source, target *topology.Node) (*model.AuditReport, error) {
+	ctx, cleanup, err := a.beginRepairTemp(ctx)
+	if err != nil {
+		return nil, repairTempError(err)
+	}
+	defer cleanup()
+
+	report, err := a.CompareNodesWithDetails(ctx, table, source, target, nil)
+	return report, repairTempError(err)
+}
+
 // DiscoverSchema runs immediate local table/column auto-discovery and safe additive DDL emission.
 func (a *NodeAgent) DiscoverSchema(ctx context.Context) (model.SchemaDiscoveryReport, error) {
 	return a.Engine.DiscoverAndSyncLocalSchema(ctx)
@@ -336,6 +347,14 @@ func (a *NodeAgent) BootstrapWholeDatabase(ctx context.Context, sourceNode *topo
 // CompareWholeDatabaseBetween runs 16-bucket Merkle consistency verification across every active synced table
 // in FK topological order between any reachable sourceNode and targetNode.
 func (a *NodeAgent) CompareWholeDatabaseBetween(ctx context.Context, sourceNode, targetNode *topology.Node) (*model.WholeDBReconcileReport, error) {
+	return a.compareWholeDatabaseBetween(ctx, sourceNode, targetNode, auditReportOutput{})
+}
+
+func (a *NodeAgent) CompareWholeDatabaseWithDetails(ctx context.Context, sourceNode, targetNode *topology.Node, details *AuditDetails) (*model.WholeDBReconcileReport, error) {
+	return a.compareWholeDatabaseBetween(ctx, sourceNode, targetNode, auditReportOutput{compact: true, details: details})
+}
+
+func (a *NodeAgent) compareWholeDatabaseBetween(ctx context.Context, sourceNode, targetNode *topology.Node, output auditReportOutput) (*model.WholeDBReconcileReport, error) {
 	start := time.Now()
 	tables := a.Engine.ActiveSyncedTables(ctx)
 	out := &model.WholeDBReconcileReport{
@@ -349,7 +368,7 @@ func (a *NodeAgent) CompareWholeDatabaseBetween(ctx context.Context, sourceNode,
 		if ctx.Err() != nil {
 			return out, ctx.Err()
 		}
-		r, err := a.CompareNodes(ctx, tbl, sourceNode, targetNode)
+		r, err := a.compareNodes(ctx, tbl, sourceNode, targetNode, output)
 		if err != nil {
 			return nil, fmt.Errorf("compare table %s: %w", tbl, err)
 		}
@@ -421,11 +440,16 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 		return nil, err
 	}
 	defer releaseID()
+	ctx, leader := a.LeaderWriteContext(ctx)
+	if !leader {
+		return nil, storage.ErrLeaseFenced
+	}
 	cfg := a.Engine.Config()
 	if cfg == nil {
 		return nil, fmt.Errorf("no active configuration for whole-database repair")
 	}
 	key, _ := repairJobKey(repairID)
+	group := "repair_whole:" + strings.TrimPrefix(key, storage.RepairJobKeyPrefix)
 	key = "whole_db_noop:" + key
 	version, raw, found, err := a.Engine.DB().LoadConfig(ctx, key)
 	if err != nil {
@@ -441,7 +465,10 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 		}
 		return &saved, nil
 	}
-	tables := a.Engine.ActiveSyncedTables(ctx)
+	tables, err := a.bindWholeRepairTables(ctx, repairID, group, sourceNode.ID, targetNode.ID, mode, cfg.Version)
+	if err != nil {
+		return nil, err
+	}
 	out := &model.WholeDBReconcileReport{
 		RepairID:     repairID,
 		SourceNodeID: sourceNode.ID,
@@ -460,7 +487,7 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 			if err != nil {
 				return out, err
 			}
-			if err := a.Engine.DB().SaveConfig(ctx, key, cfg.Version, raw); err != nil {
+			if err := a.saveWholeRepairRecord(ctx, key, group, cfg.Version, raw); err != nil {
 				return out, err
 			}
 		}
@@ -480,7 +507,8 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 					tbl = tables[len(tables)-1-i]
 				}
 				phaseID := repairID + "/" + phase + "/" + tbl
-				_, bd, err := a.executeRepairJob(ctx, tbl, sourceNode, targetNode, mode, phaseID, nil, repairJobOptions{Phase: phase})
+				_, bd, err := a.executeRepairJob(ctx, tbl, sourceNode, targetNode, mode, phaseID, nil,
+					repairJobOptions{Phase: phase, BudgetGroup: group})
 				if err != nil {
 					return out, fmt.Errorf("repair table %s (%s): %w", tbl, phase, err)
 				}
@@ -507,7 +535,7 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 				out.DurationMS = time.Since(start).Milliseconds()
 				return out, nil
 			}
-			afterRep, err := a.CompareNodes(ctx, tbl, sourceNode, targetNode)
+			afterRep, err := a.verifyWholeRepairTable(ctx, tbl, sourceNode, targetNode)
 			if err != nil {
 				out.Verified = false
 				out.Consistent = false
@@ -518,6 +546,7 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 				continue
 			}
 			if afterRep != nil {
+				afterRep.DetailsTruncated = !afterRep.Consistent
 				out.Reports = append(out.Reports, *afterRep)
 				out.TotalMatchedRows += afterRep.MatchedCount
 				if afterRep.Consistent {
@@ -547,7 +576,8 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 		if ctx.Err() != nil {
 			return out, ctx.Err()
 		}
-		afterRep, bd, err := a.RepairNodesWithID(ctx, tbl, sourceNode, targetNode, mode, repairID+"/table/"+tbl)
+		afterRep, bd, err := a.executeRepairJob(ctx, tbl, sourceNode, targetNode, mode, repairID+"/table/"+tbl, nil,
+			repairJobOptions{Compact: true, BudgetGroup: group})
 		if err != nil {
 			return nil, fmt.Errorf("repair table %s: %w", tbl, err)
 		}
@@ -591,6 +621,47 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 		}
 	}
 	return finish()
+}
+
+// Bind a whole repair to its original table list. A retry after a child
+// receipt was compacted cannot pick up a newly discovered table.
+func (a *NodeAgent) bindWholeRepairTables(ctx context.Context, id, key, source, target string, mode model.ReconcileRepairMode, version int64) ([]string, error) {
+	type binding struct {
+		Source, Target string
+		Mode           model.ReconcileRepairMode
+		Tables         []string
+	}
+	db := a.Engine.DB()
+	savedVersion, raw, exists, err := db.LoadConfig(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		var saved binding
+		if err := json.Unmarshal(raw, &saved); err != nil {
+			return nil, err
+		}
+		if savedVersion != version || saved.Source != source || saved.Target != target || saved.Mode != mode {
+			return nil, repairPlanMismatch(id)
+		}
+		return saved.Tables, nil
+	}
+	tables := a.Engine.ActiveSyncedTables(ctx)
+	raw, err = json.Marshal(binding{Source: source, Target: target, Mode: mode, Tables: tables})
+	if err != nil {
+		return nil, err
+	}
+	return tables, a.saveWholeRepairRecord(ctx, key, key, version, raw)
+}
+
+func (a *NodeAgent) saveWholeRepairRecord(ctx context.Context, key, group string, version int64, raw []byte) error {
+	t := a.Tuning()
+	return storage.SaveRepairConfigBatch(ctx, a.Engine.DB(), func(yield func(storage.RepairConfigRecord, error) bool) {
+		yield(storage.RepairConfigRecord{Key: key, Version: version, Payload: raw, InsertOnly: true}, nil)
+	}, storage.RepairPlanBudget{
+		Key: key, Group: group, ReservedBytes: int64(len(raw)), JobLimitBytes: int64(t.RepairJobMaxMB) << 20,
+		NodeLimitBytes: int64(t.RepairNodeMaxMB) << 20,
+	})
 }
 
 // RepairWholeDatabase reconciles and heals all drifted tables in FK topological order (parents before children for upserts).

@@ -15,10 +15,10 @@ import (
 )
 
 // TestOverviewProbeRTTAndPartialPartitionFailoverLinks verifies:
-// 1. Overview measures monotonic single-clock ProbeRTTMS (>=1ms) for remote online nodes regardless of event count or clock skew.
-// 2. When Group HQ activates a partial-partition bypass (branch reachable from HQ, but branch->station broken),
-//    Overview exposes the failover_direct link, marks the broken primary edge inactive, and keeps FailoverActive flags aligned.
-// 3. When no bypass target is active, Overview never leaves a stale orphan FailoverActive badge on the root node.
+//  1. Overview measures monotonic single-clock ProbeRTTMS (>=1ms) for remote online nodes regardless of event count or clock skew.
+//  2. When Group HQ activates a partial-partition bypass (branch reachable from HQ, but branch->station broken),
+//     Overview exposes the failover_direct link, marks the broken primary edge inactive, and keeps FailoverActive flags aligned.
+//  3. When no bypass target is active, Overview never leaves a stale orphan FailoverActive badge on the root node.
 func TestOverviewProbeRTTAndPartialPartitionFailoverLinks(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -164,6 +164,23 @@ func TestOverviewProbeRTTAndPartialPartitionFailoverLinks(t *testing.T) {
 	}
 	if len(partByID["branch-smx"].UnreachablePeers) != 1 || partByID["branch-smx"].UnreachablePeers[0] != "station-temp" {
 		t.Fatalf("expected branch-smx UnreachablePeers=[station-temp], got %v", partByID["branch-smx"].UnreachablePeers)
+	}
+
+	// Removing the bypass does not heal the original link. Both endpoints still
+	// respond to HQ, which must continue to show the reported primary outage.
+	gEng.SetActiveBypassTargets(nil)
+	mgr.invalidateOverviewCache()
+	noBypass := mgr.Overview(ctx)
+	if noBypass.FailoverActive || noBypass.OnlineNodes != 3 {
+		t.Fatalf("expected three online nodes and no active bypass: %+v", noBypass)
+	}
+	for _, link := range noBypass.Links {
+		if link.FromID == "branch-smx" && link.ToID == "station-temp" {
+			if link.Active || link.Status != "inactive" {
+				t.Fatalf("reported interrupted link must stay inactive without bypass: %+v", link)
+			}
+			break
+		}
 	}
 
 	// 3. Heal partial partition: bypass link disappears and primary edge restores active=true

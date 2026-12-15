@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -26,6 +27,8 @@ type repairJobOptions struct {
 	MaxPages    int
 	Phase       string
 	GapRecovery bool
+	Compact     bool
+	BudgetGroup string
 }
 
 type repairOperation struct {
@@ -47,7 +50,7 @@ type repairJob struct {
 	NoopReport *model.AuditReport `json:",omitempty"`
 }
 
-func (a *NodeAgent) executeRepairJob(ctx context.Context, table string, source, target *topology.Node, mode model.ReconcileRepairMode, id string, report *model.AuditReport, options ...repairJobOptions) (*model.AuditReport, model.RepairBreakdown, error) {
+func (a *NodeAgent) executeRepairJob(ctx context.Context, table string, source, target *topology.Node, mode model.ReconcileRepairMode, id string, report *model.AuditReport, options ...repairJobOptions) (_ *model.AuditReport, _ model.RepairBreakdown, repairErr error) {
 	var summary model.RepairBreakdown
 	var opts repairJobOptions
 	if len(options) > 0 {
@@ -60,6 +63,10 @@ func (a *NodeAgent) executeRepairJob(ctx context.Context, table string, source, 
 	if err != nil {
 		return report, summary, err
 	}
+	ctx, leader := a.LeaderWriteContext(ctx)
+	if !leader {
+		return report, summary, storage.ErrLeaseFenced
+	}
 	id = strings.TrimSpace(id)
 	if id == "" {
 		id = uuid.NewString()
@@ -68,188 +75,130 @@ func (a *NodeAgent) executeRepairJob(ctx context.Context, table string, source, 
 	mu := &a.repairJobs[int(stripe)%len(a.repairJobs)]
 	mu.Lock()
 	defer mu.Unlock()
+	defer func() {
+		if !errors.Is(repairErr, storage.ErrRepairQuota) {
+			a.Engine.RecordSidecarCapacityError(repairErr)
+		}
+	}()
 
-	cfg := a.Engine.Config()
-	rule, ok := a.Engine.GetRule(table)
-	if cfg == nil || cfg.Topology == nil || !ok || !rule.Enabled {
+	cfg, rule, _ := a.Engine.SnapshotRule(table)
+	if cfg == nil || cfg.Topology == nil || rule == nil || !rule.Enabled {
 		return report, summary, fmt.Errorf("no active repair configuration for %s", table)
 	}
 	local, _ := cfg.Topology.Get(a.Engine.NodeID())
-	job := repairJob{ID: id, Table: table, Source: source.ID, Target: target.ID, Mode: mode, Version: cfg.Version}
-	_, raw, found, err := a.Engine.DB().LoadConfig(ctx, key)
+	job := repairManifest{
+		Format: repairPlanFormat, Paged: true, ID: id, Table: table, Source: source.ID, Target: target.ID,
+		Mode: mode, Version: cfg.Version, Phase: opts.Phase, GapRecovery: opts.GapRecovery,
+		Summary: model.RepairBreakdown{RepairID: id, RepairMode: mode, SourceNodeID: source.ID, TargetNodeID: target.ID},
+	}
+	report, err = a.loadOrBuildRepairPlan(ctx, cfg, rule, local, source, target, key, report, &job,
+		opts)
 	if err != nil {
 		return report, summary, err
 	}
-	if found {
-		if err := json.Unmarshal(raw, &job); err != nil {
-			return report, summary, err
+	if job.Format == repairExpiredFormat {
+		if opts.Phase != "" {
+			return report, job.Summary, nil
 		}
-		if job.Table != table || job.Source != source.ID || job.Target != target.ID ||
-			job.Mode != mode || job.Version != cfg.Version {
-			return report, summary, fmt.Errorf("repair %s belongs to a different table, direction, mode or configuration", id)
-		}
-	} else {
-		if report == nil {
-			report, err = a.CompareNodes(ctx, table, source, target)
-			if err != nil {
-				return report, summary, err
-			}
-		}
-		if report.SourceNodeID != source.ID || report.TargetNodeID != target.ID {
-			return report, summary, fmt.Errorf("repair report does not match the selected nodes")
-		}
-		planned := *report
-		switch opts.Phase {
-		case "upserts":
-			planned.ExtraOnTarget = nil
-		case "deletes":
-			planned.MissingOnTarget, planned.MismatchedRows = nil, nil
-		}
-		if err := a.planRepair(ctx, cfg, rule, local, source, target, &planned, &job, opts); err != nil {
-			return report, summary, err
-		}
-		if report.Consistent && opts.Phase == "" && len(job.ToTarget)+len(job.ToSource) == 0 {
-			job.NoopReport = report
-		}
-		// Keep empty phase plans as well, so a retry cannot plan changes that
-		// appeared after this repair originally found the table consistent.
-		if err := a.saveRepairJob(ctx, key, &job); err != nil {
-			return report, summary, err
-		}
+		// An outer gap recovery may still need to verify current data.
+		// It can re-read the comparison, using the compact counts only.
+		return a.verifyRepairJob(ctx, cfg, source, target, key, report, &job, 0, opts.Compact)
 	}
 	if job.NoopReport != nil {
-		summary = repairSummary(&job, nil)
-		summary.Verified, summary.VerifyStatus = true, "NOOP"
-		return job.NoopReport, summary, nil
+		job.Summary.Verified, job.Summary.VerifyStatus = true, "NOOP"
+		if err := a.retainRepairReceipt(ctx, key); err != nil {
+			return job.NoopReport, job.Summary, err
+		}
+		return job.NoopReport, job.Summary, nil
 	}
+	if job.Next[0] < job.PageCount[0] || job.Next[1] < job.PageCount[1] {
+		if err := a.checkRepairCapacity(ctx); err != nil {
+			return report, job.Summary, err
+		}
+	}
+
 	pagesProcessed := 0
 	scope := sharedAuditScopeNodeID(source, target)
-	for _, group := range []struct {
-		source *topology.Node
-		target *topology.Node
-		ops    []repairOperation
-	}{{source, target, job.ToTarget}, {target, source, job.ToSource}} {
-		for start := 0; start < len(group.ops); start += repairPageSize {
-			page := group.ops[start:min(start+repairPageSize, len(group.ops))]
-			if slices.ContainsFunc(page, func(op repairOperation) bool { return op.Status == "" }) {
-				if opts.MaxPages > 0 && pagesProcessed >= opts.MaxPages {
-					summary := repairSummary(&job, nil)
-					summary.PagesProcessed, summary.VerifyStatus = pagesProcessed, "REPAIR_PENDING"
-					return report, summary, nil
-				}
-				if err := a.runRepairPage(ctx, cfg, rule, local, group.source, group.target, scope, page); err != nil {
-					return report, repairSummary(&job, nil), err
-				}
-				if err := a.saveRepairJob(ctx, key, &job); err != nil {
-					return report, repairSummary(&job, nil), err
-				}
-				pagesProcessed++
+	for dir, pair := range [2][2]*topology.Node{{source, target}, {target, source}} {
+		for job.Next[dir] < job.PageCount[dir] {
+			if opts.MaxPages > 0 && pagesProcessed >= opts.MaxPages {
+				summary, err := readRepairSummary(ctx, a.Engine.DB(), key, &job, nil, nil)
+				summary.PagesProcessed, summary.VerifyStatus = pagesProcessed, "REPAIR_PENDING"
+				return report, summary, err
 			}
-			if err := a.finishRepairRelay(ctx, cfg, rule, local, group.source, group.target, page); err != nil {
-				return report, repairSummary(&job, nil), err
+			if err := a.checkRepairConfig(ctx, cfg); err != nil {
+				return report, job.Summary, err
 			}
+			pageKey := repairPageKey(key, repairDirection(dir), job.Next[dir])
+			page, err := loadRepairPlanPage(ctx, a.Engine.DB(), pageKey, &job)
+			if err != nil {
+				return report, job.Summary, err
+			}
+			if len(page.Operations) == 0 {
+				return report, job.Summary, fmt.Errorf("repair %s has a receipt ahead of its checkpoint", job.ID)
+			}
+			if slices.ContainsFunc(page.Operations, func(op repairOperation) bool { return op.Status == "" }) {
+				if err := a.runRepairPage(ctx, cfg, rule, local, pair[0], pair[1], scope, page.Operations); err != nil {
+					return report, job.Summary, err
+				}
+				for _, op := range page.Operations {
+					status, err := json.Marshal(op.Status)
+					if err != nil || len(status)-2 > repairStatusBytes {
+						return report, job.Summary, fmt.Errorf("invalid repair outcome status for %s", op.Event.EventID)
+					}
+				}
+				// Record target outcomes before relaying. A retry no longer
+				// depends on the target ledger after this write succeeds.
+				raw, err := json.Marshal(page)
+				if err != nil {
+					return report, job.Summary, err
+				}
+				if err := a.Engine.DB().SaveConfig(ctx, pageKey, job.Version, raw); err != nil {
+					return report, job.Summary, err
+				}
+			}
+			if err := a.checkRepairConfig(ctx, cfg); err != nil {
+				return report, job.Summary, err
+			}
+			if err := a.finishRepairRelay(ctx, cfg, rule, local, pair[0], pair[1], page.Operations); err != nil {
+				return report, job.Summary, err
+			}
+			next := job
+			outcomes := completeRepairPage(&next.Summary, pair[1].ID, page.Operations)
+			next.Next[dir]++
+			if err := a.checkRepairConfig(ctx, cfg); err != nil {
+				return report, job.Summary, err
+			}
+			if err := saveRepairCheckpoint(ctx, a.Engine.DB(), key, pageKey, &next, outcomes); err != nil {
+				return report, job.Summary, err
+			}
+			job = next
+			pagesProcessed++
 		}
 	}
 	if opts.Phase != "" {
-		summary = repairSummary(&job, nil)
-		summary.PagesProcessed = pagesProcessed
-		return report, summary, nil
-	}
-	after, err := a.CompareNodes(ctx, table, source, target)
-	if err != nil {
-		summary = repairSummary(&job, nil)
-		summary.VerifyStatus, summary.VerifyError = "VERIFY_FAILED", err.Error()
-		summary.PagesProcessed = pagesProcessed
-		if report == nil {
-			report = &model.AuditReport{TableName: table, SourceNodeID: source.ID, TargetNodeID: target.ID}
+		job.Summary.PagesProcessed = pagesProcessed
+		if err := a.retainRepairReceipt(ctx, key); err != nil {
+			return report, job.Summary, err
 		}
-		return report, summary, nil
+		return report, job.Summary, nil
 	}
-	summary = repairSummary(&job, after)
-	summary.PagesProcessed = pagesProcessed
-	summary.Verified = true
-	summary.VerifyStatus = "DRIFT_REMAINING"
-	if after.Consistent {
-		summary.VerifyStatus = "CONSISTENT"
-	}
-	return after, summary, nil
+	return a.verifyRepairJob(ctx, cfg, source, target, key, report, &job, pagesProcessed, opts.Compact)
 }
 
-func (a *NodeAgent) planRepair(ctx context.Context, cfg *model.ClusterConfig, rule *rules.SyncRule, local, source, target *topology.Node, report *model.AuditReport, job *repairJob, opts repairJobOptions) error {
-	hashVersion := max(report.HashVersion, reconcile.HashVersion1)
-	addUpsert := func(ops *[]repairOperation, origin, dest *topology.Node, key string, row map[string]any, sourceHash, targetHash string) {
-		evt := a.buildRepairEvent(ctx, cfg, rule, job.ID, job.Table, model.OpRepairUpsert, origin, dest, key, row)
-		evt.ExpectedHashVersion, evt.ExpectedTargetHash, evt.ExpectedAbsent = hashVersion, targetHash, targetHash == ""
-		*ops = append(*ops, repairOperation{Event: evt, SourceHash: sourceHash})
+func (a *NodeAgent) checkRepairConfig(ctx context.Context, cfg *model.ClusterConfig) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	for _, diff := range report.MissingOnTarget {
-		addUpsert(&job.ToTarget, source, target, diff.PKValue, diff.SourceRow, diff.SourceHash, "")
-	}
-	for _, diff := range report.MismatchedRows {
-		if job.Mode == model.RepairModeMergeKeepTarget {
-			addUpsert(&job.ToSource, target, source, diff.PKValue, diff.TargetRow, diff.TargetHash, diff.SourceHash)
-		} else {
-			addUpsert(&job.ToTarget, source, target, diff.PKValue, diff.SourceRow, diff.SourceHash, diff.TargetHash)
-		}
-	}
-	if job.Mode == model.RepairModeSourceWins {
-		for _, diff := range report.ExtraOnTarget {
-			if a.isUnassignedLegacyAutoOriginRow(ctx, source, rule, diff.PKValue) {
-				job.Protected++
-				continue
-			}
-			evt := a.buildRepairEvent(ctx, cfg, rule, job.ID, job.Table, model.OpRevokeDelete, source, target, diff.PKValue, diff.TargetRow)
-			evt.BeforeData, evt.ExpectedHashVersion, evt.ExpectedTargetHash = diff.TargetRow, hashVersion, diff.TargetHash
-			job.ToTarget = append(job.ToTarget, repairOperation{Event: evt})
-		}
-		return nil
-	}
-	// A history gap can also have removed the source's tombstone. A target-only
-	// row needs an authority decision before it can be recreated on the source.
-	if opts.GapRecovery {
-		job.Protected += len(report.ExtraOnTarget)
-		return nil
-	}
-	for start := 0; start < len(report.ExtraOnTarget); start += repairPageSize {
-		diffs := report.ExtraOnTarget[start:min(start+repairPageSize, len(report.ExtraOnTarget))]
-		keys := make([]string, len(diffs))
-		for i, diff := range diffs {
-			keys[i] = diff.PKValue
-		}
-		var metas map[string]*conflict.RowMeta
-		var err error
-		if source.ID != a.Engine.NodeID() {
-			metas, err = a.Client.FetchRowMetaBatch(ctx, cfg.Topology, source, local, job.Table, keys)
-		} else if db, ok := a.Engine.DB().(storage.BatchCapableAdapter); ok {
-			metas, err = db.BatchGetRowMeta(ctx, job.Table, keys)
-		} else {
-			return fmt.Errorf("source adapter cannot check deletion evidence")
-		}
-		if err != nil {
-			return err
-		}
-		for _, diff := range diffs {
-			if conflict.IsDeletedRowMeta(metas[diff.PKValue]) {
-				job.Protected++
-				continue
-			}
-			addUpsert(&job.ToSource, target, source, diff.PKValue, diff.TargetRow, diff.TargetHash, "")
-		}
+	if a.Engine.Config() != cfg || a.Engine.PersistedConfigVersion() > cfg.Version {
+		return fmt.Errorf("configuration changed during repair")
 	}
 	return nil
 }
 
 func repairJobKey(id string) (string, byte) {
 	digest := sha256.Sum256([]byte(id))
-	return "repair_job:" + hex.EncodeToString(digest[:]), digest[0]
-}
-
-func (a *NodeAgent) saveRepairJob(ctx context.Context, key string, job *repairJob) error {
-	payload, err := json.Marshal(job)
-	if err != nil {
-		return err
-	}
-	return a.Engine.DB().SaveConfig(ctx, key, job.Version, payload)
+	return storage.RepairJobKeyPrefix + hex.EncodeToString(digest[:]), digest[0]
 }
 
 func (a *NodeAgent) repairProbe(ctx context.Context, req transport.RepairProbeRequest) (transport.RepairProbeResponse, error) {
@@ -428,60 +377,4 @@ func (a *NodeAgent) finishRepairRelay(ctx context.Context, cfg *model.ClusterCon
 	}
 	_, err := a.deliverRepairEvents(ctx, cfg, local, source, target.ID, seeds)
 	return err
-}
-
-func repairSummary(job *repairJob, report *model.AuditReport) model.RepairBreakdown {
-	out := model.RepairBreakdown{
-		RepairID: job.ID, RepairMode: job.Mode, TombstoneProtectedCount: job.Protected,
-		SourceNodeID: job.Source, TargetNodeID: job.Target,
-	}
-	drift := make(map[string]bool)
-	if report != nil {
-		for _, differences := range [][]model.AuditRowDiff{report.MissingOnTarget, report.MismatchedRows, report.ExtraOnTarget} {
-			for _, diff := range differences {
-				drift[diff.PKValue] = true
-			}
-		}
-	}
-	for _, group := range []struct {
-		node string
-		ops  []repairOperation
-	}{{job.Target, job.ToTarget}, {job.Source, job.ToSource}} {
-		for _, op := range group.ops {
-			out.PlannedCount++
-			verified := false
-			switch op.Status {
-			case string(conflict.ActionApplyRemote):
-				out.AppliedCount++
-				if op.Event.Op == model.OpRevokeDelete {
-					out.DeletedRows++
-				}
-				if report != nil && !drift[op.Event.PKValue] && (report.Consistent || len(drift) > 0) {
-					out.VerifiedCount++
-					verified = true
-				}
-			case "SOURCE_CHANGED", "TARGET_CHANGED":
-				out.ConcurrentSkippedCount++
-			case "DLQ":
-				out.DLQCount++
-			case "":
-				out.PendingCount++
-			default:
-				out.SkippedCount++
-			}
-			out.Rows = append(out.Rows, model.RepairRowOutcome{
-				EventID: op.Event.EventID, NodeID: group.node, PKValue: op.Event.PKValue,
-				Status: op.Status, Verified: verified,
-			})
-			if op.Event.Op != model.OpRevokeDelete {
-				if group.node == job.Target {
-					out.ToTargetRows++
-				} else {
-					out.ToSourceRows++
-				}
-			}
-		}
-	}
-	out.TotalRepaired = out.AppliedCount
-	return out
 }

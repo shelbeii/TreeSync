@@ -246,7 +246,7 @@ func TestStage3_ReviewFixes_SemNoLeakStandbyGuardsAuthAndHalfOpenRelease(t *test
 		t.Fatal("expected HALF_OPEN probe to be immediately re-allowed after ReleaseHalfOpen")
 	}
 
-	// 3. Canceled SyncOnce must NEVER leak syncSem slots
+	// 3. Canceled SyncOnce must never leave a peer turn active.
 	db, err := storage.NewSQLiteAdapter(filepath.Join(t.TempDir(), "sem-test.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -280,8 +280,11 @@ func TestStage3_ReviewFixes_SemNoLeakStandbyGuardsAuthAndHalfOpenRelease(t *test
 	for i := 0; i < 10; i++ {
 		_ = agent.SyncOnce(canceledCtx)
 	}
-	if leaked := len(agent.getSyncSem()); leaked != 0 {
-		t.Fatalf("syncSem leaked %d slots across canceled SyncOnce calls", leaked)
+	agent.peerSyncMu.Lock()
+	leaked := len(agent.activePeerSyncs)
+	agent.peerSyncMu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("leaked %d peer turns across canceled SyncOnce calls", leaked)
 	}
 
 	// 4. /api/v1/sync/schema must accept previous_cluster_secret via verifyInbound

@@ -8,6 +8,8 @@ import (
 
 var (
 	_ SchemaIntrospectAdapter  = (*PostgresAdapter)(nil)
+	_ SchemaModifyAdapter      = (*PostgresAdapter)(nil)
+	_ TriggerCoverageInspector = (*PostgresAdapter)(nil)
 	_ BatchTableSummaryAdapter = (*PostgresAdapter)(nil)
 )
 
@@ -212,6 +214,7 @@ func (a *PostgresAdapter) GetTableSchema(ctx context.Context, tableName string) 
 
 	return &TableSchema{
 		TableName:    tableName,
+		SourceDriver: a.DriverName(),
 		Columns:      cols,
 		PrimaryKeys:  pks,
 		ForeignKeys:  fks,
@@ -253,6 +256,37 @@ func (a *PostgresAdapter) BuildCreateTableDDL(schema *TableSchema) ([]string, er
 
 func (a *PostgresAdapter) BuildAddColumnDDL(tableName string, col ColumnSchema) (string, error) {
 	return BuildPostgresAddColumnDDL(a.bizSchema, tableName, col)
+}
+
+func (a *PostgresAdapter) BuildModifyColumnDDL(tableName string, targetCol, desiredCol ColumnSchema) ([]string, error) {
+	return BuildPostgresModifyColumnDDL(a.bizSchema, tableName, targetCol, desiredCol)
+}
+
+// ListManagedTriggerTables returns all business tables in bizSchema that currently have an enabled
+// managed TreeSync trigger installed in O(1) catalog query.
+func (a *PostgresAdapter) ListManagedTriggerTables(ctx context.Context) (map[string]bool, error) {
+	rows, err := a.db.QueryContext(ctx, `
+		SELECT DISTINCT c.relname
+		FROM pg_catalog.pg_trigger t
+		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+		JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
+		WHERE cn.nspname = $1
+		  AND t.tgname LIKE '\_sync\_trg\_%'
+		  AND NOT t.tgisinternal
+		  AND t.tgenabled::text <> 'D'`, a.bizSchema)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var tbl string
+		if err := rows.Scan(&tbl); err != nil {
+			return nil, err
+		}
+		out[tbl] = true
+	}
+	return out, rows.Err()
 }
 
 // ListTableSummaries loads every non-_sync_* base table's columns, primary keys, and serial/identity PK flag

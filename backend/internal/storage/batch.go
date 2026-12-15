@@ -156,13 +156,17 @@ type BatchCaptureItem struct {
 // BatchApplyItem represents one resolved remote event (optional business DML, idempotency mark,
 // row metadata, and optional multi-hop relay event) to be committed atomically inside a single transaction.
 type BatchApplyItem struct {
-	Event       model.SyncEvent
-	Action      string // conflict.ActionApplyRemote / ActionApplyMerged / ActionKeepLocal / "RELAY_ONLY" / "RULE_DISABLED"
-	ApplyStatus string // status recorded in _sync_applied_events
-	FinalData   map[string]any
-	NewMeta     *conflict.RowMeta
-	CheckTarget func(map[string]any) bool
-	RelayEvent  *model.SyncEvent // non-nil when this node must relay the event onward (SAME TX -> zero relay loss window!)
+	Event                  model.SyncEvent
+	Action                 string // conflict.ActionApplyRemote / ActionApplyMerged / ActionKeepLocal / "RELAY_ONLY" / "RULE_DISABLED"
+	ApplyStatus            string // status recorded in _sync_applied_events
+	FinalData              map[string]any
+	NewMeta                *conflict.RowMeta
+	CheckTarget            func(map[string]any) bool
+	RelayEvent             *model.SyncEvent // non-nil when this node must relay the event onward (SAME TX -> zero relay loss window!)
+	PendingConflict        *model.ConflictRecord
+	ResolveConflictID      string
+	ResolveConflictEventID string
+	ResolutionChoice       string
 }
 
 // BatchApplyResult summarizes the outcome of a single atomic Batch-TX remote apply commit.
@@ -171,6 +175,13 @@ type BatchApplyResult struct {
 	Applied           int
 	SkippedIdemp      int
 	Relayed           int
+	ConflictsQueued   int
+}
+
+// SnapshotBatchAdapter atomically applies insert-only rows from one table's snapshot page.
+// Existing target rows count as concurrent skips and receive no snapshot metadata or receipt.
+type SnapshotBatchAdapter interface {
+	ApplyInsertOnlySnapshotTx(ctx context.Context, items []BatchApplyItem) (BatchApplyResult, error)
 }
 
 // BatchCapableAdapter is implemented by high-throughput DBAdapters (MySQL, MariaDB, PostgreSQL, SQLite)

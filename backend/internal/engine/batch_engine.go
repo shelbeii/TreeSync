@@ -263,9 +263,17 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 	}
 
 	items := make([]storage.BatchCaptureItem, 0, len(rawChanges))
+	var unmatchedByTable map[string]int
 	for _, rc := range rawChanges {
 		rule, ok := e.GetRule(rc.TableName)
-		if !ok || !rule.Enabled {
+		if !ok {
+			if unmatchedByTable == nil {
+				unmatchedByTable = make(map[string]int)
+			}
+			unmatchedByTable[rc.TableName]++
+			continue
+		}
+		if !rule.Enabled {
 			continue
 		}
 		primaryEventID := e.captureEventID(rc, "")
@@ -294,7 +302,11 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 					oldBaseHLC = oldMeta.LastHLC
 				}
 				oldOwner, newOwner := e.resolveCaptureOwners(ctx, rule, rc, oldMeta, prefetchedLookupByTable[rc.TableName])
-				ts := e.Clock().Now()
+				floor := baseHLC
+				if hlc.Compare(oldBaseHLC, floor) > 0 {
+					floor = oldBaseHLC
+				}
+				ts := e.Clock().NowAfter(floor)
 				if beforeMatched {
 					delEvt := model.SyncEvent{
 						EventID:       e.captureEventID(rc, "pkdel"),
@@ -368,7 +380,7 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 		}
 
 		oldOwner, newOwner := e.resolveCaptureOwners(ctx, rule, rc, meta, prefetchedLookupByTable[rc.TableName])
-		ts := e.Clock().Now()
+		ts := e.Clock().NowAfter(baseHLC)
 
 		// Case 1: DELETE
 		if rc.Op == model.OpDelete {
@@ -600,6 +612,7 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 
 	// Release row locks before firing outbound WS micro-batch hooks.
 	releaseCaptureKeys()
+	e.recordUnmatchedRawDiscarded(unmatchedByTable)
 
 	for _, it := range items {
 		if it.Event != nil {
@@ -1446,7 +1459,7 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 				localNode = localMeta.LastOriginNode
 			}
 			rec := model.ConflictRecord{
-				ConflictID:  uuid.NewString(),
+				ConflictID:  e.manualConflictID(evt.EventID),
 				EventID:     evt.EventID,
 				TableName:   evt.TableName,
 				PKColumn:    evt.PKColumn,
@@ -1465,22 +1478,16 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 				Summary:     res.Summary,
 				CreatedAt:   time.Now(),
 			}
-			if err := e.db.SaveConflict(ctx, rec); err != nil {
-				return err
-			}
-			e.incPendingConflicts()
 			manualItem := []preparedBatchItem{{
 				item: storage.BatchApplyItem{
-					Event:       evt,
-					Action:      "CONFLICT_PENDING",
-					ApplyStatus: "CONFLICT_PENDING",
-					RelayEvent:  relayEvt,
+					Event:           evt,
+					PendingConflict: &rec,
+					RelayEvent:      relayEvt,
 				},
 			}}
 			if err := e.commitPreparedWithBinarySplit(ctx, batchDB, cfg, fromNodeID, manualItem, resp, nil, post); err != nil {
 				return err
 			}
-			resp.ConflictsQueued++
 			continue
 		}
 
@@ -1574,10 +1581,10 @@ func (e *NodeEngine) filterTargetSchema(ctx context.Context, rule *rules.SyncRul
 			return nil, fmt.Errorf("target table %s does not exist on node %s", tableName, e.nodeID)
 		}
 	}
-	filtered, err := storage.FilterColumnsForTarget(data, targetCols, rule.SchemaMismatchPolicy)
+	filtered, dropped, err := storage.FilterColumnsForTargetWithDropped(data, targetCols, rule.SchemaMismatchPolicy)
 	if err != nil || e.hasUncheckedExtraColumn(tableName, data, filtered) {
 		if freshCols, fErr := e.getTableColumnsCached(ctx, tableName, true); fErr == nil && len(freshCols) > 0 {
-			filtered, err = storage.FilterColumnsForTarget(data, freshCols, rule.SchemaMismatchPolicy)
+			filtered, dropped, err = storage.FilterColumnsForTargetWithDropped(data, freshCols, rule.SchemaMismatchPolicy)
 			if err == nil {
 				e.recordCheckedMissingColumns(tableName, data, filtered)
 			}
@@ -1585,6 +1592,9 @@ func (e *NodeEngine) filterTargetSchema(ctx context.Context, rule *rules.SyncRul
 		if err != nil {
 			return nil, err
 		}
+	}
+	if len(dropped) > 0 && rule.SchemaMismatchPolicy != rules.SchemaSendToDLQ {
+		e.recordExtraColsDropped(tableName, dropped)
 	}
 	return filtered, nil
 }
@@ -1667,6 +1677,10 @@ func (e *NodeEngine) commitPreparedWithBinarySplit(ctx context.Context, batchDB 
 		resp.Applied += bRes.Applied
 		resp.SkippedIdemp += bRes.SkippedIdemp
 		resp.Relayed += bRes.Relayed
+		resp.ConflictsQueued += bRes.ConflictsQueued
+		if bRes.ConflictsQueued > 0 {
+			e.pendingConflicts.Store(-1)
+		}
 		if bRes.Applied > 0 {
 			kept := 0
 			for i := range items {
@@ -1728,7 +1742,7 @@ func (e *NodeEngine) commitPreparedWithBinarySplit(ctx context.Context, batchDB 
 	}
 
 	// CRITICAL ZERO-LOSS GUARD: transient DB/network errors MUST abort & trigger upstream retry (never DLQ!)
-	if errors.Is(err, storage.ErrLeaseFenced) {
+	if errors.Is(err, storage.ErrLeaseFenced) || errors.Is(err, storage.ErrSyncStateCommit) {
 		return err
 	}
 	if storage.IsTransientDBError(err) {
@@ -1773,7 +1787,7 @@ func (e *NodeEngine) commitPreparedWithBinarySplit(ctx context.Context, batchDB 
 }
 
 // applySnapshotPageBatch commits an entire bootstrap snapshot page in 1 atomic Batch-TX.
-func (e *NodeEngine) applySnapshotPageBatch(ctx context.Context, batchDB storage.BatchCapableAdapter, rule *rules.SyncRule, page *model.SnapshotPage, originNodeID string, originLevel int) (int, error) {
+func (e *NodeEngine) applySnapshotPageBatch(ctx context.Context, batchDB storage.BatchCapableAdapter, rule *rules.SyncRule, page *model.SnapshotPage, originNodeID string, originLevel int, snapTS hlc.Timestamp) (int, error) {
 	targetCols, err := e.getTableColumnsCached(ctx, page.TableName, false)
 	if err != nil {
 		return 0, err
@@ -1819,8 +1833,7 @@ func (e *NodeEngine) applySnapshotPageBatch(ctx context.Context, batchDB storage
 		}
 	}
 
-	snapTS := snapshotFloorHLC(page, originNodeID)
-	if !snapTS.IsZero() && !e.Clock().ExceedsMaxDrift(snapTS) {
+	if !snapTS.IsZero() {
 		e.Clock().Update(snapTS)
 	}
 	items := make([]storage.BatchApplyItem, 0, len(page.Rows))
@@ -1842,31 +1855,29 @@ func (e *NodeEngine) applySnapshotPageBatch(ctx context.Context, batchDB storage
 		if rowOwner == "" && fallbackOwners != nil {
 			rowOwner = fallbackOwners[pkVal]
 		}
+		version := snapshotRowVersion(page, pkVal, originNodeID, originLevel, snapTS)
 		evt := model.SyncEvent{
-			EventID:      "snap-" + page.TableName + "-" + pkVal + "-" + uuid.NewString()[:8],
-			TableName:    page.TableName,
-			Op:           model.OpRepairUpsert,
-			PKColumn:     page.PKColumn,
-			PKValue:      pkVal,
-			OwnerNodeID:  rowOwner,
-			OriginNodeID: originNodeID,
-			OriginLevel:  originLevel,
-			HLC:          snapTS,
-			AfterData:    filtered,
-			CreatedAt:    time.Now(),
-		}
-		var snapStamps map[string]conflict.ColStamp
-		if rule.ConflictStrategy == rules.ConflictFieldMerge {
-			snapStamps = buildColStamps(filtered, snapTS, originNodeID, originLevel)
+			EventID:        snapshotEventID(page, pkVal),
+			TableName:      page.TableName,
+			Op:             model.OpRepairUpsert,
+			PKColumn:       page.PKColumn,
+			PKValue:        pkVal,
+			OwnerNodeID:    rowOwner,
+			OriginNodeID:   originNodeID,
+			OriginLevel:    originLevel,
+			HLC:            version.HLC,
+			AfterData:      filtered,
+			ExpectedAbsent: true,
+			CreatedAt:      time.Now(),
 		}
 		meta := &conflict.RowMeta{
 			TableName:       page.TableName,
 			PKValue:         pkVal,
-			LastHLC:         snapTS,
-			LastOriginNode:  originNodeID,
-			LastOriginLevel: originLevel,
+			LastHLC:         version.HLC,
+			LastOriginNode:  version.OriginNode,
+			LastOriginLevel: version.OriginLevel,
 			LastEventID:     evt.EventID,
-			ColStamps:       snapStamps,
+			ColStamps:       snapshotColumnStamps(rule, filtered, version),
 			OwnerNodeID:     rowOwner,
 		}
 		items = append(items, storage.BatchApplyItem{
@@ -1875,12 +1886,17 @@ func (e *NodeEngine) applySnapshotPageBatch(ctx context.Context, batchDB storage
 			ApplyStatus: string(conflict.ActionApplyRemote),
 			FinalData:   filtered,
 			NewMeta:     meta,
+			CheckTarget: storage.RowAbsent,
 		})
 	}
 	if len(items) == 0 {
 		return 0, nil
 	}
-	bRes, err := batchDB.ApplyRemoteBatchTx(ctx, items)
+	apply := batchDB.ApplyRemoteBatchTx
+	if snapshotDB, ok := batchDB.(storage.SnapshotBatchAdapter); ok {
+		apply = snapshotDB.ApplyInsertOnlySnapshotTx
+	}
+	bRes, err := apply(ctx, items)
 	if err != nil {
 		return 0, err
 	}

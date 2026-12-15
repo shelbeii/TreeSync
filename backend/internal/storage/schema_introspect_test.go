@@ -254,3 +254,302 @@ func TestNormalizeSafeDefault_BlocksDDLInjectionAndSQLiteListTablesEscape(t *tes
 		t.Fatalf("SQLite ListTables wrongly hid business table 'async_jobs', got %v", tables)
 	}
 }
+
+func TestMySQLHomogeneousTypeFidelity(t *testing.T) {
+	mysql8 := MySQLServerInfo{Major: 8, Minor: 0, Patch: 36, SupportsLargePrefix: true, SupportsJSONObject: true}
+	mysql56 := MySQLServerInfo{Major: 5, Minor: 6, Patch: 51, SupportsLargePrefix: false, SupportsJSONObject: false}
+
+	sch := &TableSchema{
+		TableName:    "tnl_site_rich",
+		SourceDriver: "mysql",
+		PrimaryKeys:  []string{"id"},
+		Columns: []ColumnSchema{
+			{Name: "id", LogicalType: LogicalBigInt, RawType: "bigint unsigned", Nullable: false, AutoInc: true},
+			{Name: "site_code", LogicalType: LogicalString, RawType: "varchar(255)", MaxLen: 255, Nullable: false},
+			{Name: "ld_gis", LogicalType: LogicalText, RawType: "longtext", Nullable: true},
+			{Name: "summary", LogicalType: LogicalText, RawType: "mediumtext", Nullable: true},
+			{Name: "seq_no", LogicalType: LogicalInt, RawType: "int unsigned", Nullable: false, DefaultVal: "0"},
+			{Name: "status", LogicalType: LogicalString, RawType: "enum('OPEN','CLOSED')", Nullable: false, DefaultVal: "'OPEN'"},
+			{Name: "flags", LogicalType: LogicalString, RawType: "set('A','B')", Nullable: true},
+			{Name: "raw_hash", LogicalType: LogicalBytes, RawType: "binary(16)", MaxLen: 16, Nullable: true},
+			{Name: "payload_bin", LogicalType: LogicalBytes, RawType: "varbinary(128)", MaxLen: 128, Nullable: true},
+			{Name: "amount", LogicalType: LogicalDecimal, RawType: "decimal(18,4) unsigned", Precision: 18, Scale: 4, Nullable: false, DefaultVal: "0"},
+			{Name: "updated_at", LogicalType: LogicalDateTime, RawType: "datetime(3)", Nullable: false, DefaultVal: "CURRENT_TIMESTAMP(3)", OnUpdate: "CURRENT_TIMESTAMP(3)"},
+			{Name: "meta_json", LogicalType: LogicalJSON, RawType: "json", Nullable: true},
+			{Name: "geom", LogicalType: LogicalText, RawType: "point", Nullable: true},
+			{Name: "bit_mask", LogicalType: LogicalString, RawType: "bit(4)", Nullable: true},
+			{Name: "created_year", LogicalType: LogicalString, RawType: "year(4)", Nullable: true},
+			{Name: "shift_time", LogicalType: LogicalString, RawType: "time(3)", Nullable: true},
+			// Unsafe injection in RawType must be rejected and safely fall back to logical type
+			{Name: "evil_col", LogicalType: LogicalString, RawType: "varchar(32); DROP TABLE x; --", MaxLen: 32, Nullable: true},
+		},
+	}
+
+	ddls8, err := BuildMySQLCreateTableDDL(mysql8, sch)
+	if err != nil {
+		t.Fatalf("BuildMySQLCreateTableDDL mysql8 failed: %v", err)
+	}
+	sql8 := ddls8[0]
+	for _, want := range []string{
+		"`id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT",
+		"`ld_gis` LONGTEXT NULL",
+		"`summary` MEDIUMTEXT NULL",
+		"`seq_no` INT UNSIGNED NOT NULL DEFAULT 0",
+		"`status` ENUM('OPEN','CLOSED') NOT NULL DEFAULT 'OPEN'",
+		"`flags` SET('A','B') NULL",
+		"`raw_hash` BINARY(16) NULL",
+		"`payload_bin` VARBINARY(128) NULL",
+		"`amount` DECIMAL(18,4) UNSIGNED NOT NULL DEFAULT 0",
+		"`updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)",
+		"`meta_json` JSON NULL",
+		"`geom` POINT NULL",
+		"`bit_mask` BIT(4) NULL",
+		"`created_year` YEAR NULL",
+		"`shift_time` TIME(3) NULL",
+		"`evil_col` VARCHAR(32) NULL",
+	} {
+		if !strings.Contains(sql8, want) {
+			t.Errorf("mysql8 DDL missing %q\nfull DDL:\n%s", want, sql8)
+		}
+	}
+	if strings.Contains(sql8, "DROP TABLE") {
+		t.Fatalf("SECURITY FAILURE: RawType injection leaked into DDL:\n%s", sql8)
+	}
+
+	// MySQL 5.6 compatibility: JSON -> LONGTEXT and indexed VARCHAR PK capped to 191
+	sch56 := &TableSchema{
+		TableName:    "legacy_tbl",
+		SourceDriver: "mysql",
+		PrimaryKeys:  []string{"code"},
+		Columns: []ColumnSchema{
+			{Name: "code", LogicalType: LogicalString, RawType: "varchar(255)", MaxLen: 255, Nullable: false},
+			{Name: "doc", LogicalType: LogicalJSON, RawType: "json", Nullable: true},
+		},
+	}
+	ddls56, err := BuildMySQLCreateTableDDL(mysql56, sch56)
+	if err != nil {
+		t.Fatalf("BuildMySQLCreateTableDDL mysql56 failed: %v", err)
+	}
+	if !strings.Contains(ddls56[0], "`code` VARCHAR(191) NOT NULL") || !strings.Contains(ddls56[0], "`doc` LONGTEXT NULL") {
+		t.Fatalf("mysql56 compatibility fallback failed:\n%s", ddls56[0])
+	}
+
+	// ADD COLUMN with source driver preserves LONGTEXT and INT UNSIGNED
+	addSQL, err := BuildMySQLAddColumnDDLWithSource(mysql8, "mysql", "tnl_site_rich", ColumnSchema{
+		Name: "extra_gis", LogicalType: LogicalText, RawType: "longtext", Nullable: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(addSQL, "ADD COLUMN `extra_gis` LONGTEXT NULL") {
+		t.Fatalf("expected LONGTEXT NULL (relaxed for ALTER), got: %s", addSQL)
+	}
+}
+
+func TestMySQLIndexSubPartFulltextAndGeneratedColumns(t *testing.T) {
+	mysql8 := MySQLServerInfo{Major: 8, Minor: 0, Patch: 36, SupportsLargePrefix: true, SupportsJSONObject: true}
+	mysql56 := MySQLServerInfo{Major: 5, Minor: 6, Patch: 51, SupportsLargePrefix: false, SupportsJSONObject: false}
+
+	sch := &TableSchema{
+		TableName:    "docs_tbl",
+		SourceDriver: "mysql",
+		PrimaryKeys:  []string{"id"},
+		Columns: []ColumnSchema{
+			{Name: "id", LogicalType: LogicalBigInt, RawType: "bigint", Nullable: false},
+			{Name: "body", LogicalType: LogicalText, RawType: "longtext", Nullable: true},
+			{Name: "memo", LogicalType: LogicalText, RawType: "text", Nullable: true},
+			{Name: "raw_blob", LogicalType: LogicalBytes, RawType: "longblob", Nullable: true},
+			{Name: "meta", LogicalType: LogicalJSON, RawType: "json", Nullable: true},
+			{Name: "gen_len", LogicalType: LogicalInt, RawType: "int", Nullable: true, Generated: true},
+		},
+		Indexes: []IndexSchema{
+			{Name: "idx_memo_prefix", Columns: []string{"memo"}, SubParts: []int{64}, IndexType: "BTREE"},
+			{Name: "idx_body_autoprefix", Columns: []string{"body"}, IndexType: "BTREE"},
+			{Name: "idx_blob_autoprefix", Columns: []string{"raw_blob"}, IndexType: "BTREE"},
+			{Name: "ft_body", Columns: []string{"body"}, IndexType: "FULLTEXT"},
+			{Name: "idx_json_bad", Columns: []string{"meta"}, IndexType: "BTREE"},
+			{Name: "idx_gen_skip", Columns: []string{"gen_len"}, IndexType: "BTREE"},
+		},
+	}
+
+	ddls8, err := BuildMySQLCreateTableDDL(mysql8, sch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql8 := ddls8[0]
+	for _, want := range []string{
+		"KEY `idx_memo_prefix` (`memo`(64))",
+		"KEY `idx_body_autoprefix` (`body`(255))",
+		"KEY `idx_blob_autoprefix` (`raw_blob`(255))",
+		"FULLTEXT KEY `ft_body` (`body`)",
+	} {
+		if !strings.Contains(sql8, want) {
+			t.Errorf("mysql8 index DDL missing %q\nfull DDL:\n%s", want, sql8)
+		}
+	}
+	for _, forbid := range []string{"gen_len", "idx_json_bad", "idx_gen_skip"} {
+		if strings.Contains(sql8, forbid) {
+			t.Errorf("mysql8 DDL should have skipped %q\nfull DDL:\n%s", forbid, sql8)
+		}
+	}
+
+	// MySQL 5.6 caps auto-prefix on TEXT/BLOB to 191
+	ddls56, err := BuildMySQLCreateTableDDL(mysql56, sch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ddls56[0], "KEY `idx_body_autoprefix` (`body`(191))") {
+		t.Fatalf("expected 191 prefix cap on mysql56, got:\n%s", ddls56[0])
+	}
+
+	// PostgreSQL and SQLite also skip generated columns cleanly
+	pgDDLs, err := BuildPostgresCreateTableDDL("public", sch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(pgDDLs, "\n"), "gen_len") {
+		t.Fatalf("postgres DDL should skip generated column:\n%s", strings.Join(pgDDLs, "\n"))
+	}
+	sqDDLs, err := BuildSQLiteCreateTableDDL(sch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(sqDDLs, "\n"), "gen_len") {
+		t.Fatalf("sqlite DDL should skip generated column:\n%s", strings.Join(sqDDLs, "\n"))
+	}
+}
+
+func TestDiffTableSchemaSafeWideningAndModifyDDL(t *testing.T) {
+	mysql8 := MySQLServerInfo{Major: 8, Minor: 0, Patch: 36, SupportsLargePrefix: true, SupportsJSONObject: true}
+
+	safeCases := []struct {
+		name string
+		tgt  ColumnSchema
+		src  ColumnSchema
+	}{
+		{
+			name: "varchar widen",
+			tgt:  ColumnSchema{Name: "title", LogicalType: LogicalString, RawType: "varchar(32)", MaxLen: 32, Nullable: false},
+			src:  ColumnSchema{Name: "title", LogicalType: LogicalString, RawType: "varchar(255)", MaxLen: 255, Nullable: false},
+		},
+		{
+			name: "char to varchar widen",
+			tgt:  ColumnSchema{Name: "code", LogicalType: LogicalString, RawType: "char(16)", MaxLen: 16, Nullable: false},
+			src:  ColumnSchema{Name: "code", LogicalType: LogicalString, RawType: "varchar(32)", MaxLen: 32, Nullable: false},
+		},
+		{
+			name: "varchar to mediumtext",
+			tgt:  ColumnSchema{Name: "note", LogicalType: LogicalString, RawType: "varchar(500)", MaxLen: 500, Nullable: true},
+			src:  ColumnSchema{Name: "note", LogicalType: LogicalText, RawType: "mediumtext", Nullable: true},
+		},
+		{
+			name: "text to longtext",
+			tgt:  ColumnSchema{Name: "gis", LogicalType: LogicalText, RawType: "text", Nullable: true},
+			src:  ColumnSchema{Name: "gis", LogicalType: LogicalText, RawType: "longtext", Nullable: true},
+		},
+		{
+			name: "int to bigint",
+			tgt:  ColumnSchema{Name: "cnt", LogicalType: LogicalInt, RawType: "int", Nullable: false},
+			src:  ColumnSchema{Name: "cnt", LogicalType: LogicalBigInt, RawType: "bigint", Nullable: false},
+		},
+		{
+			name: "int unsigned to bigint signed",
+			tgt:  ColumnSchema{Name: "seq", LogicalType: LogicalInt, RawType: "int unsigned", Nullable: false},
+			src:  ColumnSchema{Name: "seq", LogicalType: LogicalBigInt, RawType: "bigint", Nullable: false},
+		},
+		{
+			name: "float to double",
+			tgt:  ColumnSchema{Name: "ratio", LogicalType: LogicalFloat, RawType: "float", Nullable: true},
+			src:  ColumnSchema{Name: "ratio", LogicalType: LogicalFloat, RawType: "double", Nullable: true},
+		},
+		{
+			name: "decimal precision and scale widen",
+			tgt:  ColumnSchema{Name: "amt", LogicalType: LogicalDecimal, RawType: "decimal(10,2)", Precision: 10, Scale: 2, Nullable: false},
+			src:  ColumnSchema{Name: "amt", LogicalType: LogicalDecimal, RawType: "decimal(18,4)", Precision: 18, Scale: 4, Nullable: false},
+		},
+		{
+			name: "datetime fsp widen",
+			tgt:  ColumnSchema{Name: "ts", LogicalType: LogicalDateTime, RawType: "datetime", Nullable: true},
+			src:  ColumnSchema{Name: "ts", LogicalType: LogicalDateTime, RawType: "datetime(3)", Nullable: true},
+		},
+		{
+			name: "not null to null relax",
+			tgt:  ColumnSchema{Name: "memo", LogicalType: LogicalString, RawType: "varchar(64)", MaxLen: 64, Nullable: false},
+			src:  ColumnSchema{Name: "memo", LogicalType: LogicalString, RawType: "varchar(64)", MaxLen: 64, Nullable: true},
+		},
+	}
+	for _, tc := range safeCases {
+		if !IsSafeColumnWidening(tc.src, tc.tgt, false) {
+			t.Errorf("case %q: expected IsSafeColumnWidening=true", tc.name)
+		}
+		// Reverse must ALWAYS be false (out-of-order protection)
+		if IsSafeColumnWidening(tc.tgt, tc.src, false) {
+			t.Errorf("case %q: reverse narrowing must return false", tc.name)
+		}
+		// PK column must NEVER auto-widen
+		if IsSafeColumnWidening(tc.src, tc.tgt, true) {
+			t.Errorf("case %q: PK column must return false", tc.name)
+		}
+		myStmts, err := BuildMySQLModifyColumnDDL(mysql8, "mysql", "biz_t", tc.tgt, tc.src)
+		if err != nil || len(myStmts) != 1 || !strings.Contains(myStmts[0], "ALTER TABLE `biz_t` MODIFY COLUMN") {
+			t.Errorf("case %q: unexpected MySQL modify DDL: stmts=%v err=%v", tc.name, myStmts, err)
+		}
+	}
+
+	unsafeCases := []struct {
+		name string
+		tgt  ColumnSchema
+		src  ColumnSchema
+	}{
+		{
+			name: "signed to unsigned",
+			tgt:  ColumnSchema{Name: "x", LogicalType: LogicalInt, RawType: "int", Nullable: false},
+			src:  ColumnSchema{Name: "x", LogicalType: LogicalInt, RawType: "int unsigned", Nullable: false},
+		},
+		{
+			name: "cross family varchar to int",
+			tgt:  ColumnSchema{Name: "x", LogicalType: LogicalString, RawType: "varchar(32)", MaxLen: 32, Nullable: true},
+			src:  ColumnSchema{Name: "x", LogicalType: LogicalInt, RawType: "int", Nullable: true},
+		},
+		{
+			name: "decimal integer digits narrowed",
+			tgt:  ColumnSchema{Name: "x", LogicalType: LogicalDecimal, RawType: "decimal(10,2)", Precision: 10, Scale: 2},
+			src:  ColumnSchema{Name: "x", LogicalType: LogicalDecimal, RawType: "decimal(10,4)", Precision: 10, Scale: 4},
+		},
+		{
+			name: "timestamp to datetime blocked",
+			tgt:  ColumnSchema{Name: "x", LogicalType: LogicalDateTime, RawType: "timestamp", Nullable: true},
+			src:  ColumnSchema{Name: "x", LogicalType: LogicalDateTime, RawType: "datetime(3)", Nullable: true},
+		},
+		{
+			name: "varchar to char blocked",
+			tgt:  ColumnSchema{Name: "x", LogicalType: LogicalString, RawType: "varchar(32)", MaxLen: 32, Nullable: true},
+			src:  ColumnSchema{Name: "x", LogicalType: LogicalString, RawType: "char(64)", MaxLen: 64, Nullable: true},
+		},
+		{
+			name: "enum change blocked",
+			tgt:  ColumnSchema{Name: "x", LogicalType: LogicalString, RawType: "enum('A','B')", Nullable: false},
+			src:  ColumnSchema{Name: "x", LogicalType: LogicalString, RawType: "enum('A','B','C')", Nullable: false},
+		},
+	}
+	for _, tc := range unsafeCases {
+		if IsSafeColumnWidening(tc.src, tc.tgt, false) {
+			t.Errorf("unsafe case %q: expected IsSafeColumnWidening=false", tc.name)
+		}
+		if stmts, err := BuildMySQLModifyColumnDDL(mysql8, "mysql", "biz_t", tc.tgt, tc.src); err != nil || len(stmts) != 0 {
+			t.Errorf("unsafe case %q: expected no modify DDL, got stmts=%v err=%v", tc.name, stmts, err)
+		}
+	}
+
+	// Verify PostgreSQL BuildPostgresModifyColumnDDL emits TYPE + DROP NOT NULL
+	pgStmts, err := BuildPostgresModifyColumnDDL("public", "biz_t",
+		ColumnSchema{Name: "title", LogicalType: LogicalString, RawType: "character varying", MaxLen: 32, Nullable: false},
+		ColumnSchema{Name: "title", LogicalType: LogicalString, RawType: "character varying", MaxLen: 255, Nullable: true},
+	)
+	if err != nil || len(pgStmts) != 2 {
+		t.Fatalf("expected 2 PG alter statements (TYPE + DROP NOT NULL), got %v err=%v", pgStmts, err)
+	}
+	if !strings.Contains(pgStmts[0], `ALTER COLUMN "title" TYPE VARCHAR(255)`) || !strings.Contains(pgStmts[1], `ALTER COLUMN "title" DROP NOT NULL`) {
+		t.Fatalf("unexpected PG alter statements: %v", pgStmts)
+	}
+}

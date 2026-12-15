@@ -14,11 +14,13 @@ import (
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/rules"
 	"github.com/treesync/treesync/internal/storage"
+	"github.com/treesync/treesync/internal/topology"
 )
 
 const (
-	ddlActionCreateTable = "CREATE_TABLE"
-	ddlActionAddColumns  = "ADD_COLUMNS"
+	ddlActionCreateTable   = "CREATE_TABLE"
+	ddlActionAddColumns    = "ADD_COLUMNS"
+	ddlActionModifyColumns = "MODIFY_COLUMNS"
 )
 
 // ActiveRules returns all currently expanded concrete enabled SyncRules sorted in FK topological order (parents first).
@@ -137,6 +139,27 @@ func (e *NodeEngine) HasSchemaWatchRules() bool {
 	}
 	for _, r := range e.ruleByTable {
 		if r.Enabled && (r.AutoDiscover || r.SyncDDL) {
+			return true
+		}
+	}
+	return false
+}
+
+// NeedsLocalSchemaWatch reports whether the periodic schema-watch loop should run on this node.
+// In addition to AutoDiscover/SyncDDL rules, trigger_outbox nodes with any enabled sync rule run
+// periodic local trigger/schema healing so manual DDL (ADD/DROP/MODIFY/RENAME COLUMN or DROP+CREATE TABLE)
+// automatically rebuilds triggers even when SyncDDL is disabled.
+func (e *NodeEngine) NeedsLocalSchemaWatch() bool {
+	if e.HasSchemaWatchRules() {
+		return true
+	}
+	if e.capture == nil || e.capture.Mode() != topology.CaptureTriggerOutbox {
+		return false
+	}
+	e.cfgMu.RLock()
+	defer e.cfgMu.RUnlock()
+	for _, r := range e.ruleByTable {
+		if r != nil && r.Enabled {
 			return true
 		}
 	}
@@ -462,13 +485,15 @@ func (e *NodeEngine) ListLocalSchemas(ctx context.Context) ([]*storage.TableSche
 	return schemas, deps, nil
 }
 
-// DiscoverAndSyncLocalSchema scans the local DB for newly created tables matching wildcard/AutoDiscover rules
-// and newly added columns on synced tables. It installs/refreshes CDC triggers immediately and, when SyncDDL=true,
+// DiscoverAndSyncLocalSchema scans the local DB for newly created tables matching wildcard/AutoDiscover rules,
+// safe additive/widening column changes, destructive local DDL (DROP/MODIFY/RENAME COLUMN), and dropped/recreated
+// tables whose CDC triggers disappeared. It rebuilds/heals local triggers immediately and, when SyncDDL=true,
 // emits database-neutral OpDDL SyncEvents into _sync_outbox so downstream/upstream peers evolve automatically!
 func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.SchemaDiscoveryReport, error) {
 	rep := model.SchemaDiscoveryReport{
-		NodeID:       e.nodeID,
-		AddedColumns: make(map[string][]string),
+		NodeID:          e.nodeID,
+		AddedColumns:    make(map[string][]string),
+		ModifiedColumns: make(map[string][]string),
 	}
 	intro, ok := e.db.(storage.SchemaIntrospectAdapter)
 	if !ok {
@@ -481,11 +506,22 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 	}
 
 	e.schemaDiscoverMu.Lock()
-	defer e.schemaDiscoverMu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			e.schemaDiscoverMu.Unlock()
+		}
+	}
+	defer unlock()
 
 	tables, err := e.db.ListTables(ctx)
 	if err != nil {
 		return rep, err
+	}
+	liveTableSet := make(map[string]bool, len(tables))
+	for _, t := range tables {
+		liveTableSet[t] = true
 	}
 	deps, _ := intro.GetForeignKeyDeps(ctx)
 	orderedTables, _ := storage.SortTablesByFKDeps(tables, deps)
@@ -500,18 +536,64 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 	e.cfgMu.RUnlock()
 
 	var (
-		newlyDiscoveredRules []*rules.SyncRule
-		tablesNeedingTrigger []string
-		skippedNoPK          []string
-		autoIncWarns         []string
+		newlyDiscoveredRules  []*rules.SyncRule
+		tablesNeedingTrigger  []string
+		triggerSet            = make(map[string]bool)
+		skippedNoPK           []string
+		autoIncWarns          []string
+		emittedEvents         []model.SyncEvent
+		droppedTablesDetected bool
 	)
+	markNeedsTrigger := func(tbl string) {
+		if !triggerSet[tbl] {
+			triggerSet[tbl] = true
+			tablesNeedingTrigger = append(tablesNeedingTrigger, tbl)
+		}
+	}
 
-	// 1. Detect newly created tables matching wildcard rules
+	// 0. Clean up knownSchemas and wildcard-expanded rules for tables dropped from local DB so a later
+	// CREATE TABLE with the same name is cleanly re-discovered and triggers are reinstalled.
+	var staleWildcardTables []string
+	e.schemaMu.Lock()
+	for tbl := range e.knownSchemas {
+		if !liveTableSet[tbl] {
+			delete(e.knownSchemas, tbl)
+			droppedTablesDetected = true
+		}
+	}
+	e.schemaMu.Unlock()
+	for tbl, r := range existingRules {
+		if liveTableSet[tbl] {
+			continue
+		}
+		droppedTablesDetected = true
+		if r != nil && r.DeclaredRuleID != "" {
+			staleWildcardTables = append(staleWildcardTables, tbl)
+			delete(existingRules, tbl)
+		}
+	}
+	if len(staleWildcardTables) > 0 {
+		e.cfgMu.Lock()
+		for _, tbl := range staleWildcardTables {
+			if cur, exists := e.ruleByTable[tbl]; exists && cur != nil && cur.DeclaredRuleID != "" {
+				delete(e.ruleByTable, tbl)
+			}
+		}
+		e.cfgMu.Unlock()
+		e.InvalidateSchemaCache()
+	} else if droppedTablesDetected {
+		e.InvalidateSchemaCache()
+	}
+
+	// 1. Detect newly created tables matching wildcard rules (guarded by AutoDiscover/SyncDDL)
 	for _, tbl := range orderedTables {
 		if _, known := existingRules[tbl]; known {
 			continue
 		}
 		for _, wr := range wildcards {
+			if !wr.AutoDiscover && !wr.SyncDDL {
+				continue
+			}
 			if !wr.MatchesTable(tbl) {
 				continue
 			}
@@ -531,7 +613,7 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 			existingRules[tbl] = expanded
 			newlyDiscoveredRules = append(newlyDiscoveredRules, expanded)
 			rep.DiscoveredTables = append(rep.DiscoveredTables, tbl)
-			tablesNeedingTrigger = append(tablesNeedingTrigger, tbl)
+			markNeedsTrigger(tbl)
 			break
 		}
 	}
@@ -546,7 +628,8 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 		e.InvalidateSchemaCache()
 	}
 
-	// 2. Compare live schemas against knownSchemas to emit safe CREATE_TABLE / ADD_COLUMNS OpDDL events
+	// 2. Compare live schemas against knownSchemas to emit safe CREATE_TABLE / ADD_COLUMNS / MODIFY_COLUMNS
+	// OpDDL events and self-heal local triggers on ANY local schema mutation (including DROP/MODIFY/RENAME COLUMN).
 	for _, tbl := range orderedTables {
 		r, ok := existingRules[tbl]
 		if !ok || !r.Enabled {
@@ -565,12 +648,14 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 		e.schemaMu.RUnlock()
 
 		if prevSchema == nil {
-			// Brand-new table observed at runtime (including explicit rule tables created after node startup)!
+			// Brand-new (or re-created) table observed at runtime (including explicit rule tables created after node startup)!
 			// Emit OpDDL BEFORE updating knownSchemas so a transient failure cleanly retries on next tick!
 			if r.SyncDDL {
-				if err := e.emitDDLEvent(ctx, cfg.Version, r, ddlActionCreateTable, liveSchema, nil); err != nil {
+				evt, err := e.emitDDLEventDeferred(ctx, cfg.Version, r, ddlActionCreateTable, liveSchema, nil)
+				if err != nil {
 					return rep, err
 				}
+				emittedEvents = append(emittedEvents, evt)
 				rep.DDLEventsEmitted++
 			}
 			e.schemaMu.Lock()
@@ -580,7 +665,7 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 			e.knownSchemas[tbl] = liveSchema
 			e.schemaMu.Unlock()
 			e.InvalidateSchemaCache()
-			tablesNeedingTrigger = append(tablesNeedingTrigger, tbl)
+			markNeedsTrigger(tbl)
 
 			alreadyReported := false
 			for _, d := range rep.DiscoveredTables {
@@ -596,12 +681,17 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 		}
 
 		diff := storage.DiffTableSchema(liveSchema, prevSchema)
+		schemaChangedLocally := false
+		widenedSet := make(map[string]bool, len(diff.WidenedColumns))
+
 		if len(diff.AddedColumns) > 0 {
 			// Emit OpDDL BEFORE updating knownSchemas so a transient failure never silently skips DDL broadcast!
 			if r.SyncDDL {
-				if err := e.emitDDLEvent(ctx, cfg.Version, r, ddlActionAddColumns, liveSchema, diff.AddedColumns); err != nil {
+				evt, err := e.emitDDLEventDeferred(ctx, cfg.Version, r, ddlActionAddColumns, liveSchema, diff.AddedColumns)
+				if err != nil {
 					return rep, err
 				}
+				emittedEvents = append(emittedEvents, evt)
 				rep.DDLEventsEmitted++
 			}
 			colNames := make([]string, 0, len(diff.AddedColumns))
@@ -609,20 +699,84 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 				colNames = append(colNames, c.Name)
 			}
 			rep.AddedColumns[tbl] = colNames
-			tablesNeedingTrigger = append(tablesNeedingTrigger, tbl)
+			schemaChangedLocally = true
+		}
 
+		if len(diff.WidenedColumns) > 0 {
+			if r.SyncDDL {
+				evt, err := e.emitDDLEventDeferred(ctx, cfg.Version, r, ddlActionModifyColumns, liveSchema, diff.WidenedColumns)
+				if err != nil {
+					return rep, err
+				}
+				emittedEvents = append(emittedEvents, evt)
+				rep.DDLEventsEmitted++
+			}
+			colNames := make([]string, 0, len(diff.WidenedColumns))
+			for _, c := range diff.WidenedColumns {
+				colNames = append(colNames, c.Name)
+				widenedSet[strings.ToLower(c.Name)] = true
+			}
+			rep.ModifiedColumns[tbl] = colNames
+			schemaChangedLocally = true
+		}
+
+		if !schemaChangedLocally && storage.SchemaNeedsLocalTriggerOrCacheRefresh(liveSchema, prevSchema) {
+			schemaChangedLocally = true
+		}
+
+		if schemaChangedLocally {
+			markNeedsTrigger(tbl)
 			e.schemaMu.Lock()
 			e.knownSchemas[tbl] = liveSchema
 			e.schemaMu.Unlock()
 			e.InvalidateSchemaCache()
 		}
-		if len(diff.UnsafeChanges) > 0 {
-			log.Printf("[TreeSync SchemaWatch] node=%s table=%s skipped destructive DDL: %s", e.nodeID, tbl, strings.Join(diff.UnsafeChanges, "; "))
+
+		// Filter out compatibility warnings that correspond to columns already handled as safe widenings.
+		var remainingUnsafe []string
+		widenedMsgs := make(map[string]bool)
+		if len(widenedSet) > 0 {
+			for _, iss := range diff.ColumnIssues {
+				if widenedSet[strings.ToLower(iss.ColumnName)] {
+					widenedMsgs[iss.Message] = true
+				}
+			}
+		}
+		for _, msg := range diff.UnsafeChanges {
+			if widenedMsgs[msg] {
+				continue
+			}
+			remainingUnsafe = append(remainingUnsafe, msg)
+		}
+		if len(remainingUnsafe) > 0 {
+			log.Printf("[TreeSync SchemaWatch] node=%s table=%s skipped destructive DDL (local triggers refreshed): %s",
+				e.nodeID, tbl, strings.Join(remainingUnsafe, "; "))
 		}
 	}
 
-	// 3. Reconfigure capture plugin (rebuilds triggers for new tables, late-created explicit rule tables & tables with newly added columns!)
-	if len(tablesNeedingTrigger) > 0 {
+	// 2.5. Verify trigger coverage in O(1) catalog query to self-heal triggers lost after rapid
+	// DROP TABLE + CREATE TABLE (same schema) or manual trigger drops.
+	if e.capture != nil && e.capture.Mode() == topology.CaptureTriggerOutbox {
+		if inspector, ok := e.db.(storage.TriggerCoverageInspector); ok {
+			if covered, tErr := inspector.ListManagedTriggerTables(ctx); tErr == nil {
+				for _, tbl := range orderedTables {
+					r, ok := existingRules[tbl]
+					if !ok || !r.Enabled {
+						continue
+					}
+					if !triggerSet[tbl] && !covered[tbl] {
+						markNeedsTrigger(tbl)
+						rep.HealedTriggerTables = append(rep.HealedTriggerTables, tbl)
+						log.Printf("[TreeSync CDC] node=%s detected missing capture triggers on table=%s; auto-reinstalling", e.nodeID, tbl)
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Reconfigure capture plugin (rebuilds triggers for new tables, late-created explicit rule tables,
+	// tables with ADD/DROP/MODIFY/RENAME columns, and tables whose triggers disappeared after DROP+CREATE).
+	if len(tablesNeedingTrigger) > 0 || droppedTablesDetected {
 		allConcrete := e.ActiveRules(ctx)
 		if err := e.capture.Configure(ctx, e.db, allConcrete); err != nil {
 			return rep, fmt.Errorf("reconfigure capture after schema discovery on %s: %w", e.nodeID, err)
@@ -648,18 +802,29 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 	rep.SkippedNoPKTables = e.SkippedNoPKTables()
 	rep.AutoIncWarnTables = autoIncWarns
 	rep.ActiveSyncedTables = e.ActiveSyncedTables(ctx)
+
+	// Release schemaDiscoverMu BEFORE invoking outbox hooks to avoid holding lock across downstream callbacks.
+	unlock()
+	for _, evt := range emittedEvents {
+		e.fireOutboxHook(evt)
+	}
 	return rep, nil
 }
 
-func (e *NodeEngine) emitDDLEvent(ctx context.Context, cfgVer int64, rule *rules.SyncRule, action string, schema *storage.TableSchema, addedCols []storage.ColumnSchema) error {
+func (e *NodeEngine) emitDDLEventDeferred(ctx context.Context, cfgVer int64, rule *rules.SyncRule, action string, schema *storage.TableSchema, cols []storage.ColumnSchema) (model.SyncEvent, error) {
 	schemaMap := toGenericMap(schema)
 	after := map[string]any{
 		"ddl_action":    action,
 		"source_driver": e.db.DriverName(),
 		"schema":        schemaMap,
 	}
-	if len(addedCols) > 0 {
-		after["added_columns"] = toGenericSlice(addedCols)
+	if len(cols) > 0 {
+		switch action {
+		case ddlActionModifyColumns:
+			after["modified_columns"] = toGenericSlice(cols)
+		default:
+			after["added_columns"] = toGenericSlice(cols)
+		}
 	}
 	ts := e.Clock().Now()
 	evt := model.SyncEvent{
@@ -695,10 +860,9 @@ func (e *NodeEngine) emitDDLEvent(ctx context.Context, cfgVer int64, rule *rules
 		e.outboxRing.Push(evt)
 		return e.db.MarkEventApplied(ctx, evt, "ORIGIN")
 	}); err != nil {
-		return fmt.Errorf("persist origin DDL event %s.%s: %w", rule.TableName, action, err)
+		return model.SyncEvent{}, fmt.Errorf("persist origin DDL event %s.%s: %w", rule.TableName, action, err)
 	}
-	e.fireOutboxHook(evt)
-	return nil
+	return evt, nil
 }
 
 // DiffRemoteTableSchema compares remoteSchema against the local table without modifying any local DDL.
@@ -731,6 +895,12 @@ func (e *NodeEngine) ApplyRemoteTableSchema(ctx context.Context, remoteSchema *s
 // ApplyRemoteTableSchemaDetailed performs ApplyRemoteTableSchema and also returns the computed SchemaDiff
 // (including per-column precision/length narrowing issues and unsafe changes).
 func (e *NodeEngine) ApplyRemoteTableSchemaDetailed(ctx context.Context, remoteSchema *storage.TableSchema) (tableCreated bool, colsAdded int, diff *storage.SchemaDiff, err error) {
+	e.schemaDiscoverMu.Lock()
+	defer e.schemaDiscoverMu.Unlock()
+	return e.applyRemoteTableSchemaDetailedLocked(ctx, remoteSchema)
+}
+
+func (e *NodeEngine) applyRemoteTableSchemaDetailedLocked(ctx context.Context, remoteSchema *storage.TableSchema) (tableCreated bool, colsAdded int, diff *storage.SchemaDiff, err error) {
 	if remoteSchema == nil {
 		return false, 0, nil, fmt.Errorf("nil remote table schema")
 	}
@@ -754,22 +924,34 @@ func (e *NodeEngine) ApplyRemoteTableSchemaDetailed(ctx context.Context, remoteS
 		if err != nil {
 			return false, 0, diff, fmt.Errorf("build CREATE TABLE DDL for %s: %w", remoteSchema.TableName, err)
 		}
+		alreadyExisted := false
 		for _, stmt := range stmts {
 			if err := e.db.ExecDDL(ctx, stmt); err != nil {
+				if storage.IsTableAlreadyExistsError(err) {
+					reloaded, rErr := intro.GetTableSchema(ctx, remoteSchema.TableName)
+					if rErr == nil && reloaded != nil {
+						localSchema = reloaded
+						computedDiff = storage.DiffTableSchema(remoteSchema, localSchema)
+						diff = &computedDiff
+						alreadyExisted = true
+						break
+					}
+				}
 				return false, 0, diff, fmt.Errorf("exec DDL on %s (%s): %w", e.nodeID, stmt, err)
 			}
 		}
-		tableCreated = true
-	} else {
-		for _, col := range computedDiff.AddedColumns {
-			stmt, err := intro.BuildAddColumnDDL(remoteSchema.TableName, col)
-			if err != nil {
-				return false, colsAdded, diff, err
+		if !alreadyExisted {
+			tableCreated = true
+		}
+	}
+	if localSchema != nil {
+		added, _, addErr := e.execAddColumnsIdempotentLocked(ctx, intro, remoteSchema.SourceDriver, remoteSchema.TableName, localSchema, computedDiff.AddedColumns)
+		colsAdded = added
+		if addErr != nil {
+			if added > 0 {
+				_ = e.ensureLocalRuleAndTriggersAfterDDL(ctx, remoteSchema.TableName, remoteSchema.PrimaryKeys)
 			}
-			if err := e.db.ExecDDL(ctx, stmt); err != nil {
-				return false, colsAdded, diff, fmt.Errorf("exec ADD COLUMN on %s (%s): %w", e.nodeID, stmt, err)
-			}
-			colsAdded++
+			return false, colsAdded, diff, addErr
 		}
 	}
 
@@ -782,6 +964,12 @@ func (e *NodeEngine) ApplyRemoteTableSchemaDetailed(ctx context.Context, remoteS
 // ApplyRemoteAddedColumns idempotently executes safe ADD COLUMN statements for columns missing locally
 // and refreshes local CDC triggers so new columns are immediately captured.
 func (e *NodeEngine) ApplyRemoteAddedColumns(ctx context.Context, tableName string, cols []storage.ColumnSchema, remotePKs []string) (int, error) {
+	e.schemaDiscoverMu.Lock()
+	defer e.schemaDiscoverMu.Unlock()
+	return e.applyRemoteAddedColumnsLocked(ctx, "", tableName, cols, remotePKs)
+}
+
+func (e *NodeEngine) applyRemoteAddedColumnsLocked(ctx context.Context, sourceDriver, tableName string, cols []storage.ColumnSchema, remotePKs []string) (int, error) {
 	if err := storage.ValidateIdentifier(tableName); err != nil {
 		return 0, err
 	}
@@ -796,27 +984,154 @@ func (e *NodeEngine) ApplyRemoteAddedColumns(ctx context.Context, tableName stri
 	if localSchema == nil {
 		return 0, fmt.Errorf("target table %q does not exist locally for ADD_COLUMNS", tableName)
 	}
-	existingCols := localSchema.ColumnMap()
-	added := 0
-	for _, col := range cols {
-		if _, exists := existingCols[strings.ToLower(col.Name)]; exists {
-			continue
+	added, syncedExisting, err := e.execAddColumnsIdempotentLocked(ctx, intro, sourceDriver, tableName, localSchema, cols)
+	if err != nil {
+		if added > 0 || syncedExisting {
+			_ = e.ensureLocalRuleAndTriggersAfterDDL(ctx, tableName, remotePKs)
 		}
-		stmt, err := intro.BuildAddColumnDDL(tableName, col)
-		if err != nil {
-			return added, err
-		}
-		if err := e.db.ExecDDL(ctx, stmt); err != nil {
-			return added, fmt.Errorf("exec ADD COLUMN %s.%s on %s: %w", tableName, col.Name, e.nodeID, err)
-		}
-		added++
+		return added, err
 	}
-	if added > 0 {
+	if added > 0 || syncedExisting {
 		if err := e.ensureLocalRuleAndTriggersAfterDDL(ctx, tableName, remotePKs); err != nil {
 			return added, err
 		}
 	}
 	return added, nil
+}
+
+// ApplyRemoteModifiedColumns idempotently executes strictly lossless widening ALTER TABLE MODIFY/ALTER COLUMN
+// statements for columns whose live target definition is still narrower than desired, then refreshes triggers.
+func (e *NodeEngine) ApplyRemoteModifiedColumns(ctx context.Context, sourceDriver, tableName string, cols []storage.ColumnSchema, remotePKs []string) (int, error) {
+	e.schemaDiscoverMu.Lock()
+	defer e.schemaDiscoverMu.Unlock()
+	return e.applyRemoteModifiedColumnsLocked(ctx, sourceDriver, tableName, cols, remotePKs)
+}
+
+func (e *NodeEngine) applyRemoteModifiedColumnsLocked(ctx context.Context, sourceDriver, tableName string, cols []storage.ColumnSchema, remotePKs []string) (int, error) {
+	if err := storage.ValidateIdentifier(tableName); err != nil {
+		return 0, err
+	}
+	intro, ok := e.db.(storage.SchemaIntrospectAdapter)
+	if !ok {
+		return 0, fmt.Errorf("driver %q does not support DDL translation", e.db.DriverName())
+	}
+	modAdapter, canModify := e.db.(storage.SchemaModifyAdapter)
+	if !canModify {
+		log.Printf("[TreeSync DDL] node=%s driver=%s does not support online MODIFY COLUMN; safely skipping widening on %s",
+			e.nodeID, e.db.DriverName(), tableName)
+		return 0, nil
+	}
+	localSchema, err := intro.GetTableSchema(ctx, tableName)
+	if err != nil {
+		return 0, err
+	}
+	if localSchema == nil {
+		return 0, fmt.Errorf("target table %q does not exist locally for MODIFY_COLUMNS", tableName)
+	}
+	srcAware, hasSrcAware := e.db.(storage.SourceAwareSchemaDDLAdapter)
+	existingCols := localSchema.ColumnMap()
+	pkSet := make(map[string]bool, len(localSchema.PrimaryKeys)+len(remotePKs))
+	for _, pk := range localSchema.PrimaryKeys {
+		pkSet[strings.ToLower(pk)] = true
+	}
+	for _, pk := range remotePKs {
+		pkSet[strings.ToLower(pk)] = true
+	}
+
+	modified := 0
+	for _, col := range cols {
+		if col.Generated {
+			continue
+		}
+		colKey := strings.ToLower(col.Name)
+		localCol, exists := existingCols[colKey]
+		if !exists {
+			continue
+		}
+		if pkSet[colKey] || !storage.IsSafeColumnWidening(col, localCol, false) {
+			// Already equal, already wider (out-of-order DDL), PK column, or non-widening -> idempotent skip!
+			continue
+		}
+		var stmts []string
+		var bErr error
+		if hasSrcAware {
+			stmts, bErr = srcAware.BuildModifyColumnDDLWithSource(sourceDriver, tableName, localCol, col)
+		} else {
+			stmts, bErr = modAdapter.BuildModifyColumnDDL(tableName, localCol, col)
+		}
+		if bErr != nil {
+			if modified > 0 {
+				_ = e.ensureLocalRuleAndTriggersAfterDDL(ctx, tableName, remotePKs)
+			}
+			return modified, bErr
+		}
+		for _, stmt := range stmts {
+			if execErr := e.db.ExecDDL(ctx, stmt); execErr != nil {
+				if modified > 0 {
+					_ = e.ensureLocalRuleAndTriggersAfterDDL(ctx, tableName, remotePKs)
+				}
+				return modified, fmt.Errorf("exec MODIFY COLUMN %s.%s on %s: %w", tableName, col.Name, e.nodeID, execErr)
+			}
+		}
+		if len(stmts) > 0 {
+			existingCols[colKey] = col
+			modified++
+		}
+	}
+	if modified > 0 {
+		if err := e.ensureLocalRuleAndTriggersAfterDDL(ctx, tableName, remotePKs); err != nil {
+			return modified, err
+		}
+	}
+	return modified, nil
+}
+
+func (e *NodeEngine) execAddColumnsIdempotentLocked(
+	ctx context.Context,
+	intro storage.SchemaIntrospectAdapter,
+	sourceDriver string,
+	tableName string,
+	localSchema *storage.TableSchema,
+	cols []storage.ColumnSchema,
+) (added int, syncedExisting bool, err error) {
+	srcAware, hasSrcAware := e.db.(storage.SourceAwareSchemaDDLAdapter)
+	existingCols := localSchema.ColumnMap()
+	for _, col := range cols {
+		if col.Generated {
+			continue
+		}
+		colKey := strings.ToLower(col.Name)
+		if _, exists := existingCols[colKey]; exists {
+			continue
+		}
+		var stmt string
+		var bErr error
+		if hasSrcAware {
+			stmt, bErr = srcAware.BuildAddColumnDDLWithSource(sourceDriver, tableName, col)
+		} else {
+			stmt, bErr = intro.BuildAddColumnDDL(tableName, col)
+		}
+		if bErr != nil {
+			return added, syncedExisting, bErr
+		}
+		if execErr := e.db.ExecDDL(ctx, stmt); execErr != nil {
+			if storage.IsDuplicateColumnError(execErr) {
+				// Re-introspect to confirm the column is genuinely present (e.g. concurrent external migration)
+				// before treating it as idempotently satisfied and continuing remaining columns.
+				if reloaded, rErr := intro.GetTableSchema(ctx, tableName); rErr == nil && reloaded != nil {
+					existingCols = reloaded.ColumnMap()
+					if _, nowExists := existingCols[colKey]; nowExists {
+						syncedExisting = true
+						continue
+					}
+				}
+			}
+			return added, syncedExisting, fmt.Errorf("exec ADD COLUMN %s.%s on %s: %w", tableName, col.Name, e.nodeID, execErr)
+		}
+		existingCols[colKey] = col
+		added++
+	}
+	return added, syncedExisting, nil
 }
 
 func (e *NodeEngine) ensureLocalRuleAndTriggersAfterDDL(ctx context.Context, tableName string, fallbackPKs []string) error {
@@ -890,9 +1205,32 @@ func (e *NodeEngine) ensureLocalRuleAndTriggersAfterDDL(ctx context.Context, tab
 }
 
 // applyDDLEvent processes an incoming OpDDL SyncEvent with strict idempotency, target-dialect translation,
-// trigger refresh, and multi-hop tree relay.
+// trigger refresh, multi-hop tree relay, and DLQ quarantine on deterministic errors.
 func (e *NodeEngine) applyDDLEvent(ctx context.Context, cfg *model.ClusterConfig, fromNodeID string, evt model.SyncEvent, resp *model.PushResponse) error {
+	return e.applyDDLEventInternal(ctx, cfg, fromNodeID, evt, resp, true)
+}
+
+// applyDDLEventNoQuarantine executes an OpDDL event without inserting a new DLQ row on deterministic failure
+// (used by RetryDLQ so repeated retries update the original DLQ record in place rather than cloning duplicates).
+func (e *NodeEngine) applyDDLEventNoQuarantine(ctx context.Context, cfg *model.ClusterConfig, fromNodeID string, evt model.SyncEvent, resp *model.PushResponse) error {
+	return e.applyDDLEventInternal(ctx, cfg, fromNodeID, evt, resp, false)
+}
+
+func (e *NodeEngine) applyDDLEventInternal(ctx context.Context, cfg *model.ClusterConfig, fromNodeID string, evt model.SyncEvent, resp *model.PushResponse, quarantineOnError bool) error {
 	e.Clock().Update(evt.HLC)
+
+	// Serialize inbound DDL apply with concurrent Push/Pull/Tunnel deliveries and background
+	// DiscoverAndSyncLocalSchema scans to eliminate duplicate ADD COLUMN (MySQL 1060) TOCTOU races
+	// and prevent partial-DDL mis-discovery.
+	e.schemaDiscoverMu.Lock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			e.schemaDiscoverMu.Unlock()
+		}
+	}
+	defer unlock()
 
 	applied, err := e.db.IsEventApplied(ctx, evt.EventID)
 	if err != nil {
@@ -913,6 +1251,7 @@ func (e *NodeEngine) applyDDLEvent(ctx context.Context, cfg *model.ClusterConfig
 	}
 
 	action, _ := evt.AfterData["ddl_action"].(string)
+	sourceDriver, _ := evt.AfterData["source_driver"].(string)
 	var remoteSchema *storage.TableSchema
 	var ddlErr error
 	if rawSch, exists := evt.AfterData["schema"]; exists && rawSch != nil {
@@ -921,6 +1260,8 @@ func (e *NodeEngine) applyDDLEvent(ctx context.Context, cfg *model.ClusterConfig
 			ddlErr = fmt.Errorf("marshal schema payload for %s: %w", evt.TableName, mErr)
 		} else if uErr := json.Unmarshal(b, remoteSchema); uErr != nil {
 			ddlErr = fmt.Errorf("unmarshal schema payload for %s: %w", evt.TableName, uErr)
+		} else if remoteSchema.SourceDriver == "" && sourceDriver != "" {
+			remoteSchema.SourceDriver = sourceDriver
 		}
 	}
 
@@ -930,7 +1271,7 @@ func (e *NodeEngine) applyDDLEvent(ctx context.Context, cfg *model.ClusterConfig
 			if remoteSchema == nil || remoteSchema.TableName == "" {
 				ddlErr = fmt.Errorf("invalid CREATE_TABLE DDL payload for %s", evt.TableName)
 			} else {
-				_, _, ddlErr = e.ApplyRemoteTableSchema(ctx, remoteSchema)
+				_, _, _, ddlErr = e.applyRemoteTableSchemaDetailedLocked(ctx, remoteSchema)
 			}
 		case ddlActionAddColumns:
 			var addedCols []storage.ColumnSchema
@@ -955,9 +1296,37 @@ func (e *NodeEngine) applyDDLEvent(ctx context.Context, cfg *model.ClusterConfig
 					if schErr != nil {
 						ddlErr = schErr
 					} else if localSch == nil && remoteSchema != nil {
-						_, _, ddlErr = e.ApplyRemoteTableSchema(ctx, remoteSchema)
+						_, _, _, ddlErr = e.applyRemoteTableSchemaDetailedLocked(ctx, remoteSchema)
 					} else {
-						_, ddlErr = e.ApplyRemoteAddedColumns(ctx, evt.TableName, addedCols, fallbackPKs)
+						_, ddlErr = e.applyRemoteAddedColumnsLocked(ctx, sourceDriver, evt.TableName, addedCols, fallbackPKs)
+					}
+				}
+			}
+		case ddlActionModifyColumns:
+			var modCols []storage.ColumnSchema
+			if rawCols, exists := evt.AfterData["modified_columns"]; exists && rawCols != nil {
+				if b, mErr := json.Marshal(rawCols); mErr != nil {
+					ddlErr = fmt.Errorf("marshal modified_columns payload for %s: %w", evt.TableName, mErr)
+				} else if uErr := json.Unmarshal(b, &modCols); uErr != nil {
+					ddlErr = fmt.Errorf("unmarshal modified_columns payload for %s: %w", evt.TableName, uErr)
+				}
+			}
+			if ddlErr == nil && len(modCols) == 0 {
+				ddlErr = fmt.Errorf("empty or malformed modified_columns payload for %s", evt.TableName)
+			}
+			var fallbackPKs []string
+			if remoteSchema != nil {
+				fallbackPKs = remoteSchema.PrimaryKeys
+			}
+			if ddlErr == nil && len(modCols) > 0 {
+				if intro, hasIntro := e.db.(storage.SchemaIntrospectAdapter); hasIntro {
+					localSch, schErr := intro.GetTableSchema(ctx, evt.TableName)
+					if schErr != nil {
+						ddlErr = schErr
+					} else if localSch == nil && remoteSchema != nil {
+						_, _, _, ddlErr = e.applyRemoteTableSchemaDetailedLocked(ctx, remoteSchema)
+					} else {
+						_, ddlErr = e.applyRemoteModifiedColumnsLocked(ctx, sourceDriver, evt.TableName, modCols, fallbackPKs)
 					}
 				}
 			}
@@ -974,6 +1343,9 @@ func (e *NodeEngine) applyDDLEvent(ctx context.Context, cfg *model.ClusterConfig
 	if ddlErr != nil {
 		if storage.IsTransientDBError(ddlErr) {
 			return fmt.Errorf("transient DDL error applying %s (%s): %w", evt.EventID, evt.TableName, ddlErr)
+		}
+		if !quarantineOnError {
+			return ddlErr
 		}
 		dlqPayload := evt
 		dlqPayload.ReceivedFrom = fromNodeID
@@ -1040,6 +1412,7 @@ func (e *NodeEngine) applyDDLEvent(ctx context.Context, cfg *model.ClusterConfig
 		}
 		resp.Applied++
 		resp.Relayed++
+		unlock()
 		e.fireOutboxHook(*relayed)
 	} else {
 		if err := commitDDL(); err != nil {

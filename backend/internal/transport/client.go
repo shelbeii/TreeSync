@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/treesync/treesync/internal/conflict"
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/storage"
@@ -205,9 +206,20 @@ func (c *PeerClient) SetRetryPolicy(maxRetries int, baseDelay time.Duration) {
 type PeerHTTPError struct {
 	PeerID           string
 	StatusCode       int
+	ErrorCode        string
 	Body             string
 	MaxBodyBytesHint int64
 	OversizedEvent   *OversizedEventError
+}
+
+const LocalCaptureBacklogCode = "LOCAL_CAPTURE_BACKLOG"
+const SidecarCapacityCode = "SIDECAR_CAPACITY"
+
+const CaptureUnavailableCode = "CDC_UNAVAILABLE"
+
+func IsCaptureUnavailableResponse(err error) bool {
+	var response *PeerHTTPError
+	return errors.As(err, &response) && response.StatusCode == http.StatusServiceUnavailable && response.ErrorCode == CaptureUnavailableCode
 }
 
 func (e *PeerHTTPError) Error() string {
@@ -226,7 +238,7 @@ func IsConfigStaleError(err error) bool {
 	}
 	var httpErr *PeerHTTPError
 	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict {
-		return strings.Contains(strings.ToLower(httpErr.Body), "config stale")
+		return httpErr.ErrorCode == "CONFIG_STALE" || strings.Contains(strings.ToLower(httpErr.Body), "config stale")
 	}
 	return false
 }
@@ -248,14 +260,51 @@ func IsConfigConflictError(err error) bool {
 	return false
 }
 
-// IsAuthOrConfigError reports whether err represents a caller cancellation, an auth/config rejection
-// (HTTP 400/401/403 or CONFIG_STALE/CONFIG_CONFLICT 409), or a payload-size limit error (HTTP 413)
-// that should NOT trip a remote peer's availability circuit breaker or trigger failover.
+// PolicyBlockedError indicates the local node is prevented by asymmetric network firewall
+// or SSH bastion policy from initiating a direct outbound dial to the target node.
+// This represents a deliberate network-policy boundary rather than a target-node outage.
+type PolicyBlockedError struct {
+	FromNodeID     string
+	ToNodeID       string
+	RequireBastion bool
+	Reason         string
+}
+
+func (e *PolicyBlockedError) Error() string {
+	if e == nil {
+		return "network policy blocked dial"
+	}
+	if e.RequireBastion {
+		return fmt.Sprintf("firewall requires SSH bastion tunnel for %s -> %s (%s)", e.FromNodeID, e.ToNodeID, e.Reason)
+	}
+	return fmt.Sprintf("firewall denied dial %s -> %s: %s", e.FromNodeID, e.ToNodeID, e.Reason)
+}
+
+// IsPolicyBlockedError reports whether err was returned because asymmetric network policy
+// prohibits the local node from dialing the target node directly.
+func IsPolicyBlockedError(err error) (*PolicyBlockedError, bool) {
+	if err == nil {
+		return nil, false
+	}
+	var pbe *PolicyBlockedError
+	if errors.As(err, &pbe) && pbe != nil {
+		return pbe, true
+	}
+	return nil, false
+}
+
+// IsAuthOrConfigError reports whether err represents a caller cancellation, a network-policy
+// boundary rejection, an auth/config rejection or a management request receipt conflict,
+// or a payload-size limit error (HTTP 413) that should NOT trip a remote peer's availability
+// circuit breaker or trigger failover.
 func IsAuthOrConfigError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || IsConfigStaleError(err) || IsConfigConflictError(err) || IsPayloadTooLargeError(err) {
+	if _, ok := IsPolicyBlockedError(err); ok {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || IsConfigStaleError(err) || IsConfigConflictError(err) || IsPayloadTooLargeError(err) || IsRequestExpiredError(err) {
 		return true
 	}
 	var httpErr *PeerHTTPError
@@ -263,6 +312,15 @@ func IsAuthOrConfigError(err error) bool {
 		switch httpErr.StatusCode {
 		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestEntityTooLarge:
 			return true
+		case http.StatusConflict:
+			switch httpErr.ErrorCode {
+			case "REQUEST_ID_CONFLICT", "REQUEST_IN_FLIGHT", "REQUEST_RESULT_UNAVAILABLE":
+				return true
+			}
+			lower := strings.ToLower(httpErr.Body)
+			if strings.Contains(lower, "request_id") || strings.Contains(lower, "request id") || strings.Contains(lower, "in progress") {
+				return true
+			}
 		}
 	}
 	return false
@@ -349,10 +407,19 @@ func (c *PeerClient) clientFor(topo *topology.Topology, target *topology.Node, l
 	if c.enforceFirewall && topo != nil {
 		dec := topo.CheckAsymmetricNetworkPolicy(c.localNodeID, target.ID)
 		if !dec.Allowed {
-			return nil, fmt.Errorf("firewall denied dial %s -> %s: %s", c.localNodeID, target.ID, dec.Reason)
+			return nil, &PolicyBlockedError{
+				FromNodeID: c.localNodeID,
+				ToNodeID:   target.ID,
+				Reason:     dec.Reason,
+			}
 		}
 		if dec.RequireBastion && !useBastion {
-			return nil, fmt.Errorf("firewall requires SSH bastion tunnel for %s -> %s (%s)", c.localNodeID, target.ID, dec.Reason)
+			return nil, &PolicyBlockedError{
+				FromNodeID:     c.localNodeID,
+				ToNodeID:       target.ID,
+				RequireBastion: true,
+				Reason:         dec.Reason,
+			}
 		}
 	}
 
@@ -441,6 +508,7 @@ func isIdempotentRequest(method, path string) bool {
 		"/api/v1/sync/config/apply",
 		"/api/v1/sync/audit/buckets",
 		"/api/v1/sync/schema/apply",
+		OnlineSnapshotApplyPath,
 		"/api/v1/sync/snapshot/apply":
 		return true
 	default:
@@ -488,6 +556,15 @@ func (c *PeerClient) doJSON(ctx context.Context, topo *topology.Topology, target
 		maxBody = DefaultMaxBodyBytes
 	}
 
+	// For data-plane management writes, generate a single idempotency request ID once per logical call
+	// so transient transport retries reuse the same X-TreeSync-Request-ID and never double-apply side effects.
+	adminReqID := ""
+	var adminSignedAt time.Time
+	if IsAdminWritePath(method, path) {
+		adminReqID = uuid.NewString()
+		adminSignedAt = time.Now()
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
@@ -511,7 +588,12 @@ func (c *PeerClient) doJSON(ctx context.Context, topo *topology.Topology, target
 		if compressed {
 			req.Header.Set("Content-Encoding", "gzip")
 		}
-		SignRequest(req, c.secret, c.localNodeID, rawBody)
+		if adminReqID != "" {
+			req.Header.Set(HeaderRequestID, adminReqID)
+			SignRequestAt(req, c.secret, c.localNodeID, rawBody, adminSignedAt)
+		} else {
+			SignRequest(req, c.secret, c.localNodeID, rawBody)
+		}
 
 		resp, err := hc.Do(req)
 		if err != nil {
@@ -535,6 +617,7 @@ func (c *PeerClient) doJSON(ctx context.Context, topo *topology.Topology, target
 			httpErr := &PeerHTTPError{
 				PeerID:     target.ID,
 				StatusCode: resp.StatusCode,
+				ErrorCode:  resp.Header.Get("X-TreeSync-Error"),
 				Body:       strings.TrimSpace(string(bodyBytes)),
 			}
 			if rawHint := strings.TrimSpace(resp.Header.Get("X-TreeSync-Max-Body-Bytes")); rawHint != "" {
@@ -569,12 +652,28 @@ func (c *PeerClient) Pull(ctx context.Context, topo *topology.Topology, target, 
 
 // PullWithMaxBytes fetches incremental events routed to c.localNodeID from target with an explicit uncompressed response byte budget.
 func (c *PeerClient) PullWithMaxBytes(ctx context.Context, topo *topology.Topology, target, local *topology.Node, afterSeq int64, limit int, maxBytes int64) (*model.PullResponse, error) {
+	return c.pullWithSourceEpoch(ctx, topo, target, local, afterSeq, limit, maxBytes, "")
+}
+
+// PullAfterVerifiedGap pins the replay request to the same source instance verified during recovery.
+func (c *PeerClient) PullAfterVerifiedGap(ctx context.Context, topo *topology.Topology, target, local *topology.Node,
+	afterSeq int64, limit int, maxBytes int64, sourceEpoch string,
+) (*model.PullResponse, error) {
+	return c.pullWithSourceEpoch(ctx, topo, target, local, afterSeq, limit, maxBytes, sourceEpoch)
+}
+
+func (c *PeerClient) pullWithSourceEpoch(ctx context.Context, topo *topology.Topology, target, local *topology.Node,
+	afterSeq int64, limit int, maxBytes int64, sourceEpoch string,
+) (*model.PullResponse, error) {
 	q := url.Values{}
 	q.Set("for_node", c.localNodeID)
 	q.Set("after_seq", strconv.FormatInt(afterSeq, 10))
 	q.Set("limit", strconv.Itoa(limit))
 	if maxBytes > 0 {
 		q.Set("max_bytes", strconv.FormatInt(maxBytes, 10))
+	}
+	if sourceEpoch != "" {
+		q.Set("source_epoch", sourceEpoch)
 	}
 
 	var out model.PullResponse
@@ -657,6 +756,24 @@ func (c *PeerClient) FetchSnapshotPageWithHLC(ctx context.Context, topo *topolog
 		return nil, err
 	}
 	return &out, nil
+}
+
+func (c *PeerClient) FetchOnlineSnapshotPage(ctx context.Context, topo *topology.Topology, source, local *topology.Node, table, afterPK, snapshotID string, limit int) (*model.SnapshotPage, error) {
+	q := url.Values{"table": {table}, "for_node": {local.ID}, "after_pk": {afterPK}, "limit": {strconv.Itoa(limit)},
+		"max_bytes": {strconv.FormatInt(c.MaxBodyBytes(), 10)}}
+	if snapshotID != "" {
+		q.Set("snapshot_id", snapshotID)
+	}
+	var out model.SnapshotPage
+	if err := c.doJSON(ctx, topo, source, local, http.MethodGet, "/api/v1/sync/snapshot?"+q.Encode(), nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *PeerClient) CloseSnapshot(ctx context.Context, topo *topology.Topology, source, local *topology.Node, table, snapshotID string) error {
+	q := url.Values{"table": {table}, "for_node": {local.ID}, "snapshot_id": {snapshotID}}
+	return c.doJSON(ctx, topo, source, local, http.MethodDelete, "/api/v1/sync/snapshot?"+q.Encode(), nil, nil)
 }
 
 // AuditBucketsRequest requests 16-bucket Merkle checksums from target for consistency verification.
@@ -989,12 +1106,18 @@ type ApplySnapshotPageRequest struct {
 	Page         *model.SnapshotPage `json:"page"`
 }
 
+const OnlineSnapshotApplyPath = "/api/v1/sync/snapshot/session/apply"
+
 // PushSnapshotPage sends one scoped snapshot page top-down to target (firewall-compliant when child cannot dial group!).
 func (c *PeerClient) PushSnapshotPage(ctx context.Context, topo *topology.Topology, target, local *topology.Node, req ApplySnapshotPageRequest) (int, error) {
 	var out struct {
 		AppliedRows int `json:"applied_rows"`
 	}
-	err := c.doJSON(ctx, topo, target, local, http.MethodPost, "/api/v1/sync/snapshot/apply", req, &out)
+	path := "/api/v1/sync/snapshot/apply"
+	if req.Page != nil && req.Page.Boundary != nil {
+		path = OnlineSnapshotApplyPath
+	}
+	err := c.doJSON(ctx, topo, target, local, http.MethodPost, path, req, &out)
 	return out.AppliedRows, err
 }
 
@@ -1015,6 +1138,7 @@ type RemoteTableRowsResponse struct {
 	PKCol         string            `json:"pk_col"`
 	Columns       []string          `json:"columns"`
 	Rows          []map[string]any  `json:"rows"`
+	RowKeys       []string          `json:"row_keys,omitempty"`
 	OwnerMode     string            `json:"owner_mode,omitempty"`
 	RowOwners     map[string]string `json:"row_owners,omitempty"`
 	HasMore       bool              `json:"has_more"`

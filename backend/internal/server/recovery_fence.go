@@ -87,6 +87,10 @@ func (a *NodeAgent) CompareRecoveryNodes(ctx context.Context, table string, sour
 	return a.CompareNodes(context.WithValue(ctx, recoveryAuditKey{}, true), table, source, target)
 }
 
+func (a *NodeAgent) CompareRecoverySummary(ctx context.Context, table string, source, target *topology.Node) (*model.AuditReport, error) {
+	return a.CompareNodesWithDetails(context.WithValue(ctx, recoveryAuditKey{}, true), table, source, target, nil)
+}
+
 func (a *NodeAgent) RepairRecoveryTable(ctx context.Context, table string, source, target *topology.Node, mode model.ReconcileRepairMode, repairID string, maxPages int) (*model.AuditReport, model.RepairBreakdown, error) {
 	ctx = context.WithValue(ctx, recoveryAuditKey{}, true)
 	return a.executeRepairJob(ctx, table, source, target, mode, repairID, nil, repairJobOptions{MaxPages: maxPages, GapRecovery: true})

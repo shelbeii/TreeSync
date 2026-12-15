@@ -2,21 +2,20 @@ package cdc
 
 import (
 	"context"
-	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"io"
 	"log"
-	"log/slog"
+	"maps"
 	"math"
-	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -35,16 +34,26 @@ const (
 )
 
 var errPersistBinlogGap = errors.New("persist purged binlog gap")
+var errBinlogColumnOrder = errors.New("binlog column order cannot be verified")
+var errBinlogCheckpoint = errors.New("persisted binlog checkpoint cannot be verified")
 
 type binlogCheckpoint struct {
-	File string `json:"file"`
-	Pos  uint32 `json:"pos"`
+	File          string                 `json:"file"`
+	Pos           uint32                 `json:"pos"`
+	Source        string                 `json:"source,omitempty"`
+	Columns       map[string][]string    `json:"columns,omitempty"`
+	Anchor        *binlogAnchor          `json:"anchor,omitempty"`
+	MySQLGTIDs    *string                `json:"mysql_gtid_set,omitempty"`
+	GTIDKeysAfter *binlogGTIDKeyBoundary `json:"gtid_keys_after,omitempty"`
 }
 
 type bufferedBinlogChange struct {
 	change      model.RawChange
 	pos         mysql.Position
-	hasMoreInTx bool // true for non-final rows of a multi-row transaction so partial Poll/Ack never advances checkpoint early!
+	columns     map[string][]string // immutable schema proof at this transaction's commit position
+	anchor      *binlogAnchor       // attached only to the last buffered row of the transaction
+	mysqlGTIDs  *string             // immutable prefix at the final row's commit position
+	hasMoreInTx bool                // true for non-final rows of a multi-row transaction so partial Poll/Ack never advances checkpoint early!
 }
 
 // ColumnResolver resolves ordered column names for a business table.
@@ -58,13 +67,20 @@ type binlogTxProcessor struct {
 	rulesMu     sync.RWMutex
 	rules       map[string]*rules.SyncRule // tableName -> enabled rule
 	resolveCols ColumnResolver
+	columns     map[string][]string // production fallback, immutable between schema changes
+	liveCatalog map[string][]string
+	livePos     mysql.Position
 
-	currentFile    string
-	lastPos        uint32
-	inTx           bool
-	txIsSyncReplay bool
-	txRowsEventSeq int
-	txPending      []model.RawChange
+	currentFile         string
+	lastPos             uint32
+	legacyMariaDBKeyPos uint32 // nonzero when preserving MariaDB keys based on original wire positions
+	inTx                bool
+	txIsSyncReplay      bool
+	txRowsEventSeq      int
+	gtidKeysAfter       *binlogGTIDKeyBoundary
+	txGTIDKey           string
+	txRowOrdinal        uint64
+	txPending           []model.RawChange
 }
 
 var errBinlogTableMetadataMissing = errors.New("binlog table column metadata unavailable")
@@ -142,14 +158,33 @@ func (p *binlogTxProcessor) handleEventInternal(ev *replication.BinlogEvent, ski
 	if ev == nil || ev.Header == nil {
 		return nil, mysql.Position{Name: p.currentFile, Pos: p.lastPos}, nil
 	}
+	if p.legacyMariaDBKeyPos != 0 && ev.Header.EventType != replication.MARIADB_ANNOTATE_ROWS_EVENT {
+		if wirePos := wireBinlogEndPos(ev); wirePos > 0 {
+			p.legacyMariaDBKeyPos = wirePos
+		}
+	}
 	if ev.Header.LogPos > 0 {
+		// An older checkpoint can have no persisted column order. Once all
+		// pre-anchor events have been read, the catalog sampled at the live
+		// position describes subsequent events, including the first new write.
+		if p.liveCatalog != nil && (mysql.Position{Name: p.currentFile, Pos: ev.Header.LogPos}).Compare(p.livePos) > 0 {
+			p.columns = p.liveCatalog
+			p.liveCatalog = nil
+		}
 		p.lastPos = ev.Header.LogPos
 	}
 
 	switch body := ev.Event.(type) {
 	case *replication.RotateEvent:
-		p.currentFile = string(body.NextLogName)
+		nextFile := string(body.NextLogName)
+		if p.gtidKeysAfter != nil && (!p.gtidKeysAfter.sameSeries(nextFile) || mysql.CompareBinlogFileName(nextFile, p.currentFile) < 0) {
+			return nil, mysql.Position{Name: p.currentFile, Pos: p.lastPos}, fmt.Errorf("%w: unexpected rotation from %q to %q", errBinlogGTIDKey, p.currentFile, nextFile)
+		}
+		p.currentFile = nextFile
 		p.lastPos = uint32(body.Position)
+		if p.legacyMariaDBKeyPos != 0 {
+			p.legacyMariaDBKeyPos = p.lastPos
+		}
 		return nil, mysql.Position{Name: p.currentFile, Pos: p.lastPos}, nil
 
 	case *replication.MariadbGTIDEvent:
@@ -164,13 +199,20 @@ func (p *binlogTxProcessor) handleEventInternal(ev *replication.BinlogEvent, ski
 		}
 		return nil, mysql.Position{Name: p.currentFile, Pos: p.lastPos}, nil
 
+	case *replication.GTIDEvent:
+		p.beginGTIDKey(ev, body)
+	case *replication.GtidTaggedLogEvent:
+		p.beginGTIDKey(ev, &body.GTIDEvent)
+
 	case *replication.QueryEvent:
-		q := strings.ToUpper(strings.TrimSpace(string(body.Query)))
+		query := string(body.Query)
+		q := strings.ToUpper(strings.TrimSpace(query))
 		switch {
 		case q == "BEGIN":
 			p.inTx = true
 			p.txIsSyncReplay = false
 			p.txRowsEventSeq = 0
+			p.txRowOrdinal = 0
 			clear(p.txPending)
 			p.txPending = p.txPending[:0]
 		case q == "COMMIT":
@@ -178,9 +220,11 @@ func (p *binlogTxProcessor) handleEventInternal(ev *replication.BinlogEvent, ski
 			return committed, pos, nil
 		case q == "ROLLBACK":
 			p.resetTx()
-		case strings.HasPrefix(q, "ALTER "), strings.HasPrefix(q, "CREATE "), strings.HasPrefix(q, "DROP "), strings.HasPrefix(q, "RENAME "):
-			// Schema DDL observed: force refresh on next table lookup via empty-name cache invalidation signal.
-			if p.resolveCols != nil {
+		default:
+			if !p.inTx {
+				p.txGTIDKey = ""
+			}
+			if p.applyColumnDDL(query, string(body.Schema)) && p.resolveCols != nil {
 				_, _ = p.resolveCols("", true)
 			}
 		}
@@ -193,7 +237,9 @@ func (p *binlogTxProcessor) handleEventInternal(ev *replication.BinlogEvent, ski
 		inTxSnap := p.inTx
 		replaySnap := p.txIsSyncReplay
 		rowsSeqSnap := p.txRowsEventSeq
+		gtidKeySnap, ordinalSnap := p.txGTIDKey, p.txRowOrdinal
 		lastPosSnap := p.lastPos
+		columnsSnap := p.columns
 		var allCommitted []model.RawChange
 		pos := mysql.Position{Name: p.currentFile, Pos: p.lastPos}
 		for _, inner := range body.Events {
@@ -207,7 +253,9 @@ func (p *binlogTxProcessor) handleEventInternal(ev *replication.BinlogEvent, ski
 				p.inTx = inTxSnap
 				p.txIsSyncReplay = replaySnap
 				p.txRowsEventSeq = rowsSeqSnap
+				p.txGTIDKey, p.txRowOrdinal = gtidKeySnap, ordinalSnap
 				p.lastPos = lastPosSnap
+				p.columns = columnsSnap
 				return nil, pos, err
 			}
 			if len(committed) > 0 {
@@ -224,11 +272,29 @@ func (p *binlogTxProcessor) handleEventInternal(ev *replication.BinlogEvent, ski
 		return committed, pos, nil
 
 	case *replication.RowsEvent:
-		if err := p.handleRowsEvent(ev.Header.EventType, ev.Header.LogPos, body); err != nil {
+		keyPos := ev.Header.LogPos
+		if p.legacyMariaDBKeyPos != 0 {
+			keyPos = p.legacyMariaDBKeyPos
+		}
+		count := len(body.Rows)
+		if p.txGTIDKey != "" {
+			switch ev.Header.EventType {
+			case replication.UPDATE_ROWS_EVENTv0, replication.UPDATE_ROWS_EVENTv1, replication.UPDATE_ROWS_EVENTv2, replication.PARTIAL_UPDATE_ROWS_EVENT:
+				if count%2 != 0 {
+					return nil, mysql.Position{Name: p.currentFile, Pos: p.lastPos}, fmt.Errorf("%w: incomplete update row pair at %s:%d", errBinlogGTIDKey, p.currentFile, keyPos)
+				}
+				count /= 2
+			}
+		}
+		if err := p.handleRowsEvent(ev.Header.EventType, keyPos, body); err != nil {
 			if skipMissingTable && errors.Is(err, errBinlogTableMetadataMissing) {
 				return nil, mysql.Position{Name: p.currentFile, Pos: p.lastPos}, nil
 			}
 			return nil, mysql.Position{Name: p.currentFile, Pos: p.lastPos}, err
+		}
+		if p.txGTIDKey != "" {
+			// Count every row, even for tables excluded by the local rules.
+			p.txRowOrdinal += uint64(count)
 		}
 		if !p.inTx {
 			committed, pos := p.flushTx()
@@ -240,10 +306,33 @@ func (p *binlogTxProcessor) handleEventInternal(ev *replication.BinlogEvent, ski
 	return nil, mysql.Position{Name: p.currentFile, Pos: p.lastPos}, nil
 }
 
+func (p *binlogTxProcessor) invalidateColumnProof(query, schema string) {
+	if len(p.columns) == 0 {
+		return
+	}
+	tokens := strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
+		return !(r == '_' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	if schema != "" && !strings.EqualFold(schema, p.bizDB) && !slices.Contains(tokens, p.bizDB) {
+		return
+	}
+	if (strings.HasPrefix(query, "DROP DATABASE ") || strings.HasPrefix(query, "DROP SCHEMA ")) && slices.Contains(tokens, p.bizDB) {
+		p.columns = make(map[string][]string)
+		return
+	}
+	for _, token := range tokens {
+		if p.columns[token] != nil {
+			p.columns = maps.Clone(p.columns)
+			delete(p.columns, token)
+		}
+	}
+}
+
 func (p *binlogTxProcessor) resetTx() {
 	p.inTx = false
 	p.txIsSyncReplay = false
 	p.txRowsEventSeq = 0
+	p.txGTIDKey, p.txRowOrdinal = "", 0
 	// Release huge backing arrays and zero pointers after transactions so maps return to GC immediately.
 	if cap(p.txPending) > 2048 {
 		p.txPending = nil
@@ -295,9 +384,16 @@ func (p *binlogTxProcessor) handleRowsEvent(eventType replication.EventType, log
 		return nil
 	}
 
-	// Prefer column names embedded in TableMapEvent (MySQL 8.0+ binlog_row_metadata=FULL);
-	// otherwise resolve from cached information_schema.COLUMNS.
+	// Named row images are authoritative. A production fallback must be bound
+	// to a known binlog position and remain valid through the event being read.
 	cols := re.Table.ColumnNameString()
+	named := len(cols) > 0
+	if !named && p.columns != nil {
+		cols = p.columns[strings.ToLower(table)]
+		if len(cols) == 0 {
+			return fmt.Errorf("%w for %s.%s at %s:%d; row event has no column names or historical schema", errBinlogColumnOrder, schema, table, p.currentFile, logPos)
+		}
+	}
 	if len(cols) == 0 && p.resolveCols != nil {
 		var err error
 		cols, err = p.resolveCols(table, false)
@@ -315,6 +411,21 @@ func (p *binlogTxProcessor) handleRowsEvent(eventType replication.EventType, log
 	if len(cols) == 0 {
 		return fmt.Errorf("%w: %s.%s (rows=%d)", errBinlogTableMetadataMissing, schema, table, len(re.Rows))
 	}
+	if re.Table.ColumnCount > 0 && uint64(len(cols)) != re.Table.ColumnCount {
+		return fmt.Errorf("%w for %s.%s at %s:%d: expected %d columns, event has %d", errBinlogColumnOrder, schema, table, p.currentFile, logPos, len(cols), re.Table.ColumnCount)
+	}
+	for _, row := range re.Rows {
+		if len(cols) != len(row) {
+			return fmt.Errorf("%w for %s.%s at %s:%d: expected %d values, event has %d", errBinlogColumnOrder, schema, table, p.currentFile, logPos, len(cols), len(row))
+		}
+	}
+	if named && p.columns != nil {
+		key := strings.ToLower(table)
+		if !slices.Equal(p.columns[key], cols) {
+			p.columns = maps.Clone(p.columns)
+			p.columns[key] = cols
+		}
+	}
 
 	canonTable := rule.TableName
 	if canonTable == "" {
@@ -330,6 +441,9 @@ func (p *binlogTxProcessor) handleRowsEvent(eventType replication.EventType, log
 	evSeq := p.txRowsEventSeq
 	p.txRowsEventSeq++
 	makeSourceKey := func(rowIdx int) string {
+		if p.txGTIDKey != "" {
+			return p.txGTIDKey + strconv.FormatUint(p.txRowOrdinal+uint64(rowIdx), 10)
+		}
 		if p.currentFile != "" && effPos > 0 {
 			return fmt.Sprintf("%s:%d:%d:%d", p.currentFile, effPos, evSeq, rowIdx)
 		}
@@ -347,6 +461,7 @@ func (p *binlogTxProcessor) handleRowsEvent(eventType replication.EventType, log
 			pk := extractBinlogPK(after, rule.PrimaryKeyColumns())
 			p.txPending = append(p.txPending, model.RawChange{
 				SourceEventKey: makeSourceKey(i),
+				GTIDEventKey:   p.txGTIDKey != "",
 				TableName:      canonTable,
 				Op:             model.OpInsert,
 				PKValue:        pk,
@@ -362,6 +477,7 @@ func (p *binlogTxProcessor) handleRowsEvent(eventType replication.EventType, log
 			pk := extractBinlogPK(after, rule.PrimaryKeyColumns())
 			p.txPending = append(p.txPending, model.RawChange{
 				SourceEventKey: makeSourceKey(i / 2),
+				GTIDEventKey:   p.txGTIDKey != "",
 				TableName:      canonTable,
 				Op:             model.OpUpdate,
 				PKValue:        pk,
@@ -377,6 +493,7 @@ func (p *binlogTxProcessor) handleRowsEvent(eventType replication.EventType, log
 			pk := extractBinlogPK(before, rule.PrimaryKeyColumns())
 			p.txPending = append(p.txPending, model.RawChange{
 				SourceEventKey: makeSourceKey(i),
+				GTIDEventKey:   p.txGTIDKey != "",
 				TableName:      canonTable,
 				Op:             model.OpDelete,
 				PKValue:        pk,
@@ -503,25 +620,29 @@ func normalizeBinlogValue(v any) any {
 // persists confirmed binlog coordinates to _sync_config_store for crash-safe resumption, and
 // gracefully falls back to TriggerOutboxCapture when running on non-MySQL DBs or without ROW binlog.
 type MySQLBinlogCapture struct {
-	mu           sync.Mutex
-	spaceCond    *sync.Cond // Backpressure barrier preventing unbounded memory growth under burst TPS
-	maxBuffer    int
-	buffer       []bufferedBinlogChange
-	nextID       int64
-	fallback     *TriggerOutboxCapture
-	useBinlog    bool
-	fellBack     bool
-	running      bool
-	standby      bool // Active-Standby HA gating: warm standbys never stream or buffer stale T0 events
-	stopCancel   context.CancelFunc
-	syncer       *replication.BinlogSyncer
-	doneCh       chan struct{}
-	processor    *binlogTxProcessor
-	colCacheMu   sync.RWMutex
-	colCache     map[string][]string
-	checkpointV  int64
-	lastSavedPos mysql.Position
-	streamGen    uint64 // Monotonic generation incremented on stopStream so stale pre-demotion Ack() never regresses shared checkpoint
+	mu              sync.Mutex
+	spaceCond       *sync.Cond // Backpressure barrier preventing unbounded memory growth under burst TPS
+	maxBuffer       int
+	buffer          []bufferedBinlogChange
+	nextID          int64
+	fallback        *TriggerOutboxCapture
+	useBinlog       bool
+	fellBack        bool
+	running         bool
+	standby         bool // Active-Standby HA gating: warm standbys never stream or buffer stale T0 events
+	stopCancel      context.CancelFunc
+	doneCh          chan struct{}
+	processor       *binlogTxProcessor
+	decodeErr       error
+	streamErr       error
+	sourceID        string
+	readiness       atomic.Pointer[binlogReadiness]
+	checkpointV     int64
+	lastSavedPos    mysql.Position
+	watermark       *BinlogRecoveryWatermark
+	haCheckpoint    watermarkCheckpoint
+	requestGTIDKeys bool
+	gtidKeysAfter   *binlogGTIDKeyBoundary
 }
 
 var (
@@ -533,9 +654,15 @@ func NewMySQLBinlogCapture() *MySQLBinlogCapture {
 	c := &MySQLBinlogCapture{
 		maxBuffer: defaultMaxBinlogBuffer,
 		fallback:  NewTriggerOutboxCapture(),
-		colCache:  make(map[string][]string),
 	}
 	c.spaceCond = sync.NewCond(&c.mu)
+	return c
+}
+
+func NewMySQLBinlogCaptureWithRecoveryWatermark(w *BinlogRecoveryWatermark, gtidEventKeys bool) *MySQLBinlogCapture {
+	c := NewMySQLBinlogCapture()
+	c.watermark = w
+	c.requestGTIDKeys = gtidEventKeys
 	return c
 }
 
@@ -555,6 +682,9 @@ func (c *MySQLBinlogCapture) SetMaxBuffer(n int) {
 func (c *MySQLBinlogCapture) SetStandby(standby bool) {
 	c.mu.Lock()
 	c.standby = standby
+	if standby {
+		c.setReadiness(false, "standby", "", nil)
+	}
 	c.mu.Unlock()
 }
 
@@ -644,31 +774,123 @@ func (c *MySQLBinlogCapture) Configure(ctx context.Context, db storage.DBAdapter
 		c.processor.updateRules(ruleMap)
 		return nil
 	}
+	if c.streamErr != nil {
+		return c.streamErr
+	}
+	c.setReadiness(false, "starting", BinlogStartingCode, nil)
 
 	mysqlDB, ok := db.(*storage.MySQLAdapter)
 	if !ok {
-		c.useBinlog = false
-		c.fellBack = true
-		return c.fallback.Configure(ctx, db, activeRules)
+		if c.watermark != nil {
+			err := fmt.Errorf("%w: native MySQL binlog is required", errBinlogWatermark)
+			c.setBlocked(err)
+			return err
+		}
+		return c.configureFallbackLocked(ctx, db, activeRules)
 	}
 
-	if err := c.startBinlogStreamLocked(ctx, mysqlDB, ruleMap); err != nil {
-		if errors.Is(err, errPersistBinlogGap) {
+	if err := storage.RetryTransient(ctx, 3, func() error {
+		return c.startBinlogStreamLocked(ctx, mysqlDB, ruleMap)
+	}); err != nil {
+		var sourceErr *storage.BinlogSourceMismatch
+		if c.watermark != nil || errors.Is(err, errPersistBinlogGap) || errors.Is(err, errBinlogColumnOrder) || errors.Is(err, errBinlogCheckpoint) || errors.As(err, &sourceErr) {
+			c.setBlocked(err)
 			return err
 		}
 		log.Printf("[TreeSync BinlogCDC] Falling back to trigger_outbox (%v)", err)
-		c.useBinlog = false
-		c.fellBack = true
-		return c.fallback.Configure(ctx, db, activeRules)
+		return c.configureFallbackLocked(ctx, db, activeRules)
 	}
 	c.useBinlog = true
 	c.fellBack = false
 	return nil
 }
 
-func (c *MySQLBinlogCapture) startBinlogStreamLocked(ctx context.Context, mysqlDB *storage.MySQLAdapter, ruleMap map[string]*rules.SyncRule) error {
+func (c *MySQLBinlogCapture) configureFallbackLocked(ctx context.Context, db storage.DBAdapter, activeRules []*rules.SyncRule) error {
+	c.useBinlog, c.fellBack = false, true
+	if err := c.fallback.Configure(ctx, db, activeRules); err != nil {
+		c.setBlocked(err)
+		return err
+	}
+	c.setReadiness(true, "trigger_fallback", "", nil)
+	return nil
+}
+
+func (c *MySQLBinlogCapture) startBinlogStreamLocked(ctx context.Context, mysqlDB *storage.MySQLAdapter, ruleMap map[string]*rules.SyncRule) (startErr error) {
+	conn, err := mysqlDB.DB().Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: open source connection: %w", errBinlogCheckpoint, err)
+	}
+	defer conn.Close()
+	source, err := storage.ReadMySQLBinlogSource(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("%w: read source identity: %w", errBinlogCheckpoint, err)
+	}
+	ver, payload, found, err := mysqlDB.LoadConfigFromConn(ctx, conn, binlogCheckpointConfigKey)
+	if err != nil {
+		return fmt.Errorf("%w: read sidecar: %w", errBinlogCheckpoint, err)
+	}
+	var saved binlogCheckpoint
+	if found {
+		// An existing stream must not silently change capture mode, including
+		// when the newly reached server reports that its binlog is disabled.
+		defer func() {
+			if startErr != nil && !errors.Is(startErr, errBinlogCheckpoint) {
+				startErr = fmt.Errorf("%w: %w", errBinlogCheckpoint, startErr)
+			}
+		}()
+		if err := json.Unmarshal(payload, &saved); err != nil {
+			return fmt.Errorf("%w: decode saved position: %w", errBinlogCheckpoint, err)
+		}
+		if strings.TrimSpace(saved.File) == "" || saved.Pos < 4 {
+			return fmt.Errorf("%w: saved file or position is invalid", errBinlogCheckpoint)
+		}
+		if err := saved.Anchor.validate(saved.Pos); err != nil {
+			return err
+		}
+		if saved.MySQLGTIDs != nil {
+			if saved.Anchor == nil {
+				return fmt.Errorf("%w: MySQL GTID set has no transaction anchor", errBinlogCheckpoint)
+			}
+			if _, err := parseCheckpointGTIDs(*saved.MySQLGTIDs); err != nil {
+				return err
+			}
+		}
+		if saved.Source != "" && saved.Source != source {
+			return fmt.Errorf("checkpoint %s:%d: %w", saved.File, saved.Pos, &storage.BinlogSourceMismatch{Expected: saved.Source, Actual: source})
+		}
+	}
+	if c.sourceID != "" && c.sourceID != source {
+		return &storage.BinlogSourceMismatch{Expected: c.sourceID, Actual: source}
+	}
+	gtidKeysAfter := saved.GTIDKeysAfter
+	if (gtidKeysAfter != nil || c.requestGTIDKeys) && mysqlDB.ServerInfo().Flavor != storage.FlavorMySQL {
+		return fmt.Errorf("%w: requires native MySQL", errBinlogGTIDKey)
+	}
+	if gtidKeysAfter != nil && saved.Source == "" {
+		return fmt.Errorf("%w: the event-key boundary has no source identity", errBinlogGTIDKey)
+	}
+	var sharedCheckpoint watermarkCheckpoint
+	if c.watermark == nil && (gtidKeysAfter != nil || c.requestGTIDKeys) {
+		if gtidKeysAfter == nil || c.requestGTIDKeys {
+			return fmt.Errorf("%w: activation requires an independent recovery watermark", errBinlogGTIDKey)
+		}
+		if err := mysqlDB.CheckMySQLHACaptureCheckpoint(ctx, conn, ver, payload); err != nil {
+			return fmt.Errorf("%w: %w", errBinlogGTIDKey, err)
+		}
+		sharedCheckpoint = identifyWatermarkCheckpoint(ver, payload)
+	}
+	var state watermarkState
+	var scope watermarkSource
+	var local watermarkCheckpoint
+	if c.watermark != nil {
+		state, scope, local, err = c.inspectWatermark(ctx, mysqlDB, conn, source, ver, payload, found)
+		if err != nil {
+			return err
+		}
+	}
+
 	var logBinRaw, binlogFormat string
-	if err := mysqlDB.DB().QueryRowContext(ctx, `SELECT @@log_bin, @@binlog_format`).Scan(&logBinRaw, &binlogFormat); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT @@log_bin, @@binlog_format`).Scan(&logBinRaw, &binlogFormat); err != nil {
 		return fmt.Errorf("query binlog settings: %w", err)
 	}
 	logBinNorm := strings.ToUpper(strings.TrimSpace(logBinRaw))
@@ -680,7 +902,7 @@ func (c *MySQLBinlogCapture) startBinlogStreamLocked(ctx context.Context, mysqlD
 	}
 	// Verify @@binlog_row_image=FULL so before/after row payloads are never partially missing.
 	var rowImage string
-	if err := mysqlDB.DB().QueryRowContext(ctx, `SELECT @@binlog_row_image`).Scan(&rowImage); err == nil {
+	if err := conn.QueryRowContext(ctx, `SELECT @@binlog_row_image`).Scan(&rowImage); err == nil {
 		rowImage = strings.TrimSpace(rowImage)
 		if rowImage != "" && !strings.EqualFold(rowImage, "FULL") {
 			return fmt.Errorf("binlog_row_image is %q (requires FULL for complete before/after row images)", rowImage)
@@ -691,145 +913,137 @@ func (c *MySQLBinlogCapture) startBinlogStreamLocked(ctx context.Context, mysqlD
 	if err != nil {
 		return fmt.Errorf("parse mysql dsn: %w", err)
 	}
-	host, portStr, err := net.SplitHostPort(dsnCfg.Addr)
-	if err != nil {
-		host = dsnCfg.Addr
-		portStr = "3306"
-	}
-	if host == "" {
-		host = "127.0.0.1"
-	}
-	portInt, err := strconv.Atoi(portStr)
-	if err != nil || portInt <= 0 || portInt > 65535 {
-		portInt = 3306
-	}
-
 	bizDB := dsnCfg.DBName
 	if bizDB == "" {
-		bizDB, err = mysqlDB.DatabaseName(ctx)
+		err = conn.QueryRowContext(ctx, `SELECT DATABASE()`).Scan(&bizDB)
 		if err != nil || bizDB == "" {
-			return fmt.Errorf("determine active business database: %w", err)
+			return fmt.Errorf("determine active business database (name %q): %v", bizDB, err)
 		}
 	}
 
 	info := mysqlDB.ServerInfo()
-	startPos, needPersistStart, err := c.resolveStartPosition(ctx, mysqlDB, info, ruleMap)
+	livePos, catalog, err := sampleBinlogCatalog(ctx, conn, info, ruleMap)
+	if err != nil {
+		return fmt.Errorf("%w: sample source schema: %w", errBinlogColumnOrder, err)
+	}
+	if gtidKeysAfter != nil {
+		if err := gtidKeysAfter.validate(livePos); err != nil {
+			return err
+		}
+	}
+	startPos, gap, err := resolveBinlogStartPosition(ctx, conn, saved, ruleMap, livePos)
 	if err != nil {
 		return fmt.Errorf("resolve binlog position: %w", err)
 	}
+	columns := saved.Columns
+	if startPos == livePos {
+		columns = catalog
+	}
 
 	var masterServerID uint32 = 1
-	_ = mysqlDB.DB().QueryRowContext(ctx, `SELECT @@server_id`).Scan(&masterServerID)
-	slaveServerID := computeSlaveServerID(masterServerID, host, portInt, bizDB)
+	_ = conn.QueryRowContext(ctx, `SELECT @@server_id`).Scan(&masterServerID)
+	// Subsequent writes verify their own transaction's connection before
+	// touching the sidecar. Release the startup connection, including on a one-connection pool.
+	if err := conn.Close(); err != nil {
+		return fmt.Errorf("%w: release source inspection connection: %w", errBinlogCheckpoint, err)
+	}
+	ctx = storage.WithMySQLBinlogSource(ctx, source)
+	if gap != nil {
+		if gtidKeysAfter != nil {
+			gap.ActualPos = ""
+			gap.Message = fmt.Sprintf("MySQL Binlog 文件 %s（位点 %d）已清理，GTID 事件键已启用，采集停在原断点", saved.File, saved.Pos)
+		}
+		if err := storage.RecordHistoryGap(ctx, mysqlDB, *gap); err != nil {
+			return fmt.Errorf("%w: %w", errPersistBinlogGap, err)
+		}
+		if gtidKeysAfter != nil {
+			return fmt.Errorf("%w: saved log %s was purged", errBinlogGTIDKey, saved.File)
+		}
+		log.Printf("[TreeSync BinlogCDC] WARN: source %s purged %s; recorded history gap before selecting %s", source, gap.ExpectedPos, gap.ActualPos)
+	}
+	syncerCfg := makeBinlogSyncerConfig(mysqlDB, dsnCfg, masterServerID, bizDB)
 
-	flavor := mysql.MySQLFlavor
-	if info.Flavor == storage.FlavorMariaDB {
-		flavor = mysql.MariaDBFlavor
+	anchor := saved.Anchor
+	if gap != nil {
+		anchor = nil
 	}
-
-	syncerCfg := replication.BinlogSyncerConfig{
-		ServerID:                slaveServerID,
-		Flavor:                  flavor,
-		Host:                    host,
-		Port:                    uint16(portInt),
-		User:                    dsnCfg.User,
-		Password:                dsnCfg.Passwd,
-		Charset:                 "utf8mb4",
-		ParseTime:               false,
-		UseDecimal:              true,
-		TimestampStringLocation: time.Local,
-		VerifyChecksum:          true,
-		HeartbeatPeriod:         10 * time.Second,
-		ReadTimeout:             30 * time.Second,
-		Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}
-	if strings.Contains(strings.ToLower(mysqlDB.DSN()), "loc=") && dsnCfg.Loc != nil {
-		syncerCfg.TimestampStringLocation = dsnCfg.Loc
-	}
-	switch strings.ToLower(strings.TrimSpace(dsnCfg.TLSConfig)) {
-	case "skip-verify":
-		log.Printf("[TreeSync BinlogCDC] WARN: TLS certificate verification disabled via tls=skip-verify")
-		syncerCfg.TLSConfig = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
-	case "true", "preferred":
-		syncerCfg.TLSConfig = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-	}
-
-	syncer := replication.NewBinlogSyncer(syncerCfg)
-	streamer, err := syncer.StartSync(startPos)
+	stream, err := openBinlogStream(ctx, syncerCfg, source, startPos, anchor)
 	if err != nil {
-		syncer.Close()
 		return fmt.Errorf("start binlog sync at %s: %w", startPos.String(), err)
 	}
-	// Persist initial/reset livePos ONLY AFTER StartSync succeeds so failed binlog startup
-	// (falling back to trigger_outbox) never leaves a stale binlog_checkpoint behind!
-	if needPersistStart && startPos.Name != "" && startPos.Pos > 0 {
-		nextVer := c.checkpointV + 1
-		if raw, mErr := json.Marshal(binlogCheckpoint{File: startPos.Name, Pos: startPos.Pos}); mErr == nil {
-			if saveErr := mysqlDB.SaveConfig(ctx, binlogCheckpointConfigKey, nextVer, raw); saveErr == nil {
-				c.checkpointV = nextVer
-				c.lastSavedPos = startPos
-			} else {
-				log.Printf("[TreeSync BinlogCDC] WARN: failed to persist initial binlog checkpoint %s: %v", startPos.String(), saveErr)
-			}
+	var acknowledgedGTIDs *string
+	if gap == nil && stream.mysqlGTID {
+		acknowledgedGTIDs = saved.MySQLGTIDs
+	}
+	if (gtidKeysAfter != nil || c.requestGTIDKeys) && !stream.mysqlGTID {
+		stream.close()
+		return fmt.Errorf("%w: the replication connection requires GTID_MODE=ON", errBinlogGTIDKey)
+	}
+	activateGTIDKeys := c.requestGTIDKeys && gtidKeysAfter == nil && acknowledgedGTIDs != nil && anchor != nil
+	if activateGTIDKeys {
+		// Everything visible before this sample could already have a legacy
+		// outbox ID, including rows beyond a partially acknowledged checkpoint.
+		gtidKeysAfter = &binlogGTIDKeyBoundary{File: livePos.Name, Pos: livePos.Pos}
+	} else if c.requestGTIDKeys && gtidKeysAfter == nil {
+		log.Print("[TreeSync BinlogCDC] GTID event keys will activate on a later startup with a verified GTID checkpoint")
+	}
+	if gtidKeysAfter != nil && !gtidKeysAfter.sameSeries(startPos.Name) {
+		stream.close()
+		return fmt.Errorf("%w: start file %q is outside the event-key boundary's log series", errBinlogGTIDKey, startPos.Name)
+	}
+	if c.watermark != nil {
+		if err := c.watermark.reconcile(ctx, state, scope, local); err != nil {
+			stream.close()
+			return err
+		}
+	}
+	// Bind legacy checkpoints before consuming events and preserve their coordinates.
+	if !found || gap != nil || saved.Source == "" || activateGTIDKeys {
+		ver++
+		if err := c.saveBinlogCheckpoint(ctx, mysqlDB, ver, binlogCheckpoint{
+			File: startPos.Name, Pos: startPos.Pos, Source: source, Columns: columns, Anchor: anchor,
+			MySQLGTIDs: acknowledgedGTIDs, GTIDKeysAfter: gtidKeysAfter,
+		}); err != nil {
+			stream.close()
+			return fmt.Errorf("%w: persist initial position %s: %w", errBinlogCheckpoint, startPos.String(), err)
 		}
 	}
 
-	// Pre-warm column cache for enabled tables (case-insensitive keys for lower_case_table_names safety)
-	c.colCacheMu.Lock()
-	c.colCache = make(map[string][]string, len(ruleMap))
-	for tblKey, r := range ruleMap {
-		lookupName := tblKey
-		if r != nil && r.TableName != "" {
-			lookupName = r.TableName
-		}
-		if cols, colErr := mysqlDB.GetTableColumns(ctx, lookupName); colErr == nil && len(cols) > 0 {
-			c.colCache[tblKey] = cols
-		}
+	processor := newBinlogTxProcessor(bizDB, mysqlDB.MetaDB(), startPos, ruleMap, nil)
+	processor.gtidKeysAfter = gtidKeysAfter
+	if syncerCfg.FillZeroLogPos {
+		processor.legacyMariaDBKeyPos = startPos.Pos
 	}
-	c.colCacheMu.Unlock()
-
-	resolver := func(tableName string, forceRefresh bool) ([]string, error) {
-		if tableName == "" && forceRefresh {
-			c.colCacheMu.Lock()
-			c.colCache = make(map[string][]string)
-			c.colCacheMu.Unlock()
-			return nil, nil
-		}
-		cacheKey := strings.ToLower(strings.TrimSpace(tableName))
-		if !forceRefresh {
-			c.colCacheMu.RLock()
-			cached, ok := c.colCache[cacheKey]
-			c.colCacheMu.RUnlock()
-			if ok && len(cached) > 0 {
-				return cached, nil
-			}
-		}
-		qCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		cols, qErr := mysqlDB.GetTableColumns(qCtx, tableName)
-		if qErr != nil {
-			return nil, qErr
-		}
-		c.colCacheMu.Lock()
-		c.colCache[cacheKey] = cols
-		c.colCacheMu.Unlock()
-		return cols, nil
+	processor.columns = columns
+	if processor.columns == nil {
+		processor.columns = make(map[string][]string)
 	}
-
-	processor := newBinlogTxProcessor(bizDB, mysqlDB.MetaDB(), startPos, ruleMap, resolver)
+	if startPos.Compare(livePos) < 0 {
+		processor.livePos, processor.liveCatalog = livePos, catalog
+	}
 
 	streamCtx, cancel := context.WithCancel(context.Background())
 	doneCh := make(chan struct{})
-	c.syncer = syncer
 	c.stopCancel = cancel
 	c.doneCh = doneCh
 	c.processor = processor
+	c.decodeErr = nil
+	c.streamErr = nil
+	c.sourceID = source
+	c.gtidKeysAfter = gtidKeysAfter
+	if anchor != nil {
+		c.setReadiness(true, "streaming", "", nil)
+	} else {
+		c.setReadiness(false, "starting", BinlogStartingCode, nil)
+	}
+	c.lastSavedPos, c.checkpointV = startPos, ver
+	c.haCheckpoint = sharedCheckpoint
 	c.running = true
 
-	log.Printf("[TreeSync BinlogCDC] Streaming ROW binlog from %s:%d (flavor=%s version=%s db=%s meta_db=%s pos=%s slave_id=%d)",
-		host, portInt, flavor, info.RawVersion, bizDB, mysqlDB.MetaDB(), startPos.String(), slaveServerID)
+	log.Printf("[TreeSync BinlogCDC] Streaming ROW binlog from %s:%d (source=%s flavor=%s version=%s db=%s meta_db=%s pos=%s slave_id=%d)",
+		syncerCfg.Host, syncerCfg.Port, source, syncerCfg.Flavor, info.RawVersion, bizDB, mysqlDB.MetaDB(), startPos.String(), syncerCfg.ServerID)
 
-	go c.readLoop(streamCtx, streamer, doneCh)
+	go c.readLoop(streamCtx, mysqlDB, stream, syncerCfg, source, startPos, anchor, acknowledgedGTIDs, processor, doneCh)
 	return nil
 }
 
@@ -844,58 +1058,124 @@ func computeSlaveServerID(masterServerID uint32, host string, port int, dbName s
 	return id
 }
 
-func (c *MySQLBinlogCapture) resolveStartPosition(ctx context.Context, mysqlDB *storage.MySQLAdapter, info storage.MySQLServerInfo, ruleMap map[string]*rules.SyncRule) (mysql.Position, bool, error) {
-	// 1. Query current server master/binary-log position (MySQL 8.4+ uses SHOW BINARY LOG STATUS).
-	livePos, err := queryCurrentBinlogPosition(ctx, mysqlDB.DB(), info)
+func resolveBinlogStartPosition(ctx context.Context, conn binlogQueryer, saved binlogCheckpoint, ruleMap map[string]*rules.SyncRule, livePos mysql.Position) (mysql.Position, *model.HistoryGapRecord, error) {
+	if saved.File == "" {
+		return livePos, nil, nil
+	}
+	size, exists, err := binlogFileSize(ctx, conn, saved.File)
 	if err != nil {
-		return mysql.Position{}, false, err
+		return mysql.Position{}, nil, fmt.Errorf("%w: inspect source log file %s: %w", errBinlogCheckpoint, saved.File, err)
 	}
-
-	// 2. Check persisted binlog checkpoint for crash-safe resumption (fail closed on DB errors!).
-	ver, payload, found, loadErr := mysqlDB.LoadConfig(ctx, binlogCheckpointConfigKey)
-	if loadErr != nil {
-		return mysql.Position{}, false, fmt.Errorf("load persisted binlog checkpoint: %w", loadErr)
-	}
-	if found && len(payload) > 0 {
-		var saved binlogCheckpoint
-		if json.Unmarshal(payload, &saved) == nil && saved.File != "" && saved.Pos > 0 {
-			c.checkpointV = ver
-			exists, chkErr := binlogFileExists(ctx, mysqlDB.DB(), saved.File)
-			if chkErr != nil {
-				return mysql.Position{}, false, fmt.Errorf("verify persisted binlog file %s: %w", saved.File, chkErr)
-			}
-			if exists {
-				savedPos := mysql.Position{Name: saved.File, Pos: saved.Pos}
-				c.lastSavedPos = savedPos
-				return savedPos, false, nil
-			}
-			affected := make([]string, 0, len(ruleMap))
-			for tbl, r := range ruleMap {
-				if r != nil && r.TableName != "" {
-					affected = append(affected, r.TableName)
-				} else if tbl != "" {
-					affected = append(affected, tbl)
-				}
-			}
-			sort.Strings(affected)
-			if err := storage.RecordHistoryGap(ctx, mysqlDB, model.HistoryGapRecord{
-				Kind:           model.GapKindBinlogPurged,
-				ExpectedPos:    fmt.Sprintf("%s:%d", saved.File, saved.Pos),
-				ActualPos:      livePos.String(),
-				AffectedTables: affected,
-				Status:         model.GapStatusOpen,
-				Message:        fmt.Sprintf("MySQL Binlog 文件 %s（位点 %d）已被服务端清理，采集器已从 %s 续流；请对受影响表执行一致性对账重建", saved.File, saved.Pos, livePos.String()),
-			}); err != nil {
-				return mysql.Position{}, false, fmt.Errorf("%w: %w", errPersistBinlogGap, err)
-			}
-			log.Printf("[TreeSync BinlogCDC] WARN: persisted binlog %s:%d was purged; recorded a history gap before selecting live position %s",
-				saved.File, saved.Pos, livePos.String())
+	savedPos := mysql.Position{Name: saved.File, Pos: saved.Pos}
+	if exists {
+		if uint64(saved.Pos) > size {
+			return mysql.Position{}, nil, fmt.Errorf("%w: saved position %s exceeds the current file size %d", errBinlogCheckpoint, savedPos.String(), size)
 		}
+		return savedPos, nil, nil
 	}
-	return livePos, true, nil
+	savedSeries, liveSeries := strings.LastIndexByte(saved.File, '.'), strings.LastIndexByte(livePos.Name, '.')
+	savedSeq, savedErr := strconv.ParseUint(saved.File[savedSeries+1:], 10, 64)
+	liveSeq, liveErr := strconv.ParseUint(livePos.Name[liveSeries+1:], 10, 64)
+	if savedSeries < 0 || liveSeries < 0 || savedErr != nil || liveErr != nil || saved.File[:savedSeries] != livePos.Name[:liveSeries] || savedSeq >= liveSeq {
+		return mysql.Position{}, nil, fmt.Errorf("%w: missing saved log %s is not an older file in the current series %s", errBinlogCheckpoint, savedPos.String(), livePos.String())
+	}
+	affected := make([]string, 0, len(ruleMap))
+	for _, r := range ruleMap {
+		affected = append(affected, r.TableName)
+	}
+	sort.Strings(affected)
+	return livePos, &model.HistoryGapRecord{
+		Kind:           model.GapKindBinlogPurged,
+		ExpectedPos:    fmt.Sprintf("%s:%d", saved.File, saved.Pos),
+		ActualPos:      livePos.String(),
+		AffectedTables: affected,
+		Status:         model.GapStatusOpen,
+		Message:        fmt.Sprintf("MySQL Binlog 文件 %s（位点 %d）已清理。新起点为 %s，请对受影响表执行一致性对账重建", saved.File, saved.Pos, livePos.String()),
+	}, nil
 }
 
-func queryCurrentBinlogPosition(ctx context.Context, db *sql.DB, info storage.MySQLServerInfo) (mysql.Position, error) {
+func (c *MySQLBinlogCapture) saveBinlogCheckpoint(ctx context.Context, db storage.DBAdapter, version int64, checkpoint binlogCheckpoint) error {
+	raw, err := json.Marshal(checkpoint)
+	if err != nil {
+		return err
+	}
+	ctx = storage.WithMySQLBinlogSource(ctx, checkpoint.Source)
+	if c.watermark != nil {
+		mysqlDB, ok := db.(*storage.MySQLAdapter)
+		if !ok {
+			return fmt.Errorf("%w: native MySQL binlog is required", errBinlogWatermark)
+		}
+		return c.watermark.advance(ctx, identifyWatermarkCheckpoint(version, raw), func(previous watermarkCheckpoint) error {
+			matched, err := mysqlDB.CompareAndSetConfig(ctx, binlogCheckpointConfigKey, previous.Version, previous.SHA256, version, raw)
+			if err != nil {
+				return fmt.Errorf("%w: persist source checkpoint: %w", errBinlogWatermark, err)
+			}
+			if !matched {
+				return fmt.Errorf("%w: source changed before checkpoint version %d", errBinlogWatermarkMismatch, version)
+			}
+			return nil
+		})
+	}
+	if c.haCheckpoint.Version > 0 {
+		if !storage.HasLeaderFence(ctx) {
+			return storage.ErrLeaseFenced
+		}
+		mysqlDB := db.(*storage.MySQLAdapter)
+		old := c.haCheckpoint
+		matched, err := mysqlDB.CompareAndSetConfig(ctx, binlogCheckpointConfigKey, old.Version, old.SHA256, version, raw)
+		if err != nil {
+			return err
+		}
+		if !matched {
+			return fmt.Errorf("%w: shared HA checkpoint changed before version %d", errBinlogCheckpoint, version)
+		}
+		c.haCheckpoint = identifyWatermarkCheckpoint(version, raw)
+		return nil
+	}
+	return storage.RetryTransient(ctx, 3, func() error {
+		return db.SaveConfig(ctx, binlogCheckpointConfigKey, version, raw)
+	})
+}
+
+type binlogQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// sampleBinlogCatalog holds MySQL metadata locks on the watched tables while
+// reading the live binlog position. The returned column order is valid there.
+func sampleBinlogCatalog(ctx context.Context, db *sql.Conn, info storage.MySQLServerInfo, rules map[string]*rules.SyncRule) (mysql.Position, map[string][]string, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return mysql.Position{}, nil, err
+	}
+	defer tx.Rollback()
+	keys := slices.Sorted(maps.Keys(rules))
+	columns := make(map[string][]string, len(keys))
+	for _, key := range keys {
+		table := rules[key].TableName
+		if err := storage.ValidateIdentifier(table); err != nil {
+			return mysql.Position{}, nil, err
+		}
+		rows, err := tx.QueryContext(ctx, "SELECT * FROM `"+table+"` LIMIT 0")
+		if err != nil {
+			var myErr *mysqldriver.MySQLError
+			if errors.As(err, &myErr) && myErr.Number == 1146 {
+				continue // this rule's table has not been created yet
+			}
+			return mysql.Position{}, nil, err
+		}
+		cols, err := rows.Columns()
+		closeErr := rows.Close()
+		if err := errors.Join(err, closeErr); err != nil {
+			return mysql.Position{}, nil, err
+		}
+		columns[key] = cols
+	}
+	pos, err := queryCurrentBinlogPosition(ctx, tx, info)
+	return pos, columns, err
+}
+
+func queryCurrentBinlogPosition(ctx context.Context, db binlogQueryer, info storage.MySQLServerInfo) (mysql.Position, error) {
 	queries := []string{"SHOW MASTER STATUS", "SHOW BINARY LOG STATUS"}
 	if info.UseShowBinaryLogStatus {
 		queries = []string{"SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"}
@@ -916,14 +1196,34 @@ func queryCurrentBinlogPosition(ctx context.Context, db *sql.DB, info storage.My
 }
 
 func RecoveryBinlogPosition(ctx context.Context, db *storage.MySQLAdapter) (string, error) {
-	pos, err := queryCurrentBinlogPosition(ctx, db.DB(), db.ServerInfo())
+	conn, err := db.DB().Conn(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	actual, err := storage.ReadMySQLBinlogSource(ctx, conn)
+	if err != nil {
+		return "", err
+	}
+	_, raw, found, err := db.LoadConfigFromConn(ctx, conn, binlogCheckpointConfigKey)
+	if err != nil {
+		return "", err
+	}
+	var checkpoint binlogCheckpoint
+	if !found || json.Unmarshal(raw, &checkpoint) != nil || checkpoint.Source == "" || checkpoint.File == "" || checkpoint.Pos < 4 {
+		return "", fmt.Errorf("%w: recovery needs a valid checkpoint with a source identity", errBinlogCheckpoint)
+	}
+	if checkpoint.Source != actual {
+		return "", &storage.BinlogSourceMismatch{Expected: checkpoint.Source, Actual: actual}
+	}
+	pos, err := queryCurrentBinlogPosition(ctx, conn, db.ServerInfo())
 	if err != nil {
 		return "", err
 	}
 	return pos.String(), nil
 }
 
-func scanBinlogStatusQuery(ctx context.Context, db *sql.DB, query string) (mysql.Position, error) {
+func scanBinlogStatusQuery(ctx context.Context, db binlogQueryer, query string) (mysql.Position, error) {
 	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return mysql.Position{}, err
@@ -972,79 +1272,124 @@ func scanBinlogStatusQuery(ctx context.Context, db *sql.DB, query string) (mysql
 	return mysql.Position{Name: file, Pos: pos}, nil
 }
 
-func binlogFileExists(ctx context.Context, db *sql.DB, targetFile string) (bool, error) {
+func binlogFileSize(ctx context.Context, db binlogQueryer, targetFile string) (uint64, bool, error) {
 	rows, err := db.QueryContext(ctx, `SHOW BINARY LOGS`)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	defer rows.Close()
 	cols, err := rows.Columns()
-	if err != nil || len(cols) == 0 {
-		return false, err
+	if err != nil {
+		return 0, false, err
 	}
+	if len(cols) < 2 {
+		return 0, false, fmt.Errorf("SHOW BINARY LOGS did not include file sizes")
+	}
+	var name string
+	var size uint64
 	vals := make([]any, len(cols))
 	ptrs := make([]any, len(cols))
 	for i := range vals {
 		ptrs[i] = &vals[i]
 	}
+	ptrs[0], ptrs[1] = &name, &size
 	for rows.Next() {
 		if err := rows.Scan(ptrs...); err != nil {
-			continue
-		}
-		var name string
-		switch x := vals[0].(type) {
-		case []byte:
-			name = string(x)
-		case string:
-			name = x
+			return 0, false, err
 		}
 		if name == targetFile {
-			return true, nil
+			return size, true, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	return false, nil
+	return 0, false, rows.Err()
 }
 
-func (c *MySQLBinlogCapture) readLoop(ctx context.Context, streamer *replication.BinlogStreamer, doneCh chan struct{}) {
+func (c *MySQLBinlogCapture) readLoop(ctx context.Context, db *storage.MySQLAdapter, stream *binlogStream, cfg replication.BinlogSyncerConfig, source string, resumePos mysql.Position, resumeAnchor *binlogAnchor, resumeGTIDs *string, proc *binlogTxProcessor, doneCh chan struct{}) {
 	defer close(doneCh)
 	defer func() {
+		if stream != nil {
+			stream.close()
+		}
 		if rec := recover(); rec != nil {
-			log.Printf("[TreeSync BinlogCDC] recovered panic in readLoop: %v", rec)
-			c.mu.Lock()
-			c.running = false
-			if c.spaceCond != nil {
-				c.spaceCond.Broadcast()
-			}
-			c.mu.Unlock()
+			c.failStream(doneCh, fmt.Errorf("binlog reader panic: %v", rec))
 		}
 	}()
+	resumeColumns, liveCatalog := proc.columns, proc.liveCatalog
 	var lastErrLog time.Time
+	awaitingStream := resumeAnchor == nil
+	var anchorBuilder binlogAnchorBuilder
+	var gtidProgress mysqlBinlogGTIDs
+	gtidProgress.reset(stream.mysqlGTID, resumePos, resumeGTIDs)
 	for {
-		ev, err := streamer.GetEvent(ctx)
+		ev, err := stream.streamer.GetEvent(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			if time.Since(lastErrLog) >= 10*time.Second {
-				log.Printf("[TreeSync BinlogCDC] stream error (retrying): %v", err)
-				lastErrLog = time.Now()
-			}
-			// Transient timeout / disconnect: back off briefly and continue (BinlogSyncer auto-reconnects)
-			select {
-			case <-ctx.Done():
+			stream.close()
+			if fatalBinlogStreamError(err) {
+				c.failStream(doneCh, err)
 				return
-			case <-time.After(300 * time.Millisecond):
-				continue
 			}
+			c.mu.Lock()
+			if c.doneCh == doneCh {
+				c.setReadiness(false, "reconnecting", BinlogReconnectingCode, err)
+			}
+			c.mu.Unlock()
+			awaitingStream = true
+			stream, err = retryBinlogStream(ctx, cfg, source, resumePos, resumeAnchor)
+			if err != nil {
+				if ctx.Err() == nil {
+					c.failStream(doneCh, err)
+				}
+				return
+			}
+			if proc.gtidKeysAfter != nil && !stream.mysqlGTID {
+				c.failStream(doneCh, fmt.Errorf("%w: the replication connection requires GTID_MODE=ON", errBinlogGTIDKey))
+				return
+			}
+			if c.watermark != nil {
+				c.mu.Lock()
+				checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				err = storage.RetryTransient(checkCtx, 3, func() error {
+					return c.checkWatermarkAfterReconnect(checkCtx, db, source)
+				})
+				cancel()
+				c.mu.Unlock()
+				if err != nil {
+					if ctx.Err() == nil {
+						c.failStream(doneCh, err)
+					}
+					return
+				}
+			}
+			// Replay only the unbuffered part of the stream. Its unfinished
+			// transaction and any later column changes were local to the lost connection.
+			proc.resetTx()
+			anchorBuilder.reset()
+			gtidProgress.reset(stream.mysqlGTID, resumePos, resumeGTIDs)
+			proc.currentFile, proc.lastPos, proc.columns = resumePos.Name, resumePos.Pos, resumeColumns
+			if cfg.FillZeroLogPos {
+				proc.legacyMariaDBKeyPos = resumePos.Pos
+			}
+			proc.liveCatalog = nil
+			if resumePos.Compare(proc.livePos) < 0 {
+				proc.liveCatalog = liveCatalog
+			}
+			if resumeAnchor != nil {
+				c.mu.Lock()
+				if c.doneCh == doneCh && c.running {
+					c.setReadiness(true, "streaming", "", nil)
+				}
+				c.mu.Unlock()
+				awaitingStream = false
+			}
+			continue
 		}
 
 		// Decode event OUTSIDE c.mu so column lookups against information_schema never block Poll/Ack/Close!
 		c.mu.Lock()
-		proc := c.processor
-		running := c.running
+		running := c.running && c.doneCh == doneCh
 		c.mu.Unlock()
 		if !running || ctx.Err() != nil {
 			return
@@ -1054,21 +1399,42 @@ func (c *MySQLBinlogCapture) readLoop(ctx context.Context, streamer *replication
 			pos       mysql.Position
 		)
 		if proc != nil {
+			wasInTx := proc.inTx
 			var handleErr error
 			backoff := 200 * time.Millisecond
 			missingRetries := 0
 			for {
 				committed, pos, handleErr = proc.HandleEventErr(ev)
+				if errors.Is(handleErr, errBinlogGTIDKey) {
+					c.failStream(doneCh, handleErr)
+					return
+				}
+				if handleErr == nil || errors.Is(handleErr, errBinlogColumnOrder) {
+					c.mu.Lock()
+					if c.processor == proc && c.running {
+						c.decodeErr = handleErr
+						if handleErr != nil {
+							c.setBlocked(handleErr)
+							awaitingStream = true
+						}
+					}
+					c.mu.Unlock()
+				}
 				if handleErr == nil {
 					break
 				}
 				if errors.Is(handleErr, errBinlogTableMetadataMissing) {
 					missingRetries++
 					if missingRetries >= 3 {
+						if proc.gtidKeysAfter != nil {
+							c.failStream(doneCh, fmt.Errorf("%w: %w", errBinlogGTIDKey, handleErr))
+							return
+						}
 						log.Printf("[TreeSync BinlogCDC] WARN: skipping dropped/missing table metadata after %d retries (%v)", missingRetries, handleErr)
 						// Re-run with skipMissingTable=true so sibling healthy tables inside a compressed
 						// TransactionPayloadEvent are preserved rather than rolled back together!
 						committed, pos, _ = proc.handleEventInternal(ev, true)
+						gtidProgress.forget()
 						break
 					}
 				} else if time.Since(lastErrLog) >= 5*time.Second {
@@ -1084,18 +1450,39 @@ func (c *MySQLBinlogCapture) readLoop(ctx context.Context, streamer *replication
 					backoff *= 2
 				}
 			}
+			anchorBuilder.observe(ev, wasInTx, proc.inTx)
+		}
+		gtidProgress.observe(ev)
+		if awaitingStream {
+			c.mu.Lock()
+			if c.doneCh == doneCh {
+				c.setReadiness(true, "streaming", "", nil)
+			}
+			c.mu.Unlock()
+			awaitingStream = false
 		}
 		if len(committed) == 0 {
 			continue
+		}
+		anchor := anchorBuilder.anchor(pos)
+		if resumeAnchor != nil && anchor == nil {
+			c.failStream(doneCh, fmt.Errorf("%w: missing transaction anchor at %s", errBinlogCheckpoint, pos))
+			return
+		}
+		gtids := gtidProgress.snapshot(ev, anchor)
+		stableKey := committed[0].GTIDEventKey
+		if stableKey != proc.gtidKeysAfter.before(pos) || stableKey && gtids == nil {
+			c.failStream(doneCh, fmt.Errorf("%w: missing GTID proof for transaction at %s", errBinlogGTIDKey, pos))
+			return
 		}
 
 		c.mu.Lock()
 		// Bounded backpressure: pause reading from MySQL TCP stream if buffer hits high-water mark,
 		// preventing OOM while preserving zero-loss delivery via TCP flow control.
-		for c.maxBuffer > 0 && len(c.buffer) >= c.maxBuffer && c.running && ctx.Err() == nil {
+		for c.maxBuffer > 0 && len(c.buffer) >= c.maxBuffer && c.running && c.doneCh == doneCh && ctx.Err() == nil {
 			c.spaceCond.Wait()
 		}
-		if !c.running || ctx.Err() != nil {
+		if !c.running || c.doneCh != doneCh || ctx.Err() != nil {
 			c.mu.Unlock()
 			return
 		}
@@ -1105,13 +1492,32 @@ func (c *MySQLBinlogCapture) readLoop(ctx context.Context, streamer *replication
 			if rc.CapturedAt.IsZero() {
 				rc.CapturedAt = time.Now()
 			}
-			c.buffer = append(c.buffer, bufferedBinlogChange{
+			change := bufferedBinlogChange{
 				change:      rc,
 				pos:         pos,
+				columns:     proc.columns,
 				hasMoreInTx: i < len(committed)-1,
-			})
+			}
+			if !change.hasMoreInTx {
+				change.anchor = anchor
+				change.mysqlGTIDs = gtids
+			}
+			c.buffer = append(c.buffer, change)
 		}
+		resumePos, resumeColumns, resumeAnchor, resumeGTIDs = pos, proc.columns, anchor, gtids
 		c.mu.Unlock()
+	}
+}
+
+func (c *MySQLBinlogCapture) failStream(doneCh chan struct{}, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.doneCh == doneCh {
+		c.running = false
+		c.streamErr = fmt.Errorf("binlog stream stopped at saved checkpoint %s: %w", c.lastSavedPos.String(), err)
+		c.setBlocked(c.streamErr)
+		c.spaceCond.Broadcast()
+		log.Printf("[TreeSync BinlogCDC] %v", c.streamErr)
 	}
 }
 
@@ -1133,9 +1539,22 @@ func (c *MySQLBinlogCapture) Poll(ctx context.Context, db storage.DBAdapter, lim
 		c.mu.Unlock()
 		return nil, nil
 	}
+	if c.haCheckpoint.Version > 0 && !storage.HasLeaderFence(ctx) {
+		c.mu.Unlock()
+		return nil, storage.ErrLeaseFenced
+	}
+	if err := c.captureUnavailable(); err != nil && (c.streamErr != nil || !c.useBinlog || len(c.buffer) == 0) {
+		c.mu.Unlock()
+		return nil, err
+	}
 	useBinlog := c.useBinlog
 	if useBinlog {
 		n := len(c.buffer)
+		if n == 0 && c.decodeErr != nil {
+			err := c.decodeErr
+			c.mu.Unlock()
+			return nil, err
+		}
 		if limit > 0 && n > limit {
 			n = limit
 		}
@@ -1150,6 +1569,16 @@ func (c *MySQLBinlogCapture) Poll(ctx context.Context, db storage.DBAdapter, lim
 	return c.fallback.Poll(ctx, db, limit)
 }
 
+// SourceWriteContext binds the outbox transaction to the stream's physical source.
+func (c *MySQLBinlogCapture) SourceWriteContext(ctx context.Context) context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.useBinlog {
+		return storage.WithMySQLBinlogSource(ctx, c.sourceID)
+	}
+	return ctx
+}
+
 func (c *MySQLBinlogCapture) Ack(ctx context.Context, db storage.DBAdapter, upToID int64) error {
 	c.mu.Lock()
 	if c.standby {
@@ -1157,7 +1586,17 @@ func (c *MySQLBinlogCapture) Ack(ctx context.Context, db storage.DBAdapter, upTo
 		return nil
 	}
 	if c.useBinlog {
+		defer c.mu.Unlock()
+		if c.haCheckpoint.Version > 0 && !storage.HasLeaderFence(ctx) {
+			return storage.ErrLeaseFenced
+		}
+		if c.streamErr != nil {
+			return c.streamErr
+		}
 		var ackedPos mysql.Position
+		var ackedColumns map[string][]string
+		var ackedAnchor *binlogAnchor
+		var ackedGTIDs *string
 		idx := 0
 		for idx < len(c.buffer) && c.buffer[idx].change.RawID <= upToID {
 			// CRITICAL ZERO-LOSS GUARD: ONLY advance persisted binlog checkpoint when the FINAL
@@ -1165,10 +1604,32 @@ func (c *MySQLBinlogCapture) Ack(ctx context.Context, db storage.DBAdapter, upTo
 			// Poll/Ack of a multi-row transaction would persist XIDEvent pos early and lose tail rows on crash.
 			if !c.buffer[idx].hasMoreInTx && c.buffer[idx].pos.Name != "" && c.buffer[idx].pos.Pos > 0 {
 				ackedPos = c.buffer[idx].pos
+				ackedColumns = c.buffer[idx].columns
+				ackedAnchor = c.buffer[idx].anchor
+				ackedGTIDs = c.buffer[idx].mysqlGTIDs
 			}
-			c.buffer[idx] = bufferedBinlogChange{} // Zero pointers immediately to prevent GC retention leak
 			idx++
 		}
+		if ackedPos.Name != "" && ackedPos.Pos > 0 && ackedPos != c.lastSavedPos && db != nil {
+			nextVersion := c.checkpointV + 1
+			if err := c.saveBinlogCheckpoint(ctx, db, nextVersion, binlogCheckpoint{
+				File: ackedPos.Name, Pos: ackedPos.Pos, Source: c.sourceID, Columns: ackedColumns, Anchor: ackedAnchor,
+				MySQLGTIDs: ackedGTIDs, GTIDKeysAfter: c.gtidKeysAfter,
+			}); err != nil {
+				if c.watermark != nil || c.haCheckpoint.Version > 0 {
+					c.streamErr = err
+					c.running = false
+					c.setBlocked(err)
+					if c.stopCancel != nil {
+						c.stopCancel()
+					}
+					c.spaceCond.Broadcast()
+				}
+				return fmt.Errorf("persist binlog checkpoint %s: %w", ackedPos.String(), err)
+			}
+			c.checkpointV, c.lastSavedPos = nextVersion, ackedPos
+		}
+		clear(c.buffer[:idx])
 		remaining := len(c.buffer) - idx
 		if remaining == 0 {
 			if cap(c.buffer) > 4096 {
@@ -1187,36 +1648,6 @@ func (c *MySQLBinlogCapture) Ack(ctx context.Context, db storage.DBAdapter, upTo
 		if idx > 0 && c.spaceCond != nil {
 			c.spaceCond.Broadcast()
 		}
-		needSave := ackedPos.Name != "" && ackedPos.Pos > 0 && ackedPos != c.lastSavedPos
-		var nextVer int64
-		savedGen := c.streamGen
-		if needSave {
-			nextVer = c.checkpointV + 1
-		}
-		c.mu.Unlock()
-
-		if needSave && db != nil {
-			raw, err := json.Marshal(binlogCheckpoint{File: ackedPos.Name, Pos: ackedPos.Pos})
-			if err != nil {
-				return err
-			}
-			// Guard against post-demotion checkpoint regression before writing to shared metadata DB.
-			c.mu.Lock()
-			aborted := c.standby || c.streamGen != savedGen
-			c.mu.Unlock()
-			if aborted {
-				return nil
-			}
-			if err := db.SaveConfig(ctx, binlogCheckpointConfigKey, nextVer, raw); err != nil {
-				return fmt.Errorf("persist binlog checkpoint %s: %w", ackedPos.String(), err)
-			}
-			c.mu.Lock()
-			if !c.standby && c.streamGen == savedGen && nextVer > c.checkpointV {
-				c.checkpointV = nextVer
-				c.lastSavedPos = ackedPos
-			}
-			c.mu.Unlock()
-		}
 		return nil
 	}
 	c.mu.Unlock()
@@ -1225,26 +1656,27 @@ func (c *MySQLBinlogCapture) Ack(ctx context.Context, db storage.DBAdapter, upTo
 
 // Close stops the background MySQL binlog syncer cleanly if active.
 func (c *MySQLBinlogCapture) Close() error {
-	return c.stopStream(false, false)
+	return c.stopStream(false, true)
 }
 
 func (c *MySQLBinlogCapture) stopStream(enterStandby, clearBuffer bool) error {
 	c.mu.Lock()
 	cancel := c.stopCancel
-	syncer := c.syncer
 	doneCh := c.doneCh
 	c.running = false
-	c.streamGen++
 	if enterStandby {
 		c.standby = true
+		c.setReadiness(false, "standby", "", nil)
+	} else {
+		c.setReadiness(false, "stopped", "", nil)
 	}
 	if clearBuffer {
 		c.buffer = nil
 		c.lastSavedPos = mysql.Position{}
 		c.checkpointV = 0
+		c.streamErr = nil
 	}
 	c.stopCancel = nil
-	c.syncer = nil
 	c.doneCh = nil
 	if c.spaceCond != nil {
 		c.spaceCond.Broadcast()
@@ -1253,9 +1685,6 @@ func (c *MySQLBinlogCapture) stopStream(enterStandby, clearBuffer bool) error {
 
 	if cancel != nil {
 		cancel()
-	}
-	if syncer != nil {
-		syncer.Close()
 	}
 	if doneCh != nil {
 		select {

@@ -17,18 +17,21 @@ import (
 	"github.com/treesync/treesync/internal/transport"
 )
 
-func TestDoc13ServeConsoleRequiresConfiguredToken(t *testing.T) {
+func TestDoc13ServeConsoleAuthConfigValidation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "node.yaml")
 	base := "node_id: hq\ncluster_secret: local-sandbox\nnodes:\n  - id: hq\n    role: group\n"
 	for _, tc := range []struct {
 		name, extra string
 		wantError   bool
+		wantSubstr  string
 	}{
-		{"data plane only", "", false},
-		{"missing console token", "console_addr: ':8080'\n", true},
-		{"whitespace token", "console_addr: ':8080'\nconsole_token: '  '\n", true},
-		{"administrator", "console_addr: ':8080'\nconsole_token: local-admin\n", false},
-		{"read only", "console_addr: ':8080'\nconsole_readonly_token: local-viewer\n", false},
+		{"data plane only", "", false, ""},
+		{"default account auth without static token", "console_addr: ':8080'\n", false, ""},
+		{"legacy token ignored cleanly", "console_addr: ':8080'\nconsole_token: legacy-token\n", false, ""},
+		{"invalid admin username", "console_addr: ':8080'\nconsole_admin_username: 'bad user!'\n", true, "console_admin_username"},
+		{"weak admin password", "console_addr: ':8080'\nconsole_admin_password: '123'\n", true, "console_admin_password"},
+		{"invalid session ttl", "console_addr: ':8080'\nconsole_session_ttl_hours: -1\n", true, "console_session_ttl_hours"},
+		{"custom admin and metrics token", "console_addr: ':8080'\nconsole_admin_username: root_admin\nconsole_admin_password: 'StrongPassword@2026'\nconsole_metrics_token: prom-tok\n", false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := os.WriteFile(path, []byte(base+tc.extra), 0600); err != nil {
@@ -36,8 +39,8 @@ func TestDoc13ServeConsoleRequiresConfiguredToken(t *testing.T) {
 			}
 			_, _, err := LoadNodeFileConfig(path)
 			if tc.wantError {
-				if err == nil || !strings.Contains(err.Error(), "console_addr requires") {
-					t.Fatalf("wanted a startup error for missing console authorization, got %v", err)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("wanted startup error containing %q, got %v", tc.wantSubstr, err)
 				}
 			} else if err != nil {
 				t.Fatal(err)

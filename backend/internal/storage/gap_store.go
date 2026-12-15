@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,6 +60,15 @@ func RecordHistoryGap(ctx context.Context, db DBAdapter, rec model.HistoryGapRec
 	if found && len(payload) > 0 {
 		if err := json.Unmarshal(payload, &gaps); err != nil {
 			return err
+		}
+	}
+	if rec.Kind == model.GapKindOutboxReplay {
+		for _, gap := range gaps {
+			if gap.Status == model.GapStatusOpen && gap.Kind == rec.Kind && gap.NodeID == rec.NodeID &&
+				gap.PeerID == rec.PeerID && gap.SourceEpoch == rec.SourceEpoch && gap.ExpectedPos == rec.ExpectedPos &&
+				gap.RemovedThroughSeq >= rec.RemovedThroughSeq {
+				return nil
+			}
 		}
 	}
 	raw, err := json.Marshal(mergeHistoryGap(gaps, rec))
@@ -156,6 +166,11 @@ func ResolveHistoryGapWithNote(ctx context.Context, db DBAdapter, gapID, note st
 	matched := false
 	for i := range gaps {
 		if gaps[i].GapID == gapID {
+			if gaps[i].Kind == model.GapKindOutboxReplay &&
+				(strings.TrimSpace(note) == "" || historyComplete == nil || *historyComplete ||
+					len(expectedRevision) == 0 || expectedRevision[0] == nil) {
+				return false, fmt.Errorf("Outbox replay gap %s requires a recovery note, history_complete=false and the verified revision", gapID)
+			}
 			if len(expectedRevision) > 0 && expectedRevision[0] != nil && gaps[i].Revision != *expectedRevision[0] {
 				return false, fmt.Errorf("history gap %s changed during recovery", gapID)
 			}

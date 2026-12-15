@@ -21,6 +21,7 @@ import (
 	"github.com/treesync/treesync/internal/server"
 	"github.com/treesync/treesync/internal/storage"
 	"github.com/treesync/treesync/internal/topology"
+	"github.com/treesync/treesync/internal/transport"
 )
 
 // Issues 4 & 5: Rule-scoped bootstrap preview, config_version conflict (409), narrowing pre-write block,
@@ -123,7 +124,7 @@ func TestDoc11_RuleScopedBootstrapPreviewNarrowingAndPartialRetry(t *testing.T) 
 			http.Error(w, "injected schema endpoint outage", http.StatusServiceUnavailable)
 			return
 		}
-		if failSnapshotPage.Load() && r.URL.Path == "/api/v1/sync/snapshot/apply" && snapshotRequests.Add(1) >= 2 {
+		if failSnapshotPage.Load() && r.URL.Path == transport.OnlineSnapshotApplyPath && snapshotRequests.Add(1) >= 2 {
 			http.Error(w, "injected snapshot page outage", http.StatusServiceUnavailable)
 			return
 		}

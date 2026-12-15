@@ -2,12 +2,15 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,12 +27,16 @@ import (
 )
 
 type cachedTableCols struct {
-	cols           []string
-	checkedMissing map[string]struct{} // columns already confirmed absent during this cache TTL
-	fetchedAt      time.Time
+	cols             []string
+	checkedMissing   map[string]struct{} // columns already confirmed absent during missingColRecheckTTL
+	missingCheckedAt time.Time
+	fetchedAt        time.Time
 }
 
-const schemaCacheTTL = 30 * time.Second
+const (
+	schemaCacheTTL              = 30 * time.Second
+	defaultMissingColRecheckTTL = 3 * time.Second
+)
 
 // outboxWriteTracker tracks in-flight transactions writing to _sync_outbox so PullForPeer
 // can take pre- and post-scan snapshots (completedGen, activeWaiters), wait for any
@@ -96,12 +103,15 @@ func (e *NodeEngine) withOutboxWrite(fn func() error) error {
 
 // NodeEngine is the self-contained TreeSync replication engine running on a single server node.
 type NodeEngine struct {
-	nodeID    string
-	nodeEpoch string // Persistent per-DB-instance UUID epoch preventing raw_id EventID collisions across DB rebuilds
-	db        storage.DBAdapter
-	clockMu   sync.RWMutex
-	clock     *hlc.Clock
-	capture   cdc.CapturePlugin
+	nodeID      string
+	nodeEpoch   string // Persistent per-DB-instance UUID epoch preventing raw_id EventID collisions across DB rebuilds
+	db          storage.DBAdapter
+	haSource    string // Physical business instance resolved before standby startup.
+	clockMu     sync.RWMutex
+	clock       *hlc.Clock
+	clockTermMu sync.Mutex
+	clockTerm   int64
+	capture     cdc.CapturePlugin
 
 	// Serializes local CDC capture to guarantee strictly ordered, duplicate-free raw_capture draining,
 	// with linearizable epoch coalescing so N concurrent pull/push polls collapse into 1-2 DB queries.
@@ -124,14 +134,16 @@ type NodeEngine struct {
 
 	// Tracks concurrent outbox writers for gap-free MVCC PullForPeer reads.
 	outboxWriters outboxWriteTracker
+	sidecarWrite  atomic.Pointer[SidecarWriteStatus]
 
 	// Bounded in-memory ring cache of recently committed outbox events (8,192 slots)
 	// eliminating N-way fan-out DB outbox scans & JSON unmarshaling under high peer concurrency.
 	outboxRing *outboxRing
 
 	// TTL-cached table column schemas to avoid per-event information_schema scans under high QPS.
-	colCacheMu sync.RWMutex
-	colCache   map[string]cachedTableCols
+	colCacheMu           sync.RWMutex
+	colCache             map[string]cachedTableCols
+	missingColRecheckTTL time.Duration
 
 	cfgMu         sync.RWMutex
 	reloadMu      sync.Mutex
@@ -208,6 +220,13 @@ type NodeEngine struct {
 
 	// Atomic pending manual conflict guard (-1 = unseeded, 0 = fast-skip ListConflicts on REPAIR/REVOKE!)
 	pendingConflicts atomic.Int64
+
+	// Release-time zero-loss diagnostics (missing target columns under IGNORE_EXTRA_COLS & raw_capture guards)
+	schemaExtraColsDropped       atomic.Int64
+	rawCapturePausedNoRules      atomic.Bool
+	rawCaptureUnmatchedDiscarded atomic.Int64
+	warnLogMu                    sync.Mutex
+	lastWarnAt                   map[string]time.Time
 }
 
 // ResolveStartupConfig loads any persisted cluster_config from db and returns it
@@ -227,11 +246,18 @@ func resolvePersistedConfig(ctx context.Context, nodeID string, db storage.DBAda
 		}
 	}
 	savedVer, payload, found, err := db.LoadConfig(ctx, "cluster_config")
-	if err != nil || !found || savedVer < fallbackCfg.Version || len(payload) == 0 {
+	if err != nil || !found || len(payload) == 0 {
 		return fallbackCfg, false
 	}
 	var persisted model.ClusterConfig
 	if err := json.Unmarshal(payload, &persisted); err != nil || persisted.Topology == nil {
+		return fallbackCfg, false
+	}
+	if savedVer < fallbackCfg.Version {
+		if initSysTables && len(fallbackCfg.Rules) == 0 && len(persisted.Rules) > 0 {
+			log.Printf("[TreeSync Config] WARN: node=%s startup YAML v%d has 0 rules and supersedes persisted DB cluster_config v%d (%d rules); trigger_outbox raw capture draining will stay paused until rules are restored",
+				nodeID, fallbackCfg.Version, savedVer, len(persisted.Rules))
+		}
 		return fallbackCfg, false
 	}
 	if err := persisted.Topology.Recompute(); err != nil {
@@ -240,6 +266,14 @@ func resolvePersistedConfig(ctx context.Context, nodeID string, db storage.DBAda
 	persistedMe, ok := persisted.Topology.Get(nodeID)
 	if !ok {
 		return fallbackCfg, false
+	}
+	if initSysTables && savedVer == fallbackCfg.Version {
+		persistedDigest := model.ComputeConfigDigest(&persisted)
+		yamlDigest := model.ComputeConfigDigest(fallbackCfg)
+		if persistedDigest != yamlDigest && !isInitialEndpointBootstrap(fallbackCfg, &persisted) {
+			log.Printf("[TreeSync Config] WARN: node=%s startup YAML v%d differs from persisted DB cluster_config v%d (yaml_rules=%d, db_rules=%d); keeping persisted DB config (edit rules in Web Console or bump config_version intentionally)",
+				nodeID, fallbackCfg.Version, savedVer, len(fallbackCfg.Rules), len(persisted.Rules))
+		}
 	}
 	if yamlMe, ok := fallbackCfg.Topology.Get(nodeID); ok {
 		persistedMe.DB.DSN = yamlMe.DB.DSN
@@ -278,27 +312,63 @@ func NewNodeEngine(ctx context.Context, nodeID string, db storage.DBAdapter, cap
 // When standbyStart is true, streaming CDC plugins (such as MySQLBinlogCapture) are put in standby mode
 // BEFORE HotReloadConfig so a warm standby never opens a binlog dump or buffers stale T0 rows before promotion.
 func NewNodeEngineWithOptions(ctx context.Context, nodeID string, db storage.DBAdapter, captureMode topology.CaptureMode, cfg *model.ClusterConfig, standbyStart bool) (*NodeEngine, error) {
+	return newNodeEngine(ctx, nodeID, db, captureMode, cfg, standbyStart, nil, false)
+}
+
+func NewNodeEngineWithBinlogRecoveryWatermark(ctx context.Context, nodeID string, db storage.DBAdapter, cfg *model.ClusterConfig, watermark *cdc.BinlogRecoveryWatermark, gtidEventKeys bool) (*NodeEngine, error) {
+	return newNodeEngine(ctx, nodeID, db, topology.CaptureMySQLBinlog, cfg, false, watermark, gtidEventKeys)
+}
+
+func newNodeEngine(ctx context.Context, nodeID string, db storage.DBAdapter, captureMode topology.CaptureMode, cfg *model.ClusterConfig, standbyStart bool, watermark *cdc.BinlogRecoveryWatermark, gtidEventKeys bool) (*NodeEngine, error) {
+	var haSource string
+	if mysqlDB, ok := db.(*storage.MySQLAdapter); ok && standbyStart {
+		var err error
+		haSource, err = mysqlDB.ResolveHASource(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolve MySQL HA source on %s: %w", nodeID, err)
+		}
+		ctx = storage.WithMySQLBinlogSource(ctx, haSource)
+	}
+	if watermark != nil {
+		if err := watermark.CheckCaptureDatabase(ctx, db); err != nil {
+			return nil, err
+		}
+	}
 	if err := db.InitSystemTables(ctx); err != nil {
 		return nil, fmt.Errorf("init system tables on %s: %w", nodeID, err)
 	}
 	// Load or initialize persistent per-DB-instance epoch ID so deterministic capture EventIDs
 	// stay identical across crash-restart rescans of the SAME DB while never colliding if a node DB is rebuilt!
 	nodeEpoch := ""
-	if _, rawEpoch, found, err := db.LoadConfig(ctx, "node_epoch"); err == nil && found && len(rawEpoch) > 0 {
+	_, rawEpoch, found, err := db.LoadConfig(ctx, "node_epoch")
+	if err != nil && watermark != nil {
+		return nil, fmt.Errorf("read node epoch on %s: %w", nodeID, err)
+	}
+	if err == nil && found && len(rawEpoch) > 0 {
 		nodeEpoch = string(rawEpoch)
 	} else {
 		nodeEpoch = uuid.NewString()[:12]
 		if saveErr := db.SaveConfig(ctx, "node_epoch", 1, []byte(nodeEpoch)); saveErr != nil {
+			if watermark != nil {
+				return nil, fmt.Errorf("persist node epoch on %s: %w", nodeID, saveErr)
+			}
 			log.Printf("[TreeSync] WARN: failed to persist node_epoch on %s: %v", nodeID, saveErr)
 		}
+	}
+	var capture cdc.CapturePlugin
+	if watermark != nil || gtidEventKeys {
+		capture = cdc.NewMySQLBinlogCaptureWithRecoveryWatermark(watermark, gtidEventKeys)
+	} else {
+		capture = cdc.Create(captureMode)
 	}
 
 	eng := &NodeEngine{
 		nodeID:          nodeID,
 		nodeEpoch:       nodeEpoch,
 		db:              db,
+		haSource:        haSource,
 		clock:           hlc.NewClock(nodeID),
-		capture:         cdc.Create(captureMode),
+		capture:         capture,
 		applyShardSem:   make(chan struct{}, defaultMaxApplyConcurrency),
 		outboxRing:      newOutboxRing(defaultOutboxRingSize),
 		colCache:        make(map[string]cachedTableCols),
@@ -322,13 +392,9 @@ func NewNodeEngineWithOptions(ctx context.Context, nodeID string, db storage.DBA
 	if markerCtrl, ok := db.(interface{ SetBinlogMarkerEnabled(bool) }); ok {
 		markerCtrl.SetBinlogMarkerEnabled(captureMode == topology.CaptureMySQLBinlog)
 	}
-	// Restore HLC monotonicity from persisted outbox history so restarts or NTP backward jumps
-	// can never generate HLC timestamps older than previously committed events.
-	if recent, err := db.FetchRecentOutbox(ctx, 16); err == nil {
-		for _, evt := range recent {
-			if !evt.HLC.IsZero() {
-				eng.clock.Update(evt.HLC)
-			}
+	if !standbyStart {
+		if err := eng.restoreCommittedClock(ctx); err != nil {
+			return nil, err
 		}
 	}
 	if cfg != nil {
@@ -340,6 +406,8 @@ func NewNodeEngineWithOptions(ctx context.Context, nodeID string, db storage.DBA
 	eng.openHistoryGaps.Store(int64(storage.CountOpenHistoryGaps(ctx, db)))
 	return eng, nil
 }
+
+func (e *NodeEngine) MySQLHASource() string { return e.haSource }
 
 func (e *NodeEngine) getTableColumnsCached(ctx context.Context, tableName string, forceRefresh bool) ([]string, error) {
 	if !forceRefresh {
@@ -368,6 +436,13 @@ func (e *NodeEngine) hasUncheckedExtraColumn(tableName string, data, filtered ma
 	defer e.colCacheMu.RUnlock()
 	entry, ok := e.colCache[tableName]
 	if !ok {
+		return true
+	}
+	recheckTTL := e.missingColRecheckTTL
+	if recheckTTL <= 0 {
+		recheckTTL = defaultMissingColRecheckTTL
+	}
+	if len(entry.checkedMissing) > 0 && !entry.missingCheckedAt.IsZero() && time.Since(entry.missingCheckedAt) >= recheckTTL {
 		return true
 	}
 	for col := range data {
@@ -401,7 +476,84 @@ func (e *NodeEngine) recordCheckedMissingColumns(tableName string, data, filtere
 		}
 	}
 	entry.checkedMissing = nextMissing
+	entry.missingCheckedAt = time.Now()
 	e.colCache[tableName] = entry
+}
+
+func (e *NodeEngine) logThrottledWarn(key string, interval time.Duration, format string, args ...any) {
+	now := time.Now()
+	e.warnLogMu.Lock()
+	if e.lastWarnAt == nil {
+		e.lastWarnAt = make(map[string]time.Time)
+	}
+	if prev, ok := e.lastWarnAt[key]; ok && now.Sub(prev) < interval {
+		e.warnLogMu.Unlock()
+		return
+	}
+	if len(e.lastWarnAt) > 256 {
+		clear(e.lastWarnAt)
+	}
+	e.lastWarnAt[key] = now
+	e.warnLogMu.Unlock()
+	log.Printf(format, args...)
+}
+
+func (e *NodeEngine) recordExtraColsDropped(tableName string, dropped []string) {
+	if len(dropped) == 0 {
+		return
+	}
+	e.schemaExtraColsDropped.Add(int64(len(dropped)))
+	cols := strings.Join(dropped, ",")
+	e.logThrottledWarn("schema-drop:"+tableName+":"+cols, 30*time.Second,
+		"[TreeSync Schema] WARN: node=%s table=%s ignored missing target column(s) [%s] under IGNORE_EXTRA_COLS (verify target DDL and run reconcile if unintended)",
+		e.nodeID, tableName, cols)
+}
+
+func (e *NodeEngine) recordUnmatchedRawDiscarded(counts map[string]int) {
+	if len(counts) == 0 {
+		return
+	}
+	tables := make([]string, 0, len(counts))
+	total := int64(0)
+	for tbl, n := range counts {
+		if n > 0 {
+			tables = append(tables, tbl)
+			total += int64(n)
+		}
+	}
+	if total == 0 {
+		return
+	}
+	sort.Strings(tables)
+	e.rawCaptureUnmatchedDiscarded.Add(total)
+	parts := make([]string, 0, len(tables))
+	for _, tbl := range tables {
+		parts = append(parts, fmt.Sprintf("%s(%d)", tbl, counts[tbl]))
+	}
+	e.logThrottledWarn("raw-unmatched:"+strings.Join(tables, ","), 30*time.Second,
+		"[TreeSync CDC] WARN: node=%s discarded %d raw capture row(s) for table(s) without any configured rule: %s (check for missing sync rules or orphan triggers)",
+		e.nodeID, total, strings.Join(parts, ", "))
+}
+
+// SchemaExtraColsDroppedTotal returns cumulative missing target columns stripped under IGNORE_EXTRA_COLS.
+func (e *NodeEngine) SchemaExtraColsDroppedTotal() int64 {
+	return e.schemaExtraColsDropped.Load()
+}
+
+// RawCapturePausedNoRules reports whether trigger_outbox raw capture draining is paused because no rules are configured.
+func (e *NodeEngine) RawCapturePausedNoRules() bool {
+	return e.rawCapturePausedNoRules.Load()
+}
+
+// RawCaptureUnmatchedDiscardedTotal returns cumulative raw capture rows discarded for tables absent from active rules.
+func (e *NodeEngine) RawCaptureUnmatchedDiscardedTotal() int64 {
+	return e.rawCaptureUnmatchedDiscarded.Load()
+}
+
+func (e *NodeEngine) hasNoConfiguredRules() bool {
+	e.cfgMu.RLock()
+	defer e.cfgMu.RUnlock()
+	return len(e.ruleByTable) == 0 && len(e.wildcardRules) == 0
 }
 
 // InvalidateSchemaCache clears cached table column metadata and FK dependency graph (e.g., after DDL or config reload).
@@ -417,6 +569,13 @@ func (e *NodeEngine) InvalidateSchemaCache() {
 
 func (e *NodeEngine) NodeID() string                    { return e.nodeID }
 func (e *NodeEngine) CaptureMode() topology.CaptureMode { return e.capture.Mode() }
+
+func (e *NodeEngine) CaptureReadiness() (model.CaptureStatus, string) {
+	if capture, ok := e.capture.(*cdc.MySQLBinlogCapture); ok {
+		return capture.Readiness()
+	}
+	return model.CaptureStatus{Ready: true, State: "ready"}, ""
+}
 
 func (e *NodeEngine) NodeEpoch() string     { return e.nodeEpoch }
 func (e *NodeEngine) DB() storage.DBAdapter { return e.db }
@@ -446,6 +605,29 @@ func (e *NodeEngine) Clock() *hlc.Clock {
 	e.clockMu.RLock()
 	defer e.clockMu.RUnlock()
 	return e.clock
+}
+
+func (e *NodeEngine) restoreCommittedClock(ctx context.Context) error {
+	floor, err := e.db.LoadClockFloor(ctx)
+	if err != nil {
+		return fmt.Errorf("restore committed HLC on %s: %w", e.nodeID, err)
+	}
+	e.Clock().Restore(floor)
+	return nil
+}
+
+// EnsureLeaderClock restores the active writer's clock before admitting work in a new lease term.
+func (e *NodeEngine) EnsureLeaderClock(ctx context.Context, term int64) error {
+	e.clockTermMu.Lock()
+	defer e.clockTermMu.Unlock()
+	if term <= e.clockTerm {
+		return nil
+	}
+	if err := e.restoreCommittedClock(ctx); err != nil {
+		return err
+	}
+	e.clockTerm = term
+	return nil
 }
 func (e *NodeEngine) SetClock(c *hlc.Clock) {
 	if c == nil {
@@ -557,32 +739,33 @@ func (e *NodeEngine) activeBypassTargets() []string {
 
 // RecordPeerPullAck monotonically persists the outbox seq_id already confirmed pulled by peerID
 // (used by pull-driven peers such as ssh_bastion branches so PruneHistorySafe can safely reclaim outbox rows).
-func (e *NodeEngine) RecordPeerPullAck(ctx context.Context, peerID string, afterSeq int64) {
+func (e *NodeEngine) RecordPeerPullAck(ctx context.Context, peerID string, afterSeq int64) bool {
 	if peerID == "" || afterSeq <= 0 {
-		return
+		return false
 	}
 	e.pullAckMu.Lock()
 	defer e.pullAckMu.Unlock()
 	if cur, ok := e.pullAckCache[peerID]; ok {
 		if afterSeq <= cur {
-			return
+			return false
 		}
-		// Cache is already warm and synchronized with DB under pullAckMu: skip redundant GetCheckpoint read!
-		if err := e.db.SetCheckpoint(ctx, peerID, "peer_pull_ack", afterSeq); err == nil {
-			e.pullAckCache[peerID] = afterSeq
+	} else {
+		// Seed a cold cache from DB so a restart cannot regress the durable watermark.
+		existing, err := e.db.GetCheckpoint(ctx, peerID, "peer_pull_ack")
+		if err != nil {
+			e.RecordSidecarCapacityError(err)
+			return false
 		}
-		return
-	}
-	// Cold cache miss (first pull after startup): seed from DB so we never regress a persisted watermark.
-	if existing, err := e.db.GetCheckpoint(ctx, peerID, "peer_pull_ack"); err == nil {
 		e.pullAckCache[peerID] = existing
 		if afterSeq <= existing {
-			return
+			return false
 		}
 	}
-	if err := e.db.SetCheckpoint(ctx, peerID, "peer_pull_ack", afterSeq); err == nil {
+	if err := e.SetSyncCheckpoint(ctx, peerID, "peer_pull_ack", afterSeq); err == nil {
 		e.pullAckCache[peerID] = afterSeq
+		return true
 	}
+	return false
 }
 
 // ResetPeerPullAck forcibly rewinds a peer's pull acknowledgment watermark (used when
@@ -593,7 +776,7 @@ func (e *NodeEngine) ResetPeerPullAck(ctx context.Context, peerID string, seq in
 	}
 	e.pullAckMu.Lock()
 	defer e.pullAckMu.Unlock()
-	if err := e.db.SetCheckpoint(ctx, peerID, "peer_pull_ack", seq); err != nil {
+	if err := e.SetSyncCheckpoint(ctx, peerID, "peer_pull_ack", seq); err != nil {
 		log.Printf("[TreeSync] WARN: failed to reset peer_pull_ack for %q to %d on %s: %v", peerID, seq, e.nodeID, err)
 		return
 	}
@@ -653,6 +836,13 @@ func (e *NodeEngine) GetRule(tableName string) (*rules.SyncRule, bool) {
 	return r, ok
 }
 
+// SnapshotRule reads the configuration and concrete table rule under one lock.
+func (e *NodeEngine) SnapshotRule(tableName string) (*model.ClusterConfig, *rules.SyncRule, string) {
+	e.cfgMu.RLock()
+	defer e.cfgMu.RUnlock()
+	return e.cfg, e.ruleByTable[tableName], e.configDigest
+}
+
 func (e *NodeEngine) syncBinlogMarkerMode() {
 	if markerCtrl, ok := e.db.(interface{ SetBinlogMarkerEnabled(bool) }); ok {
 		markerCtrl.SetBinlogMarkerEnabled(e.capture.Mode() == topology.CaptureMySQLBinlog)
@@ -694,16 +884,7 @@ func (e *NodeEngine) OnHALeaderChange(ctx context.Context, isLeader bool) {
 	e.peerEpochCache = make(map[string]string)
 	e.peerEpochMu.Unlock()
 
-	// 2. Restore HLC monotonicity past any outbox events emitted by the previous active leader.
-	if recent, err := e.db.FetchRecentOutbox(ctx, 16); err == nil {
-		for _, evt := range recent {
-			if !evt.HLC.IsZero() {
-				e.Clock().Update(evt.HLC)
-			}
-		}
-	}
-
-	// 3. Reload any newer cluster_config persisted in the shared metadata DB by the previous leader
+	// 2. Reload any newer cluster_config persisted in the shared metadata DB by the previous leader
 	// WITHOUT re-running InitSystemTables DDL (safe under minimal runtime privileges & zero MDL locks).
 	reloaded := false
 	curCfg := e.Config()
@@ -723,7 +904,7 @@ func (e *NodeEngine) OnHALeaderChange(ctx context.Context, isLeader bool) {
 		e.seedKnownSchemas(ctx, e.ActiveRules(ctx))
 	}
 
-	// 4. Resume streaming CDC cleanly from the latest persisted checkpoint (e.g. binlog_checkpoint).
+	// 3. Resume streaming CDC cleanly from the latest persisted checkpoint (e.g. binlog_checkpoint).
 	if ctrl, ok := e.capture.(cdc.HACaptureController); ok {
 		if err := ctrl.ResumeAsLeader(ctx, e.db, e.ActiveRules(ctx)); err != nil {
 			log.Printf("[TreeSync HA] WARN: failed to resume capture on promotion (%s): %v", e.nodeID, err)
@@ -929,6 +1110,11 @@ func (e *NodeEngine) HotReloadConfig(ctx context.Context, newCfg *model.ClusterC
 	e.configDigest = newDigest
 	e.configActivatedAt = activatedAt
 	e.cfgMu.Unlock()
+	if len(ruleMap) > 0 || len(wildcards) > 0 {
+		e.rawCapturePausedNoRules.Store(false)
+	} else if e.capture != nil && e.capture.Mode() == topology.CaptureTriggerOutbox {
+		e.rawCapturePausedNoRules.Store(true)
+	}
 	e.ClearOwnerLookupCache("")
 
 	e.schemaMu.Lock()
@@ -1058,7 +1244,10 @@ func (e *NodeEngine) PersistedConfigVersion() int64 {
 	return 0
 }
 
-// DrainLocalChanges repeatedly drains local CDC mutations in bounded batches until caught up or maxBatches reached.
+// ErrLocalCaptureBacklog indicates that the caller's drain budget was exhausted.
+var ErrLocalCaptureBacklog = errors.New("local CDC backlog has not drained")
+
+// DrainLocalChanges bounds the work while reporting whether capture reached its tail.
 func (e *NodeEngine) DrainLocalChanges(ctx context.Context, batchSize, maxBatches int) (int, error) {
 	if batchSize <= 0 {
 		batchSize = 500
@@ -1068,16 +1257,16 @@ func (e *NodeEngine) DrainLocalChanges(ctx context.Context, batchSize, maxBatche
 	}
 	total := 0
 	for i := 0; i < maxBatches; i++ {
-		n, err := e.CaptureLocalChanges(ctx, batchSize)
+		n, caughtUp, err := e.captureLocalChanges(ctx, batchSize)
 		total += n
 		if err != nil {
 			return total, err
 		}
-		if n < batchSize {
-			break
+		if caughtUp {
+			return total, nil
 		}
 	}
-	return total, nil
+	return total, ErrLocalCaptureBacklog
 }
 
 func (e *NodeEngine) hasDeterministicCaptureID(rc model.RawChange) bool {
@@ -1085,6 +1274,10 @@ func (e *NodeEngine) hasDeterministicCaptureID(rc model.RawChange) bool {
 }
 
 func (e *NodeEngine) captureEventID(rc model.RawChange, suffix string) string {
+	if rc.GTIDEventKey {
+		digest := sha256.Sum256(fmt.Appendf(nil, "%q:%q:%q:%q", e.nodeID, e.nodeEpoch, rc.SourceEventKey, suffix))
+		return fmt.Sprintf("cap-gtid-%x", digest)
+	}
 	// For streaming/polling plugins providing a deterministic SourceEventKey (e.g. mysql_binlog
 	// "<binlog_file>:<log_pos>:<row_idx>" or watermark_poll "wm:<hash>"), build a crash-replay-idempotent EventID
 	// so restarts between Outbox commit and checkpoint Ack NEVER emit duplicate downstream changes!
@@ -1115,6 +1308,11 @@ func (e *NodeEngine) captureEventID(rc model.RawChange, suffix string) string {
 // Serialized by captureMu with linearizable epoch coalescing so concurrent pull/push polls collapse
 // without ever skipping writes that happened-before the caller entered CaptureLocalChanges.
 func (e *NodeEngine) CaptureLocalChanges(ctx context.Context, limit int) (int, error) {
+	emitted, _, err := e.captureLocalChanges(ctx, limit)
+	return emitted, err
+}
+
+func (e *NodeEngine) captureLocalChanges(ctx context.Context, limit int) (emitted int, caughtUp bool, err error) {
 	if limit <= 0 {
 		limit = 500
 	}
@@ -1122,27 +1320,44 @@ func (e *NodeEngine) CaptureLocalChanges(ctx context.Context, limit int) (int, e
 
 	e.captureMu.Lock()
 	defer e.captureMu.Unlock()
+	writeStart := e.sidecarWrite.Load()
+	defer func() { e.observeSidecarWrite(writeStart, emitted > 0, err) }()
 
 	if e.captureDoneGen.Load() >= myReqGen {
-		return 0, nil
+		return 0, true, nil
 	}
 	startGen := e.captureReqGen.Load()
 	cfg := e.Config()
 	if cfg == nil || cfg.Topology == nil {
-		return 0, nil
+		return 0, true, nil
 	}
 	if pending := e.persistedCfgVersion.Load(); pending > cfg.Version {
-		return 0, &model.ConfigStaleError{NodeID: e.nodeID, LocalVersion: cfg.Version, RequiredVersion: pending}
+		return 0, false, &model.ConfigStaleError{NodeID: e.nodeID, LocalVersion: cfg.Version, RequiredVersion: pending}
 	}
+	// Release zero-loss guard: never drain & delete _sync_raw_capture when a trigger_outbox node
+	// currently has zero configured rules (e.g. a rules:[] node booting before config push or after
+	// sidecar reset), preserving trigger-captured writes until rules are delivered.
+	if e.capture != nil && e.capture.Mode() == topology.CaptureTriggerOutbox && e.hasNoConfiguredRules() {
+		e.rawCapturePausedNoRules.Store(true)
+		e.logThrottledWarn("no-rules-pause", 30*time.Second,
+			"[TreeSync CDC] WARN: node=%s has no configured sync rules; pausing _sync_raw_capture draining to preserve trigger-captured writes until cluster rules arrive",
+			e.nodeID)
+		e.captureDoneGen.Store(startGen)
+		return 0, true, nil
+	}
+	e.rawCapturePausedNoRules.Store(false)
 
+	if capture, ok := e.capture.(*cdc.MySQLBinlogCapture); ok {
+		ctx = capture.SourceWriteContext(ctx)
+	}
 	rawChanges, scanErr := e.capture.Poll(ctx, e.db, limit)
 	var partialScan *cdc.WatermarkScanError
 	if scanErr != nil && (len(rawChanges) == 0 || !errors.As(scanErr, &partialScan)) {
-		return 0, scanErr
+		return 0, false, scanErr
 	}
 	if len(rawChanges) == 0 {
 		e.captureDoneGen.Store(startGen)
-		return 0, nil
+		return 0, true, nil
 	}
 
 	// Normalize composite PK encodings from trigger SQL payloads using unambiguous v2 codec
@@ -1163,17 +1378,16 @@ func (e *NodeEngine) CaptureLocalChanges(ctx context.Context, limit int) (int, e
 		}
 	}
 
-	var emitted int
-	var err error
 	if batchDB, ok := e.db.(storage.BatchCapableAdapter); ok {
 		emitted, err = e.captureLocalChangesBatch(ctx, batchDB, cfg, rawChanges)
 	} else {
 		emitted, err = e.captureLocalChangesLegacy(ctx, cfg, rawChanges)
 	}
-	if scanErr == nil && err == nil && len(rawChanges) < limit {
+	caughtUp = scanErr == nil && err == nil && len(rawChanges) < limit
+	if caughtUp {
 		e.captureDoneGen.Store(startGen)
 	}
-	return emitted, errors.Join(err, scanErr)
+	return emitted, caughtUp, errors.Join(err, scanErr)
 }
 
 func (e *NodeEngine) captureLocalChangesLegacy(ctx context.Context, cfg *model.ClusterConfig, rawChanges []model.RawChange) (int, error) {
@@ -1182,6 +1396,7 @@ func (e *NodeEngine) captureLocalChangesLegacy(ctx context.Context, cfg *model.C
 
 	var maxRawID int64
 	emitted := 0
+	var unmatchedByTable map[string]int
 
 	// If any local mutation touched a dimension lookup table (e.g. tnl_site), invalidate only affected key(s) immediately.
 	for _, rc := range rawChanges {
@@ -1195,7 +1410,14 @@ func (e *NodeEngine) captureLocalChangesLegacy(ctx context.Context, cfg *model.C
 			maxRawID = rc.RawID
 		}
 		rule, ok := e.GetRule(rc.TableName)
-		if !ok || !rule.Enabled {
+		if !ok {
+			if unmatchedByTable == nil {
+				unmatchedByTable = make(map[string]int)
+			}
+			unmatchedByTable[rc.TableName]++
+			continue
+		}
+		if !rule.Enabled {
 			continue
 		}
 
@@ -1260,7 +1482,11 @@ func (e *NodeEngine) captureLocalChangesLegacy(ctx context.Context, cfg *model.C
 				oldBaseHLC = oldMeta.LastHLC
 			}
 			oldOwner, newOwner := e.resolveCaptureOwners(ctx, rule, rc, oldMeta, luPrefetch)
-			ts := e.Clock().Now()
+			floor := baseHLC
+			if hlc.Compare(oldBaseHLC, floor) > 0 {
+				floor = oldBaseHLC
+			}
+			ts := e.Clock().NowAfter(floor)
 			if beforeMatched {
 				delEvt := model.SyncEvent{
 					EventID:       e.captureEventID(rc, "pkdel"),
@@ -1317,7 +1543,7 @@ func (e *NodeEngine) captureLocalChangesLegacy(ctx context.Context, cfg *model.C
 
 		oldOwner, newOwner := e.resolveCaptureOwners(ctx, rule, rc, meta, luPrefetch)
 
-		ts := e.Clock().Now()
+		ts := e.Clock().NowAfter(baseHLC)
 
 		// Case 1: DELETE
 		if rc.Op == model.OpDelete {
@@ -1496,6 +1722,7 @@ func (e *NodeEngine) captureLocalChangesLegacy(ctx context.Context, cfg *model.C
 			return emitted, err
 		}
 	}
+	e.recordUnmatchedRawDiscarded(unmatchedByTable)
 	return emitted, nil
 }
 
@@ -1572,8 +1799,29 @@ func (e *NodeEngine) ComputeEventTargetScope(evt model.SyncEvent) map[string]boo
 // according to the N-level loop-free tree routing theorem.
 func (e *NodeEngine) PullForPeer(ctx context.Context, peerNodeID string, afterSeq int64, limit int) (*model.PullResponse, error) {
 	// Ensure latest local writes are captured before serving peer
-	_, _ = e.CaptureLocalChanges(ctx, 500)
+	if _, err := e.CaptureLocalChanges(ctx, 500); err != nil && e.CaptureMode() == topology.CaptureMySQLBinlog {
+		return nil, err
+	}
+	return e.readOutboxForPeer(ctx, peerNodeID, afterSeq, limit)
+}
 
+// ReadPushBatch drains committed trigger events ahead of polling for more local writes.
+// Native Binlog retains its source validation before serving any batch.
+func (e *NodeEngine) ReadPushBatch(ctx context.Context, peerNodeID string, afterSeq int64, limit int) (*model.PullResponse, error) {
+	cfg := e.Config()
+	if e.CaptureMode() == topology.CaptureTriggerOutbox && cfg != nil && e.PersistedConfigVersion() <= cfg.Version {
+		batch, err := e.readOutboxForPeer(ctx, peerNodeID, afterSeq, limit)
+		if err != nil {
+			return batch, err
+		}
+		if (batch.CursorReset || batch.LastSeqID != afterSeq) && e.Config() == cfg && e.PersistedConfigVersion() <= cfg.Version {
+			return batch, nil
+		}
+	}
+	return e.PullForPeer(ctx, peerNodeID, afterSeq, limit)
+}
+
+func (e *NodeEngine) readOutboxForPeer(ctx context.Context, peerNodeID string, afterSeq int64, limit int) (*model.PullResponse, error) {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -1716,13 +1964,22 @@ func (e *NodeEngine) PullForPeer(ctx context.Context, peerNodeID string, afterSe
 //  3. Runs conflict detection & pluggable resolution
 //  4. Applies atomically with loop-prevention guard (or quarantines poison records into DLQ)
 //  5. Enqueues into local outbox with ReceivedFrom=fromNodeID for multi-hop tree relay!
-func (e *NodeEngine) ApplyBatch(ctx context.Context, fromNodeID string, events []model.SyncEvent) (*model.PushResponse, error) {
-	resp := &model.PushResponse{NodeID: e.nodeID}
+func (e *NodeEngine) ApplyBatch(ctx context.Context, fromNodeID string, events []model.SyncEvent) (resp *model.PushResponse, err error) {
+	resp = &model.PushResponse{NodeID: e.nodeID}
+	if e.openHistoryGaps.Load() > 0 && slices.ContainsFunc(events, func(event model.SyncEvent) bool {
+		return event.Op != model.OpRepairUpsert && (event.Op != model.OpRevokeDelete || event.ExpectedTargetHash == "")
+	}) {
+		if err := e.CheckIncomingOutbox(ctx, fromNodeID); err != nil {
+			return resp, err
+		}
+	}
 	// Completely drain pending local CDC writes BEFORE applying remote events so conflict detection
 	// sees every local mutation (even bursts > 500 rows) and never produces silent split-brain!
 	if _, err := e.DrainLocalChanges(ctx, 500, 100); err != nil {
 		return resp, fmt.Errorf("drain local changes before apply: %w", err)
 	}
+	writeStart := e.sidecarWrite.Load()
+	defer func() { e.observeSidecarWrite(writeStart, resp != nil && (resp.Applied > 0 || resp.Relayed > 0), err) }()
 
 	cfg := e.Config()
 	if cfg == nil || cfg.Topology == nil {
@@ -1744,7 +2001,7 @@ func (e *NodeEngine) ApplyBatch(ctx context.Context, fromNodeID string, events [
 		}
 	}
 
-	events, err := e.normalizeIncomingKeys(ctx, fromNodeID, events, resp)
+	events, err = e.normalizeIncomingKeys(ctx, fromNodeID, events, resp)
 	if err != nil {
 		return resp, err
 	}
@@ -2156,7 +2413,7 @@ func (e *NodeEngine) applySingleEvent(ctx context.Context, rule *rules.SyncRule,
 			localNode = localMeta.LastOriginNode
 		}
 		rec := model.ConflictRecord{
-			ConflictID:  uuid.NewString(),
+			ConflictID:  e.manualConflictID(evt.EventID),
 			EventID:     evt.EventID,
 			TableName:   evt.TableName,
 			PKColumn:    evt.PKColumn,
@@ -2175,15 +2432,15 @@ func (e *NodeEngine) applySingleEvent(ctx context.Context, rule *rules.SyncRule,
 			Summary:     res.Summary,
 			CreatedAt:   time.Now(),
 		}
-		if err := e.db.SaveConflict(ctx, rec); err != nil {
+		queued, err := e.db.QueueManualConflict(ctx, evt, rec)
+		if err != nil {
 			return err
 		}
-		e.incPendingConflicts()
-		if err := e.db.MarkEventApplied(ctx, evt, "CONFLICT_PENDING"); err != nil {
-			return err
+		if queued {
+			e.pendingConflicts.Store(-1)
+			e.appliedCountDelta.Add(1)
+			resp.ConflictsQueued++
 		}
-		e.appliedCountDelta.Add(1)
-		resp.ConflictsQueued++
 		return nil
 	}
 
@@ -2250,6 +2507,10 @@ func (e *NodeEngine) applySingleEvent(ctx context.Context, rule *rules.SyncRule,
 	return nil
 }
 
+func (e *NodeEngine) manualConflictID(eventID string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("treesync/manual-conflict\x00"+e.nodeID+"\x00"+eventID)).String()
+}
+
 // ResolveManualConflict resolves a PENDING manual conflict by choosing KEEP_LOCAL, ACCEPT_REMOTE, or CUSTOM_MERGE,
 // updates the local DB, and emits a brand-new authoritative higher-HLC SyncEvent to converge the entire tree!
 func (e *NodeEngine) ResolveManualConflict(ctx context.Context, conflictID, choice string, customData map[string]any) (*model.SyncEvent, error) {
@@ -2277,11 +2538,29 @@ func (e *NodeEngine) ResolveManualConflict(ctx context.Context, conflictID, choi
 		if rec.Status != "PENDING" {
 			return fmt.Errorf("conflict %q is already %s", conflictID, rec.Status)
 		}
+		liveRow, err := e.db.GetRowByPK(ctx, rec.TableName, rec.PKColumn, rec.PKValue)
+		if err != nil {
+			return err
+		}
+		prevMeta, err := e.db.GetRowMeta(ctx, rec.TableName, rec.PKValue)
+		if err != nil {
+			return err
+		}
+		colTypes := reconcile.ColumnTypeMap(ctx, e.db, rec.TableName)
+		rowHash := func(row map[string]any) string {
+			return reconcile.HashProjectedRowVersioned(row, reconcile.HashVersion2, colTypes)
+		}
+		baseline := rowHash(liveRow)
+		checkLiveRow := func(current map[string]any) bool {
+			return (current == nil) == (liveRow == nil) && rowHash(current) == baseline
+		}
 
 		var chosen map[string]any
+		action := string(conflict.ActionApplyRemote)
 		switch choice {
 		case "KEEP_LOCAL":
-			chosen = rec.LocalData
+			chosen = liveRow
+			action = string(conflict.ActionKeepLocal)
 		case "ACCEPT_REMOTE":
 			chosen = rec.RemoteData
 		case "CUSTOM_MERGE":
@@ -2292,6 +2571,17 @@ func (e *NodeEngine) ResolveManualConflict(ctx context.Context, conflictID, choi
 		default:
 			return fmt.Errorf("unknown resolution choice: %q", choice)
 		}
+		if choice != "KEEP_LOCAL" && !checkLiveRow(rec.LocalData) {
+			rec.LocalData = liveRow
+			if prevMeta != nil {
+				rec.LocalHLC = prevMeta.LastHLC.String()
+				rec.LocalNode = prevMeta.LastOriginNode
+			}
+			if err := e.db.SaveConflict(ctx, *rec); err != nil {
+				return err
+			}
+			return fmt.Errorf("local row for conflict %q changed; review the refreshed conflict before resolving", conflictID)
+		}
 
 		// Advance HLC beyond BOTH local and remote timestamps so every node in the tree accepts this resolution cleanly!
 		clk := e.Clock()
@@ -2300,6 +2590,9 @@ func (e *NodeEngine) ResolveManualConflict(ctx context.Context, conflictID, choi
 		}
 		if locTS, pErr := hlc.Parse(rec.LocalHLC); pErr == nil {
 			clk.Update(locTS)
+		}
+		if prevMeta != nil {
+			clk.Update(prevMeta.LastHLC)
 		}
 		ts := clk.Now()
 
@@ -2312,7 +2605,6 @@ func (e *NodeEngine) ResolveManualConflict(ctx context.Context, conflictID, choi
 		rule, _ := e.GetRule(rec.TableName)
 		owner := rec.OwnerNodeID
 		if rule != nil && owner == "" {
-			prevMeta, _ := e.db.GetRowMeta(ctx, rec.TableName, rec.PKValue)
 			owner = e.ResolveRowOwner(ctx, rule, chosen, prevMeta, false)
 		}
 
@@ -2367,34 +2659,45 @@ func (e *NodeEngine) ResolveManualConflict(ctx context.Context, conflictID, choi
 		if commitErr := e.withOutboxWrite(func() error {
 			if batchDB, ok := e.db.(storage.BatchCapableAdapter); ok {
 				// Commit local resolution + broadcast outbox atomically in ONE transaction (zero crash window!).
-				if _, bErr := batchDB.ApplyRemoteBatchTx(ctx, []storage.BatchApplyItem{{
-					Event:       evt,
-					Action:      string(conflict.ActionApplyRemote),
-					ApplyStatus: string(conflict.ActionApplyRemote),
-					FinalData:   chosen,
-					NewMeta:     newMeta,
-					RelayEvent:  &evt,
-				}}); bErr != nil {
+				guarded := evt
+				guarded.ExpectedAbsent = liveRow == nil
+				res, bErr := batchDB.ApplyRemoteBatchTx(ctx, []storage.BatchApplyItem{{
+					Event:                  guarded,
+					Action:                 action,
+					ApplyStatus:            action,
+					FinalData:              chosen,
+					NewMeta:                newMeta,
+					CheckTarget:            checkLiveRow,
+					RelayEvent:             &evt,
+					ResolveConflictID:      conflictID,
+					ResolveConflictEventID: rec.EventID,
+					ResolutionChoice:       choice,
+				}})
+				if bErr != nil {
 					return bErr
 				}
+				if res.ConcurrentSkipped > 0 {
+					return fmt.Errorf("local row for conflict %q changed during resolution; retry after refreshing", conflictID)
+				}
 				e.outboxRing.Push(evt)
+				e.pendingConflicts.Store(-1)
 				return nil
 			}
-			if _, aErr := e.db.ApplyRemoteEventTx(ctx, evt, string(conflict.ActionApplyRemote), chosen, newMeta); aErr != nil {
+			if _, aErr := e.db.ApplyRemoteEventTx(ctx, evt, action, chosen, newMeta); aErr != nil {
 				return aErr
 			}
 			if _, oErr := e.db.AppendOutbox(ctx, &evt); oErr != nil {
 				return oErr
 			}
 			e.outboxRing.Push(evt)
+			if err := e.db.UpdateConflictResolution(ctx, conflictID, "RESOLVED", choice, chosen); err != nil {
+				return err
+			}
+			e.pendingConflicts.Store(-1)
 			return nil
 		}); commitErr != nil {
 			return commitErr
 		}
-		if err := e.db.UpdateConflictResolution(ctx, conflictID, "RESOLVED", choice, chosen); err != nil {
-			return err
-		}
-		e.decPendingConflicts()
 		return nil
 	}()
 	if err != nil {
@@ -2423,6 +2726,16 @@ func (e *NodeEngine) RetryDLQ(ctx context.Context, dlqID string) error {
 	if err != nil {
 		return err
 	}
+	cfg := e.Config()
+	if cfg == nil || cfg.Topology == nil {
+		return fmt.Errorf("node engine has no active config to retry event %s", dlqID)
+	}
+	if retryEvt.ConfigVersion > cfg.Version {
+		return &model.ConfigStaleError{NodeID: e.nodeID, LocalVersion: cfg.Version, RequiredVersion: retryEvt.ConfigVersion, TableName: rec.TableName}
+	}
+	if retryEvt.Op != model.OpDDL && e.Clock().ExceedsMaxDrift(retryEvt.HLC) {
+		return fmt.Errorf("event %s still exceeds the maximum allowed clock drift", rec.EventID)
+	}
 	retryEvt.EventID = uuid.NewString()
 	if hasRepairCondition(retryEvt) {
 		resp, err := e.ApplyBatch(ctx, retryEvt.ReceivedFrom, []model.SyncEvent{retryEvt})
@@ -2435,28 +2748,42 @@ func (e *NodeEngine) RetryDLQ(ctx context.Context, dlqID string) error {
 		return e.db.UpdateDLQStatus(ctx, dlqID, "RETRIED", rec.RetryCount+1, "")
 	}
 	resp := &model.PushResponse{NodeID: e.nodeID}
-	cfg := e.Config()
 
 	if retryEvt.Op == model.OpDDL {
-		if cfg == nil || cfg.Topology == nil {
-			return fmt.Errorf("node engine has no active config to retry DDL event %s", dlqID)
-		}
-		if err := e.applyDDLEvent(ctx, cfg, retryEvt.ReceivedFrom, retryEvt, resp); err != nil {
+		if err := e.applyDDLEventNoQuarantine(ctx, cfg, retryEvt.ReceivedFrom, retryEvt, resp); err != nil {
 			_ = e.db.UpdateDLQStatus(ctx, dlqID, "PENDING", rec.RetryCount+1, err.Error())
 			return err
-		}
-		if resp.DLQCount > 0 {
-			retryErr := fmt.Errorf("DDL retry for %s failed again and was re-quarantined", rec.TableName)
-			_ = e.db.UpdateDLQStatus(ctx, dlqID, "PENDING", rec.RetryCount+1, retryErr.Error())
-			return retryErr
 		}
 		return e.db.UpdateDLQStatus(ctx, dlqID, "RETRIED", rec.RetryCount+1, "")
 	}
 
 	rule, ok := e.GetRule(rec.TableName)
-	if !ok {
-		return fmt.Errorf("no rule found for table %s", rec.TableName)
+	if !ok || !rule.Enabled {
+		return fmt.Errorf("no enabled rule for table %s", rec.TableName)
 	}
+	effective, allowed, oldRevokeTargets := e.reEvaluateEventUnderActiveRule(ctx, cfg, rule, retryEvt)
+	if !allowed {
+		return fmt.Errorf("event %s is excluded by the active rule", rec.EventID)
+	}
+	retryEvt = effective
+	if containsString(oldRevokeTargets, e.nodeID) {
+		retryEvt = buildCrossVersionScopeRevoke(cfg.Version, e.nodeID, effective, oldRevokeTargets)
+		retryEvt.EventID = effective.EventID
+	}
+	if !rules.NodeInEventScope(cfg.Topology, rule, e.nodeID, retryEvt.Op, retryEvt.OwnerNodeID, retryEvt.OriginNodeID, retryEvt.TargetNodes) {
+		return fmt.Errorf("event %s is outside this node's active replication scope", rec.EventID)
+	}
+	if _, err := e.DrainLocalChanges(ctx, 500, 100); err != nil {
+		return fmt.Errorf("drain local changes before retry: %w", err)
+	}
+	proceed, err := e.runBeforeApply(ctx, &retryEvt)
+	if err != nil {
+		return err
+	}
+	if !proceed {
+		return fmt.Errorf("event %s was rejected by an apply interceptor", rec.EventID)
+	}
+	e.Clock().Update(retryEvt.HLC)
 
 	if err := e.applySingleEvent(ctx, rule, retryEvt, resp); err != nil {
 		_ = e.db.UpdateDLQStatus(ctx, dlqID, "PENDING", rec.RetryCount+1, err.Error())
@@ -2504,9 +2831,124 @@ func snapshotFloorHLC(page *model.SnapshotPage, originNodeID string) hlc.Timesta
 	return hlc.Timestamp{PhysicalMS: 1, Logical: 0, NodeID: originNodeID}
 }
 
+var ErrSnapshotConfigChanged = errors.New("snapshot configuration changed")
+
+func snapshotRowVersion(page *model.SnapshotPage, pk, origin string, level int, legacyFloor hlc.Timestamp) model.SnapshotRowVersion {
+	if page.Boundary == nil {
+		return model.SnapshotRowVersion{HLC: legacyFloor, OriginNode: origin, OriginLevel: level}
+	}
+	if version, ok := page.RowVersions[pk]; ok && !version.HLC.IsZero() {
+		if version.OriginNode == "" {
+			version.OriginNode, version.OriginLevel = origin, level
+		}
+		return version
+	}
+	// An untracked row has no synchronization version yet. Its next real
+	// event must be able to win even if it originated on a different node.
+	return model.SnapshotRowVersion{HLC: snapshotFloorHLC(nil, origin), OriginNode: origin, OriginLevel: level}
+}
+
+func snapshotEventID(page *model.SnapshotPage, pk string) string {
+	if page.Boundary != nil {
+		return "snap-" + uuid.NewSHA1(uuid.NameSpaceOID, []byte(page.Boundary.ID+"\x00"+page.TableName+"\x00"+pk)).String()
+	}
+	return "snap-" + uuid.NewString()
+}
+
+func snapshotColumnStamps(rule *rules.SyncRule, row map[string]any, version model.SnapshotRowVersion) map[string]conflict.ColStamp {
+	if rule.ConflictStrategy != rules.ConflictFieldMerge {
+		return nil
+	}
+	stamps := buildColStamps(row, version.HLC, version.OriginNode, version.OriginLevel)
+	for col := range row {
+		if stamp, ok := version.ColStamps[col]; ok {
+			stamps[col] = stamp
+		}
+	}
+	return stamps
+}
+
+// SnapshotClockDriftError reports that a snapshot page carries a future HLC timestamp
+// exceeding the receiver's maximum allowed clock drift, so applying it would poison
+// persisted _sync_row_meta versions and block subsequent normal incremental writes.
+type SnapshotClockDriftError struct {
+	SourceNodeID string
+	TableName    string
+	SnapshotHLC  hlc.Timestamp
+	Drift        time.Duration
+	MaxDrift     time.Duration
+}
+
+func (e *SnapshotClockDriftError) Error() string {
+	src := e.SourceNodeID
+	if src == "" && e.SnapshotHLC.NodeID != "" {
+		src = e.SnapshotHLC.NodeID
+	}
+	return fmt.Sprintf(
+		"snapshot initialization rejected: source node %q clock is ahead by %s (exceeds max drift %s, table=%s, snapshot_hlc=%s); synchronize host clocks and retry",
+		src, e.Drift.Truncate(time.Second), e.MaxDrift.Truncate(time.Second), e.TableName, e.SnapshotHLC.String(),
+	)
+}
+
+func (e *NodeEngine) validateSnapshotHLC(page *model.SnapshotPage, originNodeID string) (hlc.Timestamp, error) {
+	snapTS := snapshotFloorHLC(page, originNodeID)
+	for _, version := range page.RowVersions {
+		if hlc.Compare(version.HLC, snapTS) > 0 {
+			snapTS = version.HLC
+		}
+		for _, stamp := range version.ColStamps {
+			if hlc.Compare(stamp.HLC, snapTS) > 0 {
+				snapTS = stamp.HLC
+			}
+		}
+	}
+	if !snapTS.IsZero() {
+		if exceeds, drift, maxDrift := e.Clock().CheckFutureDrift(snapTS); exceeds {
+			tableName := ""
+			if page != nil {
+				tableName = page.TableName
+			}
+			return hlc.Timestamp{}, &SnapshotClockDriftError{
+				SourceNodeID: originNodeID,
+				TableName:    tableName,
+				SnapshotHLC:  snapTS,
+				Drift:        drift,
+				MaxDrift:     maxDrift,
+			}
+		}
+	}
+	return snapTS, nil
+}
+
 // ApplySnapshotPage idempotently loads a snapshot page into the local DB (used during initial bootstrap).
-func (e *NodeEngine) ApplySnapshotPage(ctx context.Context, page *model.SnapshotPage, originNodeID string, originLevel int) (int, error) {
-	if page == nil || len(page.Rows) == 0 {
+func (e *NodeEngine) ApplySnapshotPage(ctx context.Context, page *model.SnapshotPage, originNodeID string, originLevel int) (committed int, err error) {
+	writeStart := e.sidecarWrite.Load()
+	defer func() { e.observeSidecarWrite(writeStart, committed > 0, err) }()
+	if page == nil {
+		return 0, nil
+	}
+	if page.Boundary != nil {
+		if page.Boundary.SourceNodeID != originNodeID || page.Boundary.TargetNodeID != e.nodeID || page.Boundary.ID == "" || page.Boundary.NodeEpoch == "" {
+			return 0, fmt.Errorf("invalid snapshot source boundary")
+		}
+		e.reloadMu.Lock()
+		defer e.reloadMu.Unlock()
+		cfg, rule, digest := e.SnapshotRule(page.TableName)
+		if cfg != nil && cfg.Version < page.Boundary.ConfigVersion && e.PersistedConfigVersion() <= page.Boundary.ConfigVersion {
+			return 0, &model.ConfigStaleError{NodeID: e.nodeID, TableName: page.TableName, LocalVersion: cfg.Version, RequiredVersion: page.Boundary.ConfigVersion}
+		}
+		if cfg == nil || rule == nil || !rule.Enabled || rule.PrimaryKey != page.PKColumn ||
+			cfg.Version != page.Boundary.ConfigVersion || digest != page.Boundary.ConfigDigest ||
+			e.PersistedConfigVersion() > cfg.Version {
+			return 0, fmt.Errorf("%w for %s on %s", ErrSnapshotConfigChanged, page.TableName, e.nodeID)
+		}
+	}
+	// Reject runaway future snapshot HLC BEFORE touching any business row, _sync_row_meta, or local clock.
+	snapTS, err := e.validateSnapshotHLC(page, originNodeID)
+	if err != nil {
+		return 0, err
+	}
+	if len(page.Rows) == 0 {
 		return 0, nil
 	}
 	rule, ok := e.GetRule(page.TableName)
@@ -2514,19 +2956,31 @@ func (e *NodeEngine) ApplySnapshotPage(ctx context.Context, page *model.Snapshot
 		return 0, fmt.Errorf("no rule for snapshot table %s", page.TableName)
 	}
 	if batchDB, ok := e.db.(storage.BatchCapableAdapter); ok {
-		return e.applySnapshotPageBatch(ctx, batchDB, rule, page, originNodeID, originLevel)
+		return e.applySnapshotPageBatch(ctx, batchDB, rule, page, originNodeID, originLevel, snapTS)
 	}
 	applied := 0
-	snapTS := snapshotFloorHLC(page, originNodeID)
-	if !snapTS.IsZero() && !e.Clock().ExceedsMaxDrift(snapTS) {
+	if !snapTS.IsZero() {
 		e.Clock().Update(snapTS)
 	}
 	for _, row := range page.Rows {
 		pkVal := reconcile.ExtractPKValue(row, page.PKColumn)
 		unlock := e.lockApplyKeys([]string{page.TableName + "\x00" + pkVal})
-		existingMeta, _ := e.db.GetRowMeta(ctx, page.TableName, pkVal)
+		existingMeta, err := e.db.GetRowMeta(ctx, page.TableName, pkVal)
+		if err != nil {
+			unlock()
+			return applied, err
+		}
 		// Never let an initial snapshot overwrite a row that already has a newer incremental HLC!
 		if existingMeta != nil && !existingMeta.LastHLC.IsZero() {
+			unlock()
+			continue
+		}
+		liveRow, err := e.db.GetRowByPK(ctx, page.TableName, page.PKColumn, pkVal)
+		if err != nil {
+			unlock()
+			return applied, err
+		}
+		if liveRow != nil {
 			unlock()
 			continue
 		}
@@ -2537,36 +2991,34 @@ func (e *NodeEngine) ApplySnapshotPage(ctx context.Context, page *model.Snapshot
 		if rowOwner == "" && rule.ScopeType == rules.ScopeSubtreeRouted {
 			rowOwner = e.ResolveRowOwner(ctx, rule, row, existingMeta, false)
 		}
+		version := snapshotRowVersion(page, pkVal, originNodeID, originLevel, snapTS)
 		evt := model.SyncEvent{
-			EventID:      "snap-" + page.TableName + "-" + pkVal + "-" + uuid.NewString()[:8],
-			TableName:    page.TableName,
-			Op:           model.OpRepairUpsert,
-			PKColumn:     page.PKColumn,
-			PKValue:      pkVal,
-			OwnerNodeID:  rowOwner,
-			OriginNodeID: originNodeID,
-			OriginLevel:  originLevel,
-			HLC:          snapTS,
-			AfterData:    row,
-			CreatedAt:    time.Now(),
+			EventID:        snapshotEventID(page, pkVal),
+			TableName:      page.TableName,
+			Op:             model.OpRepairUpsert,
+			PKColumn:       page.PKColumn,
+			PKValue:        pkVal,
+			OwnerNodeID:    rowOwner,
+			OriginNodeID:   originNodeID,
+			OriginLevel:    originLevel,
+			HLC:            version.HLC,
+			AfterData:      row,
+			ExpectedAbsent: true,
+			CreatedAt:      time.Now(),
 		}
 		filtered, err := e.filterTargetSchema(ctx, rule, page.TableName, row)
 		if err != nil {
 			unlock()
 			return applied, fmt.Errorf("snapshot schema mismatch on %s pk=%s: %w", page.TableName, pkVal, err)
 		}
-		var snapStamps map[string]conflict.ColStamp
-		if rule.ConflictStrategy == rules.ConflictFieldMerge {
-			snapStamps = buildColStamps(filtered, snapTS, originNodeID, originLevel)
-		}
 		meta := &conflict.RowMeta{
 			TableName:       page.TableName,
 			PKValue:         pkVal,
-			LastHLC:         snapTS,
-			LastOriginNode:  originNodeID,
-			LastOriginLevel: originLevel,
+			LastHLC:         version.HLC,
+			LastOriginNode:  version.OriginNode,
+			LastOriginLevel: version.OriginLevel,
 			LastEventID:     evt.EventID,
-			ColStamps:       snapStamps,
+			ColStamps:       snapshotColumnStamps(rule, filtered, version),
 			OwnerNodeID:     rowOwner,
 		}
 		already, err := e.db.ApplyRemoteEventTx(ctx, evt, string(conflict.ActionApplyRemote), filtered, meta)
@@ -2588,14 +3040,15 @@ func (e *NodeEngine) ApplySnapshotPage(ctx context.Context, page *model.Snapshot
 // SidecarRetentionConfig configures bounded-growth chunked GC windows across all 5 prunable sidecar tables.
 // Zero durations skip pruning that specific table; OutboxMaxRetention == 0 preserves strict zero-loss guarantees.
 type SidecarRetentionConfig struct {
-	OutboxRetention    time.Duration
-	OutboxMaxRetention time.Duration
-	AppliedRetention   time.Duration
-	ConflictRetention  time.Duration
-	DLQRetention       time.Duration
-	TombstoneRetention time.Duration
-	ChunkSize          int
-	ReclaimSpace       bool
+	OutboxRetention       time.Duration
+	OutboxMaxRetention    time.Duration
+	AppliedRetention      time.Duration
+	ConflictRetention     time.Duration
+	DLQRetention          time.Duration
+	TombstoneRetention    time.Duration
+	ChunkSize             int
+	ReclaimSpace          bool
+	AllowForceOutboxPrune func() bool
 }
 
 // PruneSidecarSafe executes watermark-bounded, chunked anti-lock cleanup across all prunable sidecar tables:
@@ -2604,39 +3057,20 @@ type SidecarRetentionConfig struct {
 // Strict ZERO DATA LOSS: no outbox event above the minimum confirmed watermark (max(push, peer_pull_ack))
 // across all configured neighbors (including offline and ssh_bastion pull-driven peers) is deleted unless
 // OutboxMaxRetention > 0 is explicitly configured as a zombie-peer hard cap.
-func (e *NodeEngine) PruneSidecarSafe(ctx context.Context, retention SidecarRetentionConfig) (storage.SidecarPruneReport, error) {
+func (e *NodeEngine) PruneSidecarSafe(ctx context.Context, retention SidecarRetentionConfig) (report storage.SidecarPruneReport, pruneErr error) {
+	defer func() { e.RecordSidecarCapacityError(pruneErr) }()
 	cfg := e.Config()
 	var safeMaxOutboxSeq int64
 	peerConfirmed := make(map[string]int64)
-	preMaxSeq, _ := e.db.MaxOutboxSeq(ctx)
 	if cfg != nil && cfg.Topology != nil {
-		neighbors := cfg.Topology.NeighborsOf(e.nodeID)
-		if len(neighbors) > 0 {
-			minSeq := int64(-1)
-			for _, peer := range neighbors {
-				pushSeq, err := e.db.GetCheckpoint(ctx, peer.ID, "push")
-				if err != nil {
-					return storage.SidecarPruneReport{}, err
-				}
-				pullAckSeq, err := e.db.GetCheckpoint(ctx, peer.ID, "peer_pull_ack")
-				if err != nil {
-					return storage.SidecarPruneReport{}, err
-				}
-				confirmedSeq := pushSeq
-				if pullAckSeq > confirmedSeq {
-					confirmedSeq = pullAckSeq
-				}
-				peerConfirmed[peer.ID] = confirmedSeq
-				if minSeq < 0 || confirmedSeq < minSeq {
-					minSeq = confirmedSeq
-				}
-			}
-			if minSeq > 0 {
-				safeMaxOutboxSeq = minSeq
-			}
-		} else {
-			safeMaxOutboxSeq = preMaxSeq
+		seq, slowest, err := e.outboxConfirmation(ctx, cfg, peerConfirmed)
+		if err == nil && slowest == "" {
+			seq, err = e.db.MaxOutboxSeq(ctx)
 		}
+		if err != nil {
+			return report, err
+		}
+		safeMaxOutboxSeq = max(0, seq)
 	}
 
 	now := time.Now()
@@ -2648,8 +3082,12 @@ func (e *NodeEngine) PruneSidecarSafe(ctx context.Context, retention SidecarRete
 	if retention.OutboxRetention > 0 {
 		policy.OutboxBefore = now.Add(-retention.OutboxRetention)
 	}
-	if retention.OutboxMaxRetention > 0 {
+	allowForce := func() bool {
+		return !e.SidecarWriteStatus().Active && (retention.AllowForceOutboxPrune == nil || retention.AllowForceOutboxPrune())
+	}
+	if retention.OutboxMaxRetention > 0 && allowForce() {
 		policy.ForceOutboxBefore = now.Add(-retention.OutboxMaxRetention)
+		policy.AllowForceOutboxPrune = allowForce
 		policy.BuildOutboxGaps = func(removed []model.SyncEvent) []model.HistoryGapRecord {
 			return e.forcePrunedOutboxGaps(cfg, peerConfirmed, removed)
 		}
@@ -2669,17 +3107,14 @@ func (e *NodeEngine) PruneSidecarSafe(ctx context.Context, retention SidecarRete
 
 	// 30-day offline zombie-resurrection guard (fail closed on DB error!):
 	// Never prune _sync_applied_events or _sync_row_meta tombstones newer than the oldest unconfirmed
-	// outbox event still retained for a lagging/offline peer (capped at ForceOutboxBefore only when the
-	// operator explicitly configured OutboxMaxRetentionDays for permanently dead zombie peers).
+	// outbox event still retained for a lagging/offline peer. Keep this floor even
+	// when the optional forced pass starts, since pressure can stop it between chunks.
 	unconfirmed, uncErr := e.db.FetchOutboxAfter(ctx, safeMaxOutboxSeq, 1)
 	if uncErr != nil {
 		return storage.SidecarPruneReport{}, fmt.Errorf("check oldest unconfirmed outbox event for GC guard: %w", uncErr)
 	}
 	if len(unconfirmed) > 0 && !unconfirmed[0].CreatedAt.IsZero() {
 		unconfirmedFloor := unconfirmed[0].CreatedAt
-		if !policy.ForceOutboxBefore.IsZero() && policy.ForceOutboxBefore.After(unconfirmedFloor) {
-			unconfirmedFloor = policy.ForceOutboxBefore
-		}
 		if !policy.AppliedBefore.IsZero() && policy.AppliedBefore.After(unconfirmedFloor) {
 			policy.AppliedBefore = unconfirmedFloor
 		}
@@ -2776,18 +3211,6 @@ func (e *NodeEngine) getAppliedCountCached(ctx context.Context) int64 {
 	return cnt
 }
 
-func (e *NodeEngine) incPendingConflicts() {
-	for {
-		cur := e.pendingConflicts.Load()
-		if cur < 0 {
-			return
-		}
-		if e.pendingConflicts.CompareAndSwap(cur, cur+1) {
-			return
-		}
-	}
-}
-
 func (e *NodeEngine) decPendingConflicts() {
 	for {
 		cur := e.pendingConflicts.Load()
@@ -2833,6 +3256,8 @@ func (e *NodeEngine) RuntimeStats(ctx context.Context) model.NodeRuntimeStats {
 		FailoverActive: e.failoverFlag.Load(),
 		HLC:            e.Clock().Current().String(),
 	}
+	capture, _ := e.CaptureReadiness()
+	stats.Capture = &capture
 	e.failoverViaMu.RLock()
 	stats.FailoverVia = e.failoverVia
 	e.failoverViaMu.RUnlock()
@@ -2874,6 +3299,9 @@ func (e *NodeEngine) RuntimeStats(ctx context.Context) model.NodeRuntimeStats {
 	}
 	stats.PendingDLQ, _ = e.db.CountPendingDLQ(ctx)
 	stats.OpenHistoryGaps = int(e.openHistoryGaps.Load())
+	stats.SchemaExtraColsDroppedTotal = e.SchemaExtraColsDroppedTotal()
+	stats.RawCapturePausedNoRules = e.RawCapturePausedNoRules()
+	stats.RawCaptureUnmatchedDiscarded = e.RawCaptureUnmatchedDiscardedTotal()
 	stats.AvgLatencyMS, stats.LatencySamples = e.latencySnapshot()
 	if ts := e.lastSyncUnix.Load(); ts > 0 {
 		stats.LastSyncAt = time.UnixMilli(ts)

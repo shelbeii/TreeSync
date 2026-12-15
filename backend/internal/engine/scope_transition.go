@@ -166,13 +166,27 @@ func (e *NodeEngine) queueScopeTransition(ctx context.Context, job *scopeTransit
 			if err != nil {
 				return err
 			}
+			var codes map[string]string
+			if rule.ScopeType == rules.ScopeSubtreeRouted && rule.EffectiveOwnerMode() == rules.OwnerModeLookup && rule.OwnerLookup != nil {
+				lookupKeys := make([]string, 0, len(rows))
+				for i, row := range rows {
+					meta := metas[keys[i]]
+					if meta != nil && meta.LastOriginNode == e.nodeID && !conflict.IsDeletedRowMeta(meta) && rule.MatchesRow(row) {
+						lookupKeys = append(lookupKeys, rule.ExtractOwnerKey(row))
+					}
+				}
+				codes, err = e.lookupOwnerCodesBatchErr(ctx, rule.OwnerLookup, lookupKeys)
+				if err != nil {
+					return fmt.Errorf("resolve owners for scope transition on %s: %w", rule.TableName, err)
+				}
+			}
 			var items []storage.BatchCaptureItem
 			for i, row := range rows {
 				meta := metas[keys[i]]
 				if meta == nil || meta.LastOriginNode != e.nodeID || conflict.IsDeletedRowMeta(meta) {
 					continue
 				}
-				items = append(items, e.scopeTransitionEvents(ctx, job.Before, next, old[rule.TableName], rule, cols, row, meta)...)
+				items = append(items, e.scopeTransitionEvents(ctx, job.Before, next, old[rule.TableName], rule, cols, row, meta, codes)...)
 			}
 			if err := e.withOutboxWrite(func() error {
 				if _, err := batch.CommitLocalCaptureBatchTx(ctx, items, 0); err != nil {
@@ -197,7 +211,7 @@ func (e *NodeEngine) queueScopeTransition(ctx context.Context, job *scopeTransit
 	return e.saveScopeTransition(ctx, next.Version, job)
 }
 
-func (e *NodeEngine) scopeTransitionEvents(ctx context.Context, old, next *model.ClusterConfig, prevRule, rule *rules.SyncRule, cols []string, row map[string]any, meta *conflict.RowMeta) []storage.BatchCaptureItem {
+func (e *NodeEngine) scopeTransitionEvents(ctx context.Context, old, next *model.ClusterConfig, prevRule, rule *rules.SyncRule, cols []string, row map[string]any, meta *conflict.RowMeta, codes map[string]string) []storage.BatchCaptureItem {
 	matchesPrevious := prevRule.MatchesRow(row)
 	oldOwner := meta.OwnerNodeID
 	if oldOwner == "" && matchesPrevious {
@@ -210,19 +224,7 @@ func (e *NodeEngine) scopeTransitionEvents(ctx context.Context, old, next *model
 	var newScope map[string]bool
 	newOwner := ""
 	if rule.MatchesRow(row) {
-		switch rule.EffectiveOwnerMode() {
-		case rules.OwnerModeAutoOrigin:
-			newOwner = meta.OwnerNodeID
-			if newOwner == "" {
-				newOwner = e.nodeID
-			}
-		case rules.OwnerModeLookup:
-			if key := rule.ExtractOwnerKey(row); key != "" && rule.OwnerLookup != nil {
-				newOwner = rule.ResolveOwnerCode(e.lookupOwnerCodeSingle(ctx, rule.OwnerLookup, key), next.Topology)
-			}
-		default:
-			newOwner = rule.ResolveOwnerNodeWithTopo(row, next.Topology)
-		}
+		newOwner = e.resolveRowOwnerWithTopology(ctx, next.Topology, rule, "", row, meta, false, codes)
 		newScope = rule.EffectiveTargetScope(next.Topology, newOwner, e.nodeID)
 	}
 	var added, removed []string

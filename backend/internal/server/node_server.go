@@ -21,9 +21,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/treesync/treesync/internal/cdc"
 	"github.com/treesync/treesync/internal/conflict"
 	"github.com/treesync/treesync/internal/engine"
-	"github.com/treesync/treesync/internal/hlc"
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/reconcile"
 	"github.com/treesync/treesync/internal/rules"
@@ -94,24 +94,33 @@ type NodeAgent struct {
 	haLeaderTracked bool
 	haLeaderActive  bool
 
-	// Per-peer serialization locks: eliminates head-of-line blocking across peers while keeping each peer's cursors ordered.
-	peerLocksMu      sync.Mutex
-	peerLocks        map[string]*sync.Mutex
 	lastPrunedCfgVer atomic.Int64
 
-	// Node-wide shared semaphore capping concurrent outbound peer sync goroutines across overlapping SyncOnce calls.
-	syncSemMu sync.RWMutex
-	syncSem   chan struct{}
+	// Background and explicit sync share one capacity limit and one active turn per peer.
+	peerSyncMu      sync.Mutex
+	activePeerSyncs map[string]struct{}
+	peerSyncWake    chan struct{}
+	nextPeerSync    int // owned by the background tick loop
 
 	// Per-target lock for whole-DB bootstrap/repair so concurrent clicks never race DDL/snapshots on the same node
-	wholeDBMu     sync.Mutex
-	wholeDBActive map[string]bool
-	repairJobs    [32]sync.Mutex
+	wholeDBMu             sync.Mutex
+	wholeDBActive         map[string]bool
+	repairJobs            [32]sync.Mutex
+	snapshots             onlineSnapshots
+	auditStreams          atomic.Int32
+	auditJobs             atomic.Int32
+	sidecarSample         atomic.Pointer[SidecarStatus]
+	sidecarSampling       atomic.Bool
+	sidecarLoggedPressure atomic.Bool
+	peerCapacityBlocked   sync.Map // peer ID -> most recent observed capacity response
 
 	// 1-second cached DB ping for /readyz probes
-	dbPingMu  sync.Mutex
-	dbPingAt  time.Time
-	dbPingErr error
+	dbPingMu            sync.Mutex
+	dbPingAt            time.Time
+	dbPingErr           error
+	binlogProbeMu       sync.Mutex
+	binlogProbe         binlogProbeResult
+	binlogProbeInFlight chan struct{}
 
 	// Per-peer circuit breaker with exponential backoff & failover detection
 	cb *PeerCircuitBreaker
@@ -136,8 +145,10 @@ type NodeAgent struct {
 	maxBodyBytesOverride atomic.Int64
 
 	// Active single-event oversized payload blocks (keyed by "<direction>:<peerID>") for diagnostics & recovery.
-	oversizedMu      sync.RWMutex
-	blockedOversized map[string]transport.OversizedEventError
+	oversizedMu               sync.RWMutex
+	blockedOversized          map[string]transport.OversizedEventError
+	adminRequestStore         storage.AdminRequestStore
+	adminWriteMaxSkewOverride atomic.Int64
 
 	// Background maintenance & observability counters
 	reconcileDriftTotal     atomic.Int64
@@ -165,18 +176,19 @@ func NewNodeAgent(eng *engine.NodeEngine, secret string, enforceFirewall bool, s
 	}
 	tuning := DefaultRuntimeTuning()
 	agent := &NodeAgent{
-		Engine:           eng,
-		Client:           transport.NewPeerClient(eng.NodeID(), secret, enforceFirewall),
-		secret:           secret,
-		interval:         syncInterval,
-		tuning:           tuning,
-		stopCh:           make(chan struct{}),
-		peerLocks:        make(map[string]*sync.Mutex),
-		syncSem:          make(chan struct{}, tuning.MaxConcurrency),
-		wholeDBActive:    make(map[string]bool),
-		reportedUnreach:  make(map[string][]string),
-		wsAckByPeer:      make(map[string]*peerWSAckState),
-		blockedOversized: make(map[string]transport.OversizedEventError),
+		Engine:            eng,
+		Client:            transport.NewPeerClient(eng.NodeID(), secret, enforceFirewall),
+		secret:            secret,
+		interval:          syncInterval,
+		tuning:            tuning,
+		stopCh:            make(chan struct{}),
+		activePeerSyncs:   make(map[string]struct{}),
+		wholeDBActive:     make(map[string]bool),
+		reportedUnreach:   make(map[string][]string),
+		wsAckByPeer:       make(map[string]*peerWSAckState),
+		blockedOversized:  make(map[string]transport.OversizedEventError),
+		adminRequestStore: storage.NewAdminRequestStore(eng.DB()),
+		snapshots:         onlineSnapshots{active: make(map[string]*onlineSnapshot), slots: make(chan struct{}, maxOnlineSnapshots)},
 		cb: NewPeerCircuitBreaker(
 			tuning.FailoverThreshold,
 			time.Duration(tuning.CircuitBaseBackoffMS)*time.Millisecond,
@@ -191,6 +203,9 @@ func NewNodeAgent(eng *engine.NodeEngine, secret string, enforceFirewall bool, s
 		ctx, leader := agent.LeaderWriteContext(ctx)
 		if !leader {
 			return nil, fmt.Errorf("node %s is warm standby (not active leader)", eng.NodeID())
+		}
+		if _, err := agent.captureReadiness(ctx); err != nil {
+			return nil, err
 		}
 		return eng.ApplyBatch(ctx, fromNodeID, events)
 	})
@@ -268,8 +283,14 @@ func (a *NodeAgent) authPolicy() ([]string, bool) {
 }
 
 func (a *NodeAgent) verifyInbound(w http.ResponseWriter, r *http.Request, body []byte) bool {
+	if _, already := verifiedBodyFromContext(r.Context()); already {
+		return true
+	}
 	secrets, verifyID := a.authPolicy()
-	if err := transport.VerifyRequestWithSecrets(r, secrets, body); err != nil {
+	if err := transport.VerifyRequestWithSecretsAndMaxSkew(r, secrets, body, a.maxSkewForRequest(r)); err != nil {
+		if transport.IsRequestExpiredError(err) {
+			w.Header().Set("X-TreeSync-Error", "REQUEST_EXPIRED")
+		}
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return false
 	}
@@ -306,6 +327,7 @@ func (a *NodeAgent) authorizePrivilegedRequest(w http.ResponseWriter, r *http.Re
 		peer := r.URL.Query().Get("peer_id")
 		return a.authorizeInbound(w, r, peer, true)
 	case "/api/v1/sync/schema/apply", "/api/v1/sync/schema/discover", "/api/v1/sync/snapshot/bootstrap",
+		"/api/v1/sync/snapshot/apply", transport.OnlineSnapshotApplyPath, "/api/v1/sync/config/apply", "/api/v1/sync/table/rows",
 		"/api/v1/sync/gaps/resolve", "/api/v1/sync/conflicts/resolve", "/api/v1/sync/dlq/retry",
 		"/api/v1/sync/dlq/dismiss", "/api/v1/sync/trigger", "/api/v1/sync/ownership/assign":
 		return a.authorizeInbound(w, r, "", true)
@@ -340,11 +362,9 @@ func (a *NodeAgent) SetTuning(t RuntimeTuning) {
 		time.Duration(t.CircuitBaseBackoffMS)*time.Millisecond,
 		time.Duration(t.CircuitMaxBackoffMS)*time.Millisecond,
 	)
-	a.syncSemMu.Lock()
-	if a.syncSem == nil || cap(a.syncSem) != t.MaxConcurrency {
-		a.syncSem = make(chan struct{}, t.MaxConcurrency)
-	}
-	a.syncSemMu.Unlock()
+	a.peerSyncMu.Lock()
+	a.wakePeerSyncWaiters()
+	a.peerSyncMu.Unlock()
 	a.maxBodyBytesOverride.Store(0)
 	a.Client.SetMaxBodyBytes(int64(t.MaxHTTPBodyMB) * 1024 * 1024)
 	if a.Engine != nil {
@@ -359,7 +379,7 @@ func (a *NodeAgent) SetTuning(t RuntimeTuning) {
 		if t.EnableLeaderLease {
 			ttl := time.Duration(t.LeaseTTLSec) * time.Second
 			if a.lease == nil {
-				a.lease = NewLeaseGuard(a.effectiveLeaseDBLocked(), a.Engine.NodeID(), "", ttl)
+				a.lease = a.newLeaseGuardLocked("", ttl)
 			} else if a.lease.TTL() != ttl {
 				// Update TTL in place so active leadership & fencing term stay intact without a 503 flap!
 				a.lease.SetTTL(ttl)
@@ -387,6 +407,13 @@ func (a *NodeAgent) effectiveLeaseDBLocked() storage.DBAdapter {
 	return nil
 }
 
+func (a *NodeAgent) newLeaseGuardLocked(holderID string, ttl time.Duration) *LeaseGuard {
+	guard := NewLeaseGuard(a.effectiveLeaseDBLocked(), a.Engine.NodeID(), holderID, ttl)
+	guard.business = a.Engine.DB()
+	guard.source = a.Engine.MySQLHASource()
+	return guard
+}
+
 // SetLeaseDB attaches a dedicated small DB connection pool (e.g., 2 conns) for HA leader lease
 // heartbeats and /readyz liveness probes so business-pool saturation can never cause false split-brain failovers.
 func (a *NodeAgent) SetLeaseDB(db storage.DBAdapter) {
@@ -401,7 +428,7 @@ func (a *NodeAgent) SetLeaseDB(db storage.DBAdapter) {
 // EnableActiveStandbyLease explicitly enables DB-backed Active-Standby HA with custom holderID and TTL.
 func (a *NodeAgent) EnableActiveStandbyLease(holderID string, ttl time.Duration) *LeaseGuard {
 	a.leaseMu.Lock()
-	guard := NewLeaseGuard(a.effectiveLeaseDBLocked(), a.Engine.NodeID(), holderID, ttl)
+	guard := a.newLeaseGuardLocked(holderID, ttl)
 	a.lease = guard
 	a.leaseMu.Unlock()
 	return guard
@@ -429,15 +456,20 @@ func (a *NodeAgent) LeaderWriteContext(ctx context.Context) (context.Context, bo
 	if g == nil {
 		return ctx, true
 	}
-	term := g.FencingTerm()
-	if !g.IsLeader() || term <= 0 {
+	grant := g.activeGrant()
+	if grant == nil || grant.term <= 0 {
 		return ctx, false
 	}
+	ctx = storage.WithMySQLBinlogSource(ctx, grant.source)
 	var nowMillis int64
 	if g.nowFn != nil {
 		nowMillis = g.nowFn().UnixMilli()
 	}
-	return storage.WithLeaderFence(ctx, g.key, g.holderID, term, nowMillis, g.db), true
+	ctx = storage.WithLeaderFence(ctx, g.key, g.holderID, grant.term, nowMillis, grant.db)
+	if err := a.Engine.EnsureLeaderClock(ctx, grant.term); err != nil || g.activeGrant() != grant || a.LeaseGuard() != g {
+		return ctx, false
+	}
+	return ctx, true
 }
 
 // Tuning returns a copy of the active runtime tuning parameters.
@@ -659,13 +691,6 @@ func (a *NodeAgent) pruneStalePeersIfNeeded(cfgVer int64, topo *topology.Topolog
 		active[id] = true
 	}
 	a.cb.PrunePeers(active)
-	a.peerLocksMu.Lock()
-	for id := range a.peerLocks {
-		if !active[id] {
-			delete(a.peerLocks, id)
-		}
-	}
-	a.peerLocksMu.Unlock()
 	a.reportedUnreachMu.Lock()
 	for id := range a.reportedUnreach {
 		if !active[id] {
@@ -674,27 +699,6 @@ func (a *NodeAgent) pruneStalePeersIfNeeded(cfgVer int64, topo *topology.Topolog
 	}
 	a.reportedUnreachMu.Unlock()
 	a.lastPrunedCfgVer.Store(cfgVer)
-}
-
-func (a *NodeAgent) getSyncSem() chan struct{} {
-	a.syncSemMu.RLock()
-	sem := a.syncSem
-	a.syncSemMu.RUnlock()
-	if sem == nil {
-		return make(chan struct{}, 16)
-	}
-	return sem
-}
-
-func (a *NodeAgent) peerLock(peerID string) *sync.Mutex {
-	a.peerLocksMu.Lock()
-	defer a.peerLocksMu.Unlock()
-	mu, ok := a.peerLocks[peerID]
-	if !ok {
-		mu = &sync.Mutex{}
-		a.peerLocks[peerID] = mu
-	}
-	return mu
 }
 
 // ListenAndServe starts the Data Plane HTTP/WS server on listenAddr (use "127.0.0.1:0" for ephemeral port).
@@ -747,6 +751,7 @@ func (a *NodeAgent) Endpoint() string { return a.addr }
 func (a *NodeAgent) SetOnline(online bool) {
 	a.online.Store(online)
 	if !online {
+		a.cancelOnlineSnapshots()
 		a.Tunnel.Close()
 	}
 }
@@ -773,6 +778,11 @@ func (a *NodeAgent) resetLeaderContext(parent context.Context, isLeader bool) {
 		gainedLeadership bool
 	)
 	hasLease := a.LeaseGuard() != nil
+	if hasLease && isLeader {
+		clockCtx, cancel := context.WithTimeout(parent, 3*time.Second)
+		_, isLeader = a.LeaderWriteContext(clockCtx)
+		cancel()
+	}
 
 	a.leaderMu.Lock()
 	if !isLeader {
@@ -791,6 +801,7 @@ func (a *NodeAgent) resetLeaderContext(parent context.Context, isLeader bool) {
 		}
 		a.leaderMu.Unlock()
 		if lostLeadership {
+			a.cancelOnlineSnapshots()
 			if a.Tunnel != nil {
 				a.Tunnel.Close()
 			}
@@ -913,13 +924,20 @@ func (a *NodeAgent) StartBackgroundLoop(ctx context.Context) {
 					case <-ticker.C:
 						if a.online.Load() {
 							runCtx := a.getLeaderContext(loopCtx)
-							if err := a.SyncOnce(runCtx); err != nil && runCtx.Err() == nil && time.Since(lastErrLog) >= 15*time.Second {
+							if err := a.syncOnce(runCtx, true); err != nil && runCtx.Err() == nil && time.Since(lastErrLog) >= 15*time.Second {
 								log.Printf("[TreeSync SyncLoop] node=%s cycle error: %v", a.Engine.NodeID(), err)
 								lastErrLog = time.Now()
 							}
 						}
 					}
 				}
+			})
+		}
+
+		if a.tryEnterInFlight() {
+			safeGo("sidecar-monitor", func() {
+				defer a.inFlight.Done()
+				a.runSidecarMonitor(loopCtx)
 			})
 		}
 
@@ -992,7 +1010,7 @@ func (a *NodeAgent) StartBackgroundLoop(ctx context.Context) {
 					case <-ticker.C:
 						if a.online.Load() && a.IsLeader() {
 							runCtx := a.getLeaderContext(loopCtx)
-							if a.Engine.HasSchemaWatchRules() {
+							if a.Engine.NeedsLocalSchemaWatch() {
 								if _, err := a.Engine.DiscoverAndSyncLocalSchema(runCtx); err != nil && runCtx.Err() == nil && time.Since(lastErrLog) >= 30*time.Second {
 									log.Printf("[TreeSync SchemaWatch] node=%s error: %v", a.Engine.NodeID(), err)
 									lastErrLog = time.Now()
@@ -1026,7 +1044,30 @@ func (a *NodeAgent) RunSidecarGC(ctx context.Context) (storage.SidecarPruneRepor
 		ChunkSize:          t.GCChunkSize,
 		ReclaimSpace:       true,
 	}
+	if cfg.OutboxMaxRetention > 0 {
+		checkStarted := time.Now()
+		_, pressure, probeErr := a.probeSidecarCapacity(ctx, t)
+		if pressure || probeErr != nil {
+			cfg.OutboxMaxRetention = 0
+		} else {
+			cfg.AllowForceOutboxPrune = func() bool {
+				sample := a.sidecarSample.Load()
+				probeOK := sample == nil || sample.SampledAt.Before(checkStarted) ||
+					(sample.CapacityProbeOK && !sample.CapacityPressure)
+				return probeOK && a.capacityBlockedNeighbors() == 0
+			}
+		}
+	}
+	a.snapshots.gcGate.Lock()
+	a.snapshots.mu.Lock()
+	openSnapshots := len(a.snapshots.active) > 0
+	a.snapshots.mu.Unlock()
+	if openSnapshots {
+		cfg.OutboxRetention = 0
+		cfg.OutboxMaxRetention = 0
+	}
 	rep, err := a.Engine.PruneSidecarSafe(ctx, cfg)
+	a.snapshots.gcGate.Unlock()
 	if err == nil {
 		if rep.OutboxDeleted > 0 {
 			a.gcOutboxPrunedTotal.Add(rep.OutboxDeleted)
@@ -1044,9 +1085,17 @@ func (a *NodeAgent) RunSidecarGC(ctx context.Context) (storage.SidecarPruneRepor
 			a.gcTombstonesPrunedTotal.Add(rep.TombstonesDeleted)
 		}
 		a.gcLastOutboxBacklog.Store(rep.OutboxBacklogRows)
-		if rep.OutboxBacklogRows > 50000 {
-			log.Printf("[TreeSync GC] node=%s warning: _sync_outbox backlog=%d rows (a peer may be offline or decommissioned; check peer checkpoints or outbox_max_retention_days)", a.Engine.NodeID(), rep.OutboxBacklogRows)
+	}
+	if a.adminRequestStore != nil {
+		if pruneErr := a.adminRequestStore.PruneExpired(ctx); pruneErr != nil {
+			err = errors.Join(err, fmt.Errorf("prune expired management receipts: %w", pruneErr))
 		}
+	}
+	if pruneErr := a.pruneRepairReceipts(ctx); pruneErr != nil {
+		err = errors.Join(err, fmt.Errorf("prune expired repair receipts: %w", pruneErr))
+	}
+	if tempErr := a.reclaimRepairTemp(ctx); tempErr != nil {
+		err = errors.Join(err, fmt.Errorf("reclaim abandoned repair workspaces: %w", tempErr))
 	}
 	return rep, err
 }
@@ -1074,14 +1123,14 @@ func (a *NodeAgent) RunAutoReconcilePass(ctx context.Context) (driftsFound int, 
 			if !rule.Enabled {
 				continue
 			}
-			rep, err := a.CompareWithTarget(ctx, rule.TableName, desc)
+			rep, err := a.CompareNodesWithDetails(ctx, rule.TableName, cfg.Topology.Nodes[a.Engine.NodeID()], desc, nil)
 			if err != nil || rep == nil || rep.Consistent {
 				continue
 			}
 			driftsFound++
 			a.reconcileDriftTotal.Add(1)
 			log.Printf("[TreeSync Watchdog] Merkle drift detected on %s.%s (missing=%d extra=%d mismatch=%d)",
-				desc.ID, rule.TableName, len(rep.MissingOnTarget), len(rep.ExtraOnTarget), len(rep.MismatchedRows))
+				desc.ID, rule.TableName, rep.DifferenceCounts.Missing, rep.DifferenceCounts.Extra, rep.DifferenceCounts.Mismatch)
 			if t.AutoReconcileRepair {
 				// Use safe non-destructive MERGE_KEEP_SOURCE in automatic background watchdog so in-flight
 				// child inserts that haven't yet arrived upstream are NEVER accidentally deleted!
@@ -1109,6 +1158,7 @@ func (a *NodeAgent) Stop() {
 		a.shuttingDown.Store(true)
 		close(a.stopCh)
 		a.inFlightMu.Unlock()
+		a.cancelOnlineSnapshots()
 
 		// 2. Stop accepting new inbound Data Plane HTTP requests & drain active HTTP handlers.
 		if a.srv != nil {
@@ -1168,9 +1218,12 @@ func (a *NodeAgent) Stop() {
 	})
 }
 
-// SyncOnce executes a full capture + bounded-parallel asymmetric-network-compliant pull/push/failover sync cycle.
-// Each peer runs under its own lock & circuit breaker so a single slow or offline node never blocks healthy peers!
+// SyncOnce captures local changes and waits for the regular peer turns it schedules.
 func (a *NodeAgent) SyncOnce(ctx context.Context) error {
+	return a.syncOnce(ctx, false)
+}
+
+func (a *NodeAgent) syncOnce(ctx context.Context, background bool) error {
 	if !a.online.Load() || a.shuttingDown.Load() {
 		return nil
 	}
@@ -1201,13 +1254,16 @@ func (a *NodeAgent) SyncOnce(ctx context.Context) error {
 	if !leader {
 		return storage.ErrLeaseFenced
 	}
+	if _, err := a.captureReadiness(ctx); err != nil {
+		return err
+	}
 	t := a.Tuning()
 	if a.Engine.HasPendingCaptureTables() {
 		if _, healErr := a.Engine.HealPendingCaptureTablesIfDue(ctx, 5*time.Second); healErr != nil && ctx.Err() == nil {
 			log.Printf("[TreeSync CDC] node=%s pending trigger self-heal error (will retry): %v", a.Engine.NodeID(), healErr)
 		}
 	}
-	if _, err := a.Engine.DrainLocalChanges(ctx, t.BatchSize, t.MaxBatchesPerCycle); err != nil {
+	if _, err := a.Engine.DrainLocalChanges(ctx, t.BatchSize, t.MaxBatchesPerCycle); err != nil && !errors.Is(err, engine.ErrLocalCaptureBacklog) {
 		return err
 	}
 	cfg := a.Engine.Config()
@@ -1221,177 +1277,22 @@ func (a *NodeAgent) SyncOnce(ctx context.Context) error {
 	}
 
 	a.pruneStalePeersIfNeeded(cfg.Version, topo)
-	sem := a.getSyncSem()
-
-	// 1. Parent -> Direct Children (Bounded Parallel Fan-Out: zero head-of-line blocking!)
-	var childWG sync.WaitGroup
-childLoop:
-	for _, ch := range topo.ChildrenOf(me.ID) {
-		child := ch
-		if !child.Online {
-			a.cb.MarkForcedOffline(child.ID, true)
-			continue
-		}
-		// Clear forced-offline flag once topology marks child online again (enables instant recovery)
-		if a.cb.IsForcedOffline(child.ID) {
-			a.cb.MarkForcedOffline(child.ID, false)
-		}
-		wasOffline := a.cb.IsOffline(child.ID)
-		if !a.cb.Allow(child.ID) {
-			continue
-		}
-		if wasOffline {
-			// Non-blocking HALF_OPEN recovery probe: never let a dead child's recovery dial
-			// stall Step 2 Direct Failover Bypass to its healthy descendant stations!
-			a.inFlight.Add(1)
-			safeGo("half-open-probe-"+child.ID, func() {
-				defer a.inFlight.Done()
-				probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				defer cancel()
-				_, probeErr := a.Client.Health(probeCtx, topo, child, me)
-				a.recordPeerProbe(child.ID, probeErr)
-			})
-			continue
-		}
-		if ctx.Err() != nil {
-			break childLoop
-		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			break childLoop
-		}
-		if ctx.Err() != nil {
-			<-sem
-			break childLoop
-		}
-		childWG.Add(1)
-		safeGo("sync-child-"+child.ID, func() {
-			defer childWG.Done()
-			defer func() { <-sem }()
-			var syncErr error
-			switch child.TransportMode {
-			case topology.TransportReverseWSTunnel:
-				// Run cursor-based pull/push drain first so an unreachable/firewalled child fails fast
-				// without stacking an extra WS HandshakeTimeout on top of TCP dial timeout.
-				syncErr = a.syncWithPeer(ctx, topo, child, me)
-				if syncErr == nil {
-					// Parent dials Reverse WS Tunnel to child for sub-second duplex streaming
-					_ = a.Tunnel.DialChild(ctx, child.ID, child.Endpoint)
-				}
-			case topology.TransportParentPullPush, topology.TransportDirectPushPull, "":
-				syncErr = a.syncWithPeer(ctx, topo, child, me)
-			case topology.TransportSSHBastion:
-				// Child dials parent via SSH bastion; parent probes child health to detect BOTH:
-				// (1) child crash -> activates direct failover bypass to grandchildren, AND
-				// (2) SSH bastion outage -> child is alive but reports me.ID in UnreachablePeers ->
-				//     parent automatically falls back to direct top-down sync until bastion recovers!
-				var st *model.NodeRuntimeStats
-				st, syncErr = a.Client.Health(ctx, topo, child, me)
-				if syncErr == nil && st != nil {
-					a.setChildUnreachablePeers(child.ID, st.UnreachablePeers)
-					if containsPeerID(st.UnreachablePeers, me.ID) {
-						log.Printf("[TreeSync Failover] %s reports parent %s unreachable via SSH bastion; auto-falling back to direct parent pull/push", child.ID, me.ID)
-						a.bastionFallbackTotal.Add(1)
-						syncErr = a.syncWithPeer(ctx, topo, child, me)
-					}
-				}
-			default:
-				// Custom registered TransportMode plugins (via transport.RegisterDialer)
-				syncErr = a.syncWithPeer(ctx, topo, child, me)
-			}
-			a.recordPeerProbe(child.ID, syncErr)
-		})
+	children := a.childSyncJobs(topo, me)
+	if !background {
+		a.runPeerSyncJobs(ctx, cfg, children)
 	}
-	childWG.Wait()
-
-	// 2a. Non-blocking HALF_OPEN recovery probes for offline non-direct descendants (e.g. L2 station
-	// that crashed simultaneously with L1 branch). Guarantees L2 auto-rejoins immediately if it recovers before L1!
-	for _, openID := range a.cb.OpenPeers() {
-		desc, exists := topo.Get(openID)
-		if !exists || !desc.Online || desc.ParentID == me.ID || !topo.IsAncestor(me.ID, desc.ID) {
-			continue
+	probes, bypass := a.failoverSyncJobs(topo, me)
+	parents := parentSyncJobs(topo, me)
+	if background {
+		a.schedulePeerSyncJobs(ctx, cfg, append(append(append(children, probes...), bypass...), parents...))
+	} else {
+		// Recovery probes can finish after the explicit round, as they do in the background.
+		for _, probe := range probes {
+			a.startPeerSyncJob(ctx, cfg, probe, false)
 		}
-		if !a.cb.Allow(desc.ID) {
-			continue
-		}
-		a.inFlight.Add(1)
-		dCopy := desc
-		safeGo("half-open-desc-"+dCopy.ID, func() {
-			defer a.inFlight.Done()
-			probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			_, probeErr := a.Client.Health(probeCtx, topo, dCopy, me)
-			a.recordPeerProbe(dCopy.ID, probeErr)
-		})
+		a.runPeerSyncJobs(ctx, cfg, bypass)
+		a.runPeerSyncJobs(ctx, cfg, parents)
 	}
-
-	// 2b. Direct Failover Bypass + Partial-Partition Per-Edge Bypass (Bounded Parallel Fan-Out!)
-	effectiveTopo := a.effectiveTopology(topo)
-	bypassTargets := effectiveTopo.FailoverBypassTargets(me.ID)
-	bypassSeen := make(map[string]bool, len(bypassTargets))
-	for _, b := range bypassTargets {
-		bypassSeen[b.ID] = true
-	}
-	for _, edgeTgt := range a.collectPartialPartitionBypassTargets(topo, effectiveTopo, me) {
-		if !bypassSeen[edgeTgt.ID] {
-			bypassSeen[edgeTgt.ID] = true
-			bypassTargets = append(bypassTargets, edgeTgt)
-		}
-	}
-	bypassIDs := make([]string, 0, len(bypassTargets))
-	for _, b := range bypassTargets {
-		bypassIDs = append(bypassIDs, b.ID)
-	}
-	a.Engine.SetActiveBypassTargets(bypassIDs)
-
-	var bypassWG sync.WaitGroup
-bypassLoop:
-	for _, tgt := range bypassTargets {
-		target := tgt
-		if !a.cb.Allow(target.ID) {
-			continue
-		}
-		if ctx.Err() != nil {
-			break bypassLoop
-		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			break bypassLoop
-		}
-		if ctx.Err() != nil {
-			<-sem
-			break bypassLoop
-		}
-		bypassWG.Add(1)
-		safeGo("sync-bypass-"+target.ID, func() {
-			defer bypassWG.Done()
-			defer func() { <-sem }()
-			err := a.syncWithPeer(ctx, effectiveTopo, target, me)
-			a.recordPeerProbe(target.ID, err)
-		})
-	}
-	bypassWG.Wait()
-	a.Engine.SetFailoverState(len(bypassTargets) > 0, "")
-
-	// 3. Child -> Direct Parent (ONLY when allowed by TransportMode & firewall!
-	//    Check cb.Allow INSIDE allowed branches so non-dialing modes never consume parent's HALF_OPEN gate.)
-	if parent := topo.ParentOf(me.ID); parent != nil && parent.Online {
-		switch me.TransportMode {
-		case topology.TransportDirectPushPull:
-			if a.cb.Allow(parent.ID) {
-				err := a.syncWithPeer(ctx, topo, parent, me)
-				a.recordPeerProbe(parent.ID, err)
-			}
-		case topology.TransportSSHBastion:
-			if me.Bastion.Enabled && a.cb.Allow(parent.ID) {
-				err := a.syncWithPeer(ctx, topo, parent, me)
-				a.recordPeerProbe(parent.ID, err)
-			}
-		}
-	}
-
 	return nil
 }
 
@@ -1400,6 +1301,18 @@ bypassLoop:
 func (a *NodeAgent) RecordPeerProbe(peerID string, err error) {
 	if err == nil {
 		a.cb.RecordSuccess(peerID)
+		return
+	}
+	var peerErr *transport.PeerHTTPError
+	var captureErr *cdc.CaptureUnavailableError
+	if errors.As(err, &peerErr) && peerErr.ErrorCode == transport.SidecarCapacityCode {
+		a.peerCapacityBlocked.Store(peerID, peerErr)
+		a.cb.ReleaseHalfOpen(peerID)
+		return
+	}
+	if errors.Is(err, engine.ErrLocalCaptureBacklog) || errors.As(err, &captureErr) || transport.IsCaptureUnavailableResponse(err) ||
+		(peerErr != nil && (peerErr.ErrorCode == transport.LocalCaptureBacklogCode || peerErr.ErrorCode == model.GapKindOutboxReplay)) {
+		a.cb.ReleaseHalfOpen(peerID)
 		return
 	}
 	// Never trip a remote peer's circuit breaker due to our OWN local DB lock/disk error!
@@ -1491,13 +1404,8 @@ func (a *NodeAgent) collectPartialPartitionBypassTargets(topo, effectiveTopo *to
 	return out
 }
 
-// syncWithPeer executes a FULL-DUPLEX PARALLEL adaptive drain loop (concurrent Pull + Push goroutines,
-// up to MaxBatchesPerCycle batches of BatchSize each) under a per-peer lock, propagating all errors to guarantee zero data loss.
-func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, peer, local *topology.Node) error {
-	mu := a.peerLock(peer.ID)
-	mu.Lock()
-	defer mu.Unlock()
-
+// syncWithPeer drains a peer in both directions while the caller holds its scheduled turn.
+func (a *NodeAgent) syncWithPeer(ctx context.Context, cfg *model.ClusterConfig, topo *topology.Topology, peer, local *topology.Node) error {
 	t := a.Tuning()
 	batchSize := t.BatchSize
 	maxBatches := t.MaxBatchesPerCycle
@@ -1525,7 +1433,7 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 			if !dirtyEmptyPull {
 				return
 			}
-			if err := a.Engine.DB().SetCheckpoint(ctx, peer.ID, "pull", pullCursor); err != nil && pullErr == nil {
+			if err := a.Engine.SetSyncCheckpoint(ctx, peer.ID, "pull", pullCursor); err != nil && pullErr == nil {
 				pullErr = &localDBError{err: err}
 			}
 			dirtyEmptyPull = false
@@ -1543,12 +1451,12 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 		}
 		shrinkRetries := 0
 		for batch := 0; batch < maxPullLoops; batch++ {
-			if ctx.Err() != nil {
-				pullErr = ctx.Err()
+			if err := a.peerSyncContextErr(ctx, cfg); err != nil {
+				pullErr = err
 				break
 			}
 			prevPullCursor := pullCursor
-			pullResp, err := a.Client.PullWithMaxBytes(ctx, topo, peer, local, pullCursor, curPullLimit, pullMaxBytes)
+			pullResp, err := a.pullWithReplayCheck(ctx, topo, peer, local, pullCursor, curPullLimit, pullMaxBytes)
 			if err != nil {
 				if ovErr, ok := transport.IsOversizedEventError(err); ok {
 					ovCopy := *ovErr
@@ -1606,7 +1514,7 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 				} else if prevEpoch != pullResp.NodeEpoch {
 					log.Printf("[TreeSync] Peer %q node_epoch changed (%s -> %s); resetting pull checkpoint from %d to 0",
 						peer.ID, prevEpoch, pullResp.NodeEpoch, pullCursor)
-					if err := a.Engine.DB().SetCheckpoint(ctx, peer.ID, "pull", 0); err != nil {
+					if err := a.Engine.SetSyncCheckpoint(ctx, peer.ID, "pull", 0); err != nil {
 						pullErr = &localDBError{err: err}
 						break
 					}
@@ -1632,7 +1540,7 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 					}
 					break
 				}
-				if err := a.Engine.DB().SetCheckpoint(ctx, peer.ID, "pull", pullResp.LastSeqID); err != nil {
+				if err := a.Engine.SetSyncCheckpoint(ctx, peer.ID, "pull", pullResp.LastSeqID); err != nil {
 					pullErr = &localDBError{err: err}
 					break
 				}
@@ -1666,7 +1574,7 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 			if !dirtyEmptyPush {
 				return
 			}
-			if err := a.Engine.DB().SetCheckpoint(ctx, peer.ID, "push", pushCursor); err != nil && pushErr == nil {
+			if err := a.Engine.SetSyncCheckpoint(ctx, peer.ID, "push", pushCursor); err != nil && pushErr == nil {
 				pushErr = &localDBError{err: err}
 			}
 			dirtyEmptyPush = false
@@ -1678,12 +1586,12 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 			pushBudget = cm
 		}
 		for batch := 0; batch < maxBatches; batch++ {
-			if ctx.Err() != nil {
-				pushErr = ctx.Err()
+			if err := a.peerSyncContextErr(ctx, cfg); err != nil {
+				pushErr = err
 				break
 			}
 			prevCursor := pushCursor
-			outResp, err := a.Engine.PullForPeer(ctx, peer.ID, pushCursor, batchSize)
+			outResp, err := a.Engine.ReadPushBatch(ctx, peer.ID, pushCursor, batchSize)
 			if err != nil {
 				pushErr = &localDBError{err: err}
 				break
@@ -1706,8 +1614,8 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 				idx := 0
 				chunkMaxCount := len(toPush)
 				for idx < len(toPush) {
-					if ctx.Err() != nil {
-						pushErr = ctx.Err()
+					if err := a.peerSyncContextErr(ctx, cfg); err != nil {
+						pushErr = err
 						break
 					}
 					chunk, chunkBytes, ovErr, packErr := transport.PackPushRequestPrefix(fromID, toPush[idx:], chunkMaxCount, pushBudget)
@@ -1724,16 +1632,21 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 						pushErr = &ovCopy
 						break
 					}
+					blocked, wasBlocked := a.peerCapacityBlocked.Load(peer.ID)
 					_, pErr := a.Client.Push(ctx, topo, peer, local, chunk)
 					if transport.IsConfigStaleError(pErr) && topo != nil && local != nil && topo.IsAncestor(local.ID, peer.ID) {
 						// Auto-heal: descendant rejected batch because its active config lags behind event ConfigVersion.
 						// Propagate latest ClusterConfig down and retry this batch once without advancing push cursor!
-						if curCfg := a.Engine.Config(); curCfg != nil {
-							if cfgErr := a.Client.PushConfig(ctx, topo, peer, local, curCfg); cfgErr == nil {
+						if err := a.peerSyncContextErr(ctx, cfg); err != nil {
+							pushErr = err
+							break
+						}
+						if cfgErr := a.Client.PushConfig(ctx, topo, peer, local, cfg); cfgErr == nil {
+							if pErr = a.peerSyncContextErr(ctx, cfg); pErr == nil {
 								_, pErr = a.Client.Push(ctx, topo, peer, local, chunk)
-							} else {
-								log.Printf("[TreeSync] auto-push config v%d to stale peer %s failed: %v", curCfg.Version, peer.ID, cfgErr)
 							}
+						} else {
+							log.Printf("[TreeSync] auto-push config v%d to stale peer %s failed: %v", cfg.Version, peer.ID, cfgErr)
 						}
 					}
 					if pErr != nil && transport.IsPayloadTooLargeError(pErr) {
@@ -1775,9 +1688,12 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 					if idx == len(toPush) && outResp.LastSeqID > confirmedSeq {
 						confirmedSeq = outResp.LastSeqID
 					}
-					if err := a.Engine.DB().SetCheckpoint(ctx, peer.ID, "push", confirmedSeq); err != nil {
+					if err := a.Engine.SetSyncCheckpoint(ctx, peer.ID, "push", confirmedSeq); err != nil {
 						pushErr = &localDBError{err: err}
 						break
+					}
+					if wasBlocked && outResp.MaxOutboxSeq > 0 && confirmedSeq >= outResp.MaxOutboxSeq {
+						a.peerCapacityBlocked.CompareAndDelete(peer.ID, blocked)
 					}
 					pushCursor = confirmedSeq
 					dirtyEmptyPush = false
@@ -1800,7 +1716,7 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, topo *topology.Topology, p
 
 	wg.Wait()
 	// Resume real-time WS push ONLY when HTTP push drain truly reached tail (!HasMore) without error or cancellation.
-	if pushCaughtUp && pushErr == nil && ctx.Err() == nil && a.Tunnel != nil {
+	if pushCaughtUp && pushErr == nil && a.peerSyncContextErr(ctx, cfg) == nil && a.Tunnel != nil {
 		a.Tunnel.ResumePushIfCaughtUp(peer.ID, finalPushCursor)
 	}
 	if pullErr != nil {
@@ -1898,86 +1814,6 @@ func (a *NodeAgent) PropagateConfigDownWithReceipts(ctx context.Context, cfg *mo
 	return errs, receipts
 }
 
-// PushSnapshotToTarget pushes scoped snapshot pages top-down from this node (e.g. Group) to targetNode.
-// Because the ancestor initiates the connection, this works cleanly even when targetNode cannot dial back to Group!
-func (a *NodeAgent) PushSnapshotToTarget(ctx context.Context, tableName string, targetNode *topology.Node) (int, error) {
-	cfg := a.Engine.Config()
-	if cfg == nil || cfg.Topology == nil {
-		return 0, fmt.Errorf("missing config")
-	}
-	rule, ok := a.Engine.GetRule(tableName)
-	if !ok {
-		return 0, fmt.Errorf("no sync rule for table %q", tableName)
-	}
-	me, ok := cfg.Topology.Get(a.Engine.NodeID())
-	if !ok {
-		return 0, fmt.Errorf("unknown local node")
-	}
-	total := 0
-	afterPK := ""
-	snapHLC := a.Engine.Clock().Now()
-	ownerResolver := a.Engine.MakeBatchOwnerResolver(rule)
-	for {
-		page, err := reconcile.FetchScopedSnapshotPageWithResolver(ctx, a.Engine.DB(), cfg.Topology, rule, targetNode.ID, afterPK, 200, ownerResolver)
-		if err != nil {
-			return total, err
-		}
-		page.SnapshotHLC = snapHLC
-		if len(page.Rows) > 0 {
-			n, err := a.Client.PushSnapshotPage(ctx, cfg.Topology, targetNode, me, transport.ApplySnapshotPageRequest{
-				OriginNodeID: me.ID,
-				OriginLevel:  me.Level,
-				Page:         page,
-			})
-			if err != nil {
-				return total, err
-			}
-			total += n
-		}
-		if !page.HasMore || page.NextPK == "" || page.NextPK == afterPK {
-			break
-		}
-		afterPK = page.NextPK
-	}
-	return total, nil
-}
-
-// BootstrapTableSnapshot pulls a full scoped snapshot of tableName from sourceNode into this node.
-func (a *NodeAgent) BootstrapTableSnapshot(ctx context.Context, tableName string, sourceNode *topology.Node) (int, error) {
-	cfg := a.Engine.Config()
-	if cfg == nil || cfg.Topology == nil {
-		return 0, fmt.Errorf("missing config")
-	}
-	me, ok := cfg.Topology.Get(a.Engine.NodeID())
-	if !ok {
-		return 0, fmt.Errorf("unknown local node")
-	}
-	total := 0
-	afterPK := ""
-	pinnedHLC := ""
-	for {
-		page, err := a.Client.FetchSnapshotPageWithHLC(ctx, cfg.Topology, sourceNode, me, tableName, me.ID, afterPK, 200, pinnedHLC)
-		if err != nil {
-			return total, err
-		}
-		if pinnedHLC == "" && !page.SnapshotHLC.IsZero() {
-			pinnedHLC = page.SnapshotHLC.String()
-		}
-		if len(page.Rows) > 0 {
-			n, err := a.Engine.ApplySnapshotPage(ctx, page, sourceNode.ID, sourceNode.Level)
-			if err != nil {
-				return total, err
-			}
-			total += n
-		}
-		if !page.HasMore || page.NextPK == "" || page.NextPK == afterPK {
-			break
-		}
-		afterPK = page.NextPK
-	}
-	return total, nil
-}
-
 // sharedAuditScopeNodeID selects the shared visibility scope between sourceNode and targetNode.
 // Comparing an ancestor (e.g. Group HQ L0) with a descendant (e.g. Station L2) in EITHER direction
 // must always scope to the deeper node (Station L2) so unrelated sibling stations' rows on Group HQ
@@ -2017,7 +1853,7 @@ func (a *NodeAgent) fetchBucketsForNodeFiltered(
 		buckets, rows, err := reconcile.ComputeScopedBucketsForNodeVersioned(ctx, a.Engine.DB(), cfg.Topology, rule, a.Engine.NodeID(), scopeNodeID, includeRowHashes, filter, a.Engine.MakeBatchOwnerResolver(rule), hashVersion, consistent)
 		return buckets, rows, hashVersion, err
 	}
-	resp, err := a.Client.FetchAuditBuckets(ctx, cfg.Topology, node, me, transport.AuditBucketsRequest{
+	resp, err := a.fetchRemoteAuditBuckets(ctx, cfg.Topology, node, me, transport.AuditBucketsRequest{
 		TableName:          rule.TableName,
 		ScopeNodeID:        scopeNodeID,
 		IncludeRowHashes:   includeRowHashes,
@@ -2036,6 +1872,40 @@ func (a *NodeAgent) fetchBucketsForNodeFiltered(
 		effVer = reconcile.HashVersion1
 	}
 	return resp.Buckets, resp.Rows, effVer, nil
+}
+
+func (a *NodeAgent) fetchRemoteAuditBuckets(ctx context.Context, topo *topology.Topology, target, local *topology.Node, req transport.AuditBucketsRequest) (*transport.AuditBucketsResponse, error) {
+	resp, err := a.Client.FetchAuditBuckets(ctx, topo, target, local, req)
+	if !transport.IsPayloadTooLargeError(err) || !req.IncludeRowHashes || req.ConsistentSnapshot {
+		// Recovery verification requires one database view for all requested buckets.
+		return resp, err
+	}
+	if len(req.BucketIDs) < 2 {
+		return nil, fmt.Errorf("audit bucket group %v exceeds the response limit: %w", req.BucketIDs, err)
+	}
+	mid := len(req.BucketIDs) / 2
+	merged := &transport.AuditBucketsResponse{Rows: make(map[string]map[string]any)}
+	for _, ids := range [][]int{req.BucketIDs[:mid], req.BucketIDs[mid:]} {
+		part := req
+		part.BucketIDs = ids
+		got, err := a.fetchRemoteAuditBuckets(ctx, topo, target, local, part)
+		if err != nil {
+			return nil, err
+		}
+		if merged.NodeID != "" && (got.NodeID != merged.NodeID || got.HashVersion != merged.HashVersion) {
+			return nil, fmt.Errorf("node identity or audit hash version changed while fetching bucket groups")
+		}
+		merged.NodeID, merged.HashVersion = got.NodeID, got.HashVersion
+		for _, bucket := range got.Buckets {
+			if slices.Contains(ids, bucket.BucketID) {
+				merged.Buckets = append(merged.Buckets, bucket)
+			}
+		}
+		for key, row := range got.Rows {
+			merged.Rows[key] = row
+		}
+	}
+	return merged, nil
 }
 
 func (a *NodeAgent) deliverRepairEvents(
@@ -2120,8 +1990,17 @@ func filterOriginRelaySeeds(
 // CompareNodes runs Two-Phase 16-bucket Merkle consistency verification between any reachable sourceNode and targetNode:
 //   - Phase 1: fetches ONLY the 16 bucket SHA-256 digests in parallel (<2KB wire payload, zero row maps in RAM).
 //     If all 16 buckets match, returns Consistent=true immediately with zero full-table network transfer!
-//   - Phase 2: fetches row hashes and rows ONLY for the divergent buckets in parallel, minimizing memory & bandwidth.
+//   - Phase 2: streams divergent-bucket rows through a temporary disk index to produce row-level differences.
 func (a *NodeAgent) CompareNodes(ctx context.Context, tableName string, sourceNode, targetNode *topology.Node) (*model.AuditReport, error) {
+	return a.compareNodes(ctx, tableName, sourceNode, targetNode, auditReportOutput{})
+}
+
+// CompareNodesWithDetails returns exact counts and optionally saves row payloads to a report file.
+func (a *NodeAgent) CompareNodesWithDetails(ctx context.Context, tableName string, sourceNode, targetNode *topology.Node, details *AuditDetails) (*model.AuditReport, error) {
+	return a.compareNodes(ctx, tableName, sourceNode, targetNode, auditReportOutput{compact: true, details: details})
+}
+
+func (a *NodeAgent) compareNodes(ctx context.Context, tableName string, sourceNode, targetNode *topology.Node, output auditReportOutput) (*model.AuditReport, error) {
 	cfg := a.Engine.Config()
 	if cfg == nil || cfg.Topology == nil {
 		return nil, fmt.Errorf("missing cluster config")
@@ -2197,10 +2076,16 @@ func (a *NodeAgent) CompareNodes(ctx context.Context, tableName string, sourceNo
 		// 100% consistent — zero rows loaded or transferred!
 		rep := reconcile.CompareBuckets(sourceNode.ID, targetNode.ID, tableName, srcBuckets, nil, tgtBuckets, nil)
 		rep.HashVersion = effectiveHashVer
+		if output.compact {
+			rep.DifferenceCounts = &model.AuditDifferenceCounts{}
+		}
 		return rep, nil
 	}
+	if report, err := a.compareAuditStreams(ctx, cfg, rule, me, sourceNode, targetNode, scopeNodeID, effectiveHashVer, divergentIDs, output); !errors.Is(err, transport.ErrAuditRowsUnsupported) {
+		return report, err
+	}
 
-	// Phase 2: Fetch row hashes & projected rows strictly for divergent buckets in parallel
+	// Older nodes use the existing bucket-detail endpoint during rolling upgrades.
 	var (
 		srcDivBuckets, tgtDivBuckets []model.AuditBucket
 		srcRows, tgtRows             map[string]map[string]any
@@ -2254,6 +2139,11 @@ func (a *NodeAgent) CompareNodes(ctx context.Context, tableName string, sourceNo
 
 	rep := reconcile.CompareBuckets(sourceNode.ID, targetNode.ID, tableName, srcBuckets, srcRows, tgtBuckets, tgtRows)
 	rep.HashVersion = effectiveHashVer
+	if output.compact {
+		if err := compactLegacyAuditReport(ctx, rep, output.details); err != nil {
+			return nil, err
+		}
+	}
 	return rep, nil
 }
 
@@ -2411,6 +2301,12 @@ func (a *NodeAgent) RepairNodesWithID(
 	return a.executeRepairJob(ctx, tableName, sourceNode, targetNode, mode, repairID, nil)
 }
 
+func (a *NodeAgent) RepairNodesBatch(ctx context.Context, table string, source, target *topology.Node,
+	mode model.ReconcileRepairMode, repairID string, maxPages int,
+) (*model.AuditReport, model.RepairBreakdown, error) {
+	return a.executeRepairJob(ctx, table, source, target, mode, repairID, nil, repairJobOptions{MaxPages: maxPages})
+}
+
 // RepairFromReportWithID rechecks the saved comparison evidence before changing any rows.
 func (a *NodeAgent) RepairFromReportWithID(
 	ctx context.Context, report *model.AuditReport, sourceNode, targetNode *topology.Node,
@@ -2438,6 +2334,11 @@ func (a *NodeAgent) RepairTarget(ctx context.Context, tableName string, targetNo
 
 // RegisterDataPlaneRoutes registers all TreeSync node-to-node Data Plane HTTP/WS endpoints.
 func (a *NodeAgent) RegisterDataPlaneRoutes(mux *http.ServeMux) {
+	mountAdmin := func(path string, handler http.HandlerFunc) {
+		for _, method := range transport.AdminWriteMethods(path) {
+			mux.HandleFunc(method+" "+path, a.guardOnline(a.guardLeader(a.guardAdminWriteReplay(handler))))
+		}
+	}
 	mux.HandleFunc("/api/v1/sync/pull", a.guardOnline(a.guardLeader(a.handlePull)))
 	mux.HandleFunc("/api/v1/sync/push", a.guardOnline(a.guardLeader(a.handlePush)))
 	mux.HandleFunc("/api/v1/sync/tunnel", a.guardOnline(a.guardLeader(func(w http.ResponseWriter, r *http.Request) {
@@ -2445,19 +2346,22 @@ func (a *NodeAgent) RegisterDataPlaneRoutes(mux *http.ServeMux) {
 			a.Tunnel.HandleAccept(w, r)
 		}
 	})))
-	mux.HandleFunc("/api/v1/sync/snapshot", a.guardOnline(a.handleSnapshot))
-	mux.HandleFunc("/api/v1/sync/snapshot/apply", a.guardOnline(a.guardLeader(a.handleSnapshotApply)))
-	mux.HandleFunc("/api/v1/sync/snapshot/bootstrap", a.guardOnline(a.guardLeader(a.handleSnapshotBootstrap)))
+	mux.HandleFunc("GET /api/v1/sync/snapshot", a.guardOnline(a.handleSnapshot))
+	mux.HandleFunc("DELETE /api/v1/sync/snapshot", a.guardOnline(a.handleSnapshot))
+	mountAdmin("/api/v1/sync/snapshot/apply", a.handleSnapshotApply)
+	mountAdmin(transport.OnlineSnapshotApplyPath, a.handleSnapshotApply)
+	mountAdmin("/api/v1/sync/snapshot/bootstrap", a.handleSnapshotBootstrap)
 	mux.HandleFunc("/api/v1/sync/schema", a.guardOnline(a.handleGetSchema))
-	mux.HandleFunc("/api/v1/sync/schema/apply", a.guardOnline(a.guardLeader(a.handleApplySchema)))
-	mux.HandleFunc("/api/v1/sync/schema/discover", a.guardOnline(a.guardLeader(a.handleSchemaDiscover)))
+	mountAdmin("/api/v1/sync/schema/apply", a.handleApplySchema)
+	mountAdmin("/api/v1/sync/schema/discover", a.handleSchemaDiscover)
 	mux.HandleFunc("/api/v1/sync/audit/buckets", a.guardOnline(a.handleAuditBuckets))
+	mux.HandleFunc("POST "+transport.AuditRowsPath, a.guardOnline(a.handleAuditRows))
 	mux.HandleFunc("/api/v1/sync/row-meta/batch", a.guardOnline(a.handleRowMetaBatch))
 	mux.HandleFunc(transport.RepairProbePath, a.guardOnline(a.handleRepairProbe))
 	mux.HandleFunc(transport.RecoveryFencePath, a.guardOnline(a.handleRecoveryFence))
 	mux.HandleFunc("/api/v1/sync/gaps", a.guardOnline(a.handleListNodeGaps))
-	mux.HandleFunc("/api/v1/sync/gaps/resolve", a.guardOnline(a.guardLeader(a.handleResolveNodeGap)))
-	mux.HandleFunc("/api/v1/sync/config/apply", a.guardOnline(a.guardLeader(a.handleApplyConfig)))
+	mountAdmin("/api/v1/sync/gaps/resolve", a.handleResolveNodeGap)
+	mountAdmin("/api/v1/sync/config/apply", a.handleApplyConfig)
 	mux.HandleFunc("/api/v1/sync/health", a.guardOnline(a.handleHealth))
 	mux.HandleFunc("/api/v1/sync/readyz", a.handleReadyz)
 	mux.HandleFunc("/readyz", a.handleReadyz)
@@ -2465,16 +2369,17 @@ func (a *NodeAgent) RegisterDataPlaneRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/metrics", a.handleDataPlaneMetrics)
 	mux.HandleFunc("/api/v1/sync/metrics", a.handleDataPlaneMetrics)
 	mux.HandleFunc("/api/v1/sync/conflicts", a.guardOnline(a.handleRemoteListConflicts))
-	mux.HandleFunc("/api/v1/sync/conflicts/resolve", a.guardOnline(a.guardLeader(a.handleRemoteResolveConflict)))
+	mountAdmin("/api/v1/sync/conflicts/resolve", a.handleRemoteResolveConflict)
 	mux.HandleFunc("/api/v1/sync/dlq", a.guardOnline(a.handleRemoteListDLQ))
 	mux.HandleFunc("/api/v1/sync/dlq/detail", a.guardOnline(a.handleRemoteGetDLQDetail))
-	mux.HandleFunc("/api/v1/sync/dlq/retry", a.guardOnline(a.guardLeader(a.handleRemoteRetryDLQ)))
-	mux.HandleFunc("/api/v1/sync/dlq/dismiss", a.guardOnline(a.guardLeader(a.handleRemoteDismissDLQ)))
+	mountAdmin("/api/v1/sync/dlq/retry", a.handleRemoteRetryDLQ)
+	mountAdmin("/api/v1/sync/dlq/dismiss", a.handleRemoteDismissDLQ)
 	mux.HandleFunc("/api/v1/sync/events", a.guardOnline(a.handleRemoteListEvents))
 	mux.HandleFunc("/api/v1/sync/events/detail", a.guardOnline(a.handleRemoteGetEventDetail))
-	mux.HandleFunc("/api/v1/sync/trigger", a.guardOnline(a.guardLeader(a.handleRemoteTriggerSync)))
-	mux.HandleFunc("/api/v1/sync/table/rows", a.guardOnline(a.handleRemoteTableRows))
-	mux.HandleFunc("/api/v1/sync/ownership/assign", a.guardOnline(a.guardLeader(a.handleRemoteAssignOwner)))
+	mountAdmin("/api/v1/sync/trigger", a.handleRemoteTriggerSync)
+	mux.HandleFunc("GET /api/v1/sync/table/rows", a.guardOnline(a.handleRemoteTableRows))
+	mountAdmin("/api/v1/sync/table/rows", a.handleRemoteTableRows)
+	mountAdmin("/api/v1/sync/ownership/assign", a.handleRemoteAssignOwner)
 }
 
 func (a *NodeAgent) maxBodyBytes() int64 {
@@ -2491,6 +2396,9 @@ func (a *NodeAgent) maxBodyBytes() int64 {
 // readVerifiedBody performs cheap auth-header/timestamp pre-check BEFORE decompressing GZIP,
 // enforces configured MaxHTTPBodyMB, and verifies full HMAC-SHA256 signature.
 func (a *NodeAgent) readVerifiedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	if cachedBody, ok := verifiedBodyFromContext(r.Context()); ok {
+		return cachedBody, true
+	}
 	secrets, verifyID := a.authPolicy()
 	preSecret := ""
 	for _, s := range secrets {
@@ -2499,7 +2407,15 @@ func (a *NodeAgent) readVerifiedBody(w http.ResponseWriter, r *http.Request) ([]
 			break
 		}
 	}
-	if err := transport.PreCheckAuthHeaders(r, preSecret); err != nil {
+	maxSkew := a.maxSkewForRequest(r)
+	headerErr := transport.PreCheckAuthHeadersWithMaxSkew(r, preSecret, maxSkew)
+	if preSecret == "" && verifyID && transport.IsAdminWritePath(r.Method, r.URL.Path) {
+		headerErr = transport.CheckRequestTimestamp(r, maxSkew)
+	}
+	if err := headerErr; err != nil {
+		if transport.IsRequestExpiredError(err) {
+			w.Header().Set("X-TreeSync-Error", "REQUEST_EXPIRED")
+		}
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return nil, false
 	}
@@ -2522,7 +2438,10 @@ func (a *NodeAgent) readVerifiedBody(w http.ResponseWriter, r *http.Request) ([]
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return nil, false
 	}
-	if err := transport.VerifyRequestWithSecrets(r, secrets, body); err != nil {
+	if err := transport.VerifyRequestWithSecretsAndMaxSkew(r, secrets, body, maxSkew); err != nil {
+		if transport.IsRequestExpiredError(err) {
+			w.Header().Set("X-TreeSync-Error", "REQUEST_EXPIRED")
+		}
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return nil, false
 	}
@@ -2548,12 +2467,6 @@ func (a *NodeAgent) guardLeader(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r.WithContext(ctx))
 	}
-}
-
-// CheckDBAlive checks DB liveness (1-second cached) preferring the dedicated HA lease pool when configured
-// so /readyz probes remain fast even under heavy business-pool saturation.
-func (a *NodeAgent) CheckDBAlive(ctx context.Context) error {
-	return a.checkDBAlive(ctx)
 }
 
 func (a *NodeAgent) checkDBAlive(ctx context.Context) error {
@@ -2621,6 +2534,7 @@ func (a *NodeAgent) handleDataPlaneMetrics(w http.ResponseWriter, r *http.Reques
 	fmt.Fprintf(w, "# HELP treesync_node_pending_conflicts Pending manual conflicts\n# TYPE treesync_node_pending_conflicts gauge\ntreesync_node_pending_conflicts{node=%q} %d\n", nodeID, stats.PendingConflicts)
 	fmt.Fprintf(w, "# HELP treesync_node_pending_dlq Pending DLQ items\n# TYPE treesync_node_pending_dlq gauge\ntreesync_node_pending_dlq{node=%q} %d\n", nodeID, stats.PendingDLQ)
 	fmt.Fprintf(w, "# HELP treesync_gc_outbox_backlog_rows Current _sync_outbox backlog rows\n# TYPE treesync_gc_outbox_backlog_rows gauge\ntreesync_gc_outbox_backlog_rows{node=%q} %d\n", nodeID, gc.OutboxBacklogRows)
+	a.WriteSidecarMetrics(w)
 	fmt.Fprintf(w, "# HELP treesync_reconcile_drift_total Cumulative Merkle drift tables detected\n# TYPE treesync_reconcile_drift_total counter\ntreesync_reconcile_drift_total{node=%q} %d\n", nodeID, a.ReconcileDriftTotal())
 	fmt.Fprintf(w, "# HELP treesync_tunnel_dropped_events_total Cumulative WS micro-batch dropped push events (recovered by pull cursor)\n# TYPE treesync_tunnel_dropped_events_total counter\ntreesync_tunnel_dropped_events_total{node=%q} %d\n", nodeID, a.Tunnel.DroppedEvents())
 	fmt.Fprintf(w, "# HELP treesync_outbox_ring_hits_total Cumulative hot outbox ring cache hits (zero-DB fan-out)\n# TYPE treesync_outbox_ring_hits_total counter\ntreesync_outbox_ring_hits_total{node=%q} %d\n", nodeID, ringHits)
@@ -2628,6 +2542,13 @@ func (a *NodeAgent) handleDataPlaneMetrics(w http.ResponseWriter, r *http.Reques
 	fmt.Fprintf(w, "# HELP treesync_ws_dedup_skipped_total Cumulative HTTP push/pull events deduplicated via active Reverse WS ACKs\n# TYPE treesync_ws_dedup_skipped_total counter\ntreesync_ws_dedup_skipped_total{node=%q} %d\n", nodeID, a.WSDedupSkippedTotal())
 	fmt.Fprintf(w, "# HELP treesync_apply_shards_in_use Concurrent DB apply shards currently executing\n# TYPE treesync_apply_shards_in_use gauge\ntreesync_apply_shards_in_use{node=%q} %d\n", nodeID, a.Engine.ApplyShardsInUse())
 	fmt.Fprintf(w, "# HELP treesync_circuit_breaker_open_peers Number of peers currently in OPEN/offline circuit breaker state\n# TYPE treesync_circuit_breaker_open_peers gauge\ntreesync_circuit_breaker_open_peers{node=%q} %d\n", nodeID, openPeers)
+	rawPausedVal := 0
+	if stats.RawCapturePausedNoRules {
+		rawPausedVal = 1
+	}
+	fmt.Fprintf(w, "# HELP treesync_schema_extra_cols_dropped_total Cumulative missing target columns stripped under IGNORE_EXTRA_COLS\n# TYPE treesync_schema_extra_cols_dropped_total counter\ntreesync_schema_extra_cols_dropped_total{node=%q} %d\n", nodeID, stats.SchemaExtraColsDroppedTotal)
+	fmt.Fprintf(w, "# HELP treesync_raw_capture_paused_no_rules Whether trigger_outbox raw capture draining is paused because no sync rules are configured (1=paused, 0=active)\n# TYPE treesync_raw_capture_paused_no_rules gauge\ntreesync_raw_capture_paused_no_rules{node=%q} %d\n", nodeID, rawPausedVal)
+	fmt.Fprintf(w, "# HELP treesync_raw_capture_unmatched_discarded_total Cumulative raw capture rows discarded for tables without any configured sync rule\n# TYPE treesync_raw_capture_unmatched_discarded_total counter\ntreesync_raw_capture_unmatched_discarded_total{node=%q} %d\n", nodeID, stats.RawCaptureUnmatchedDiscarded)
 	if poolDB, ok := a.Engine.DB().(storage.DBPoolStatsAdapter); ok {
 		st := poolDB.DBStats()
 		fmt.Fprintf(w, "# HELP treesync_db_pool_open_conns Total open DB connections in primary pool\n# TYPE treesync_db_pool_open_conns gauge\ntreesync_db_pool_open_conns{node=%q} %d\n", nodeID, st.OpenConnections)
@@ -2648,7 +2569,19 @@ func (a *NodeAgent) handlePull(w http.ResponseWriter, r *http.Request) {
 	if !a.authorizeInbound(w, r, forNode, false) {
 		return
 	}
+	if _, err := a.captureReadiness(r.Context()); writeCaptureUnavailable(w, err) {
+		return
+	}
 	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
+	if afterSeq < 0 {
+		http.Error(w, "after_seq must be nonnegative", http.StatusBadRequest)
+		return
+	}
+	expectedEpoch := r.URL.Query().Get("source_epoch")
+	if expectedEpoch != "" && expectedEpoch != a.Engine.NodeEpoch() {
+		http.Error(w, "Outbox replay source instance changed", http.StatusConflict)
+		return
+	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	reqMaxBytes, _ := strconv.ParseInt(r.URL.Query().Get("max_bytes"), 10, 64)
 	effectiveMaxBytes := a.maxBodyBytes()
@@ -2658,7 +2591,43 @@ func (a *NodeAgent) handlePull(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := a.Engine.PullForPeer(r.Context(), forNode, afterSeq, limit)
 	if err != nil {
+		if writeCaptureUnavailable(w, err) || writeSyncCapacityUnavailable(w, err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	gap, err := a.Engine.CheckOutboxReplay(r.Context(), forNode, afterSeq)
+	if err != nil {
+		if !writeSyncCapacityUnavailable(w, err) {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+		return
+	}
+	if gap == nil && expectedEpoch != "" {
+		pruned, err := a.Engine.OutboxPrunedThrough(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if afterSeq < pruned {
+			gap = &model.OutboxReplayGap{
+				SourceNodeID: a.Engine.NodeID(), SourceEpoch: expectedEpoch,
+				RequestedSeq: afterSeq, PrunedThroughSeq: pruned,
+			}
+		} else if resp.CursorReset {
+			// A verified boundary can exceed the highest remaining row only
+			// when backed by this source's own durable pruning evidence.
+			if afterSeq > pruned {
+				http.Error(w, "verified replay position exceeds source history", http.StatusConflict)
+				return
+			}
+			resp = &model.PullResponse{FromNodeID: a.Engine.NodeID(), NodeEpoch: expectedEpoch, LastSeqID: afterSeq, MaxOutboxSeq: afterSeq}
+		}
+	}
+	if gap != nil {
+		w.Header().Set("X-TreeSync-Error", model.GapKindOutboxReplay)
+		writeJSON(w, http.StatusConflict, gap)
 		return
 	}
 	if forNode != "" {
@@ -2668,7 +2637,10 @@ func (a *NodeAgent) handlePull(w http.ResponseWriter, r *http.Request) {
 			a.clearWSAckedSeqs(forNode, 0)
 		} else {
 			if afterSeq > 0 && resp.MaxOutboxSeq > 0 && afterSeq <= resp.MaxOutboxSeq {
-				a.Engine.RecordPeerPullAck(r.Context(), forNode, afterSeq)
+				blocked, wasBlocked := a.peerCapacityBlocked.Load(forNode)
+				if a.Engine.RecordPeerPullAck(r.Context(), forNode, afterSeq) && wasBlocked && afterSeq == resp.MaxOutboxSeq {
+					a.peerCapacityBlocked.CompareAndDelete(forNode, blocked)
+				}
 			}
 			if len(resp.Events) > 0 {
 				// Omit events already confirmed applied by forNode over its CURRENT active Reverse WS Tunnel
@@ -2730,14 +2702,22 @@ func (a *NodeAgent) handlePush(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if _, err := a.captureReadiness(r.Context()); writeCaptureUnavailable(w, err) {
+		return
+	}
 	resp, err := a.Engine.ApplyBatch(r.Context(), req.FromNodeID, req.Events)
 	if err != nil {
+		if writeCaptureUnavailable(w, err) || writeSyncCapacityUnavailable(w, err) || writeOutboxReplayBlocked(w, err) {
+			return
+		}
+		if errors.Is(err, engine.ErrLocalCaptureBacklog) {
+			w.Header().Set("X-TreeSync-Error", transport.LocalCaptureBacklogCode)
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		var staleErr *model.ConfigStaleError
 		if errors.As(err, &staleErr) {
-			w.Header().Set("X-TreeSync-Error", "CONFIG_STALE")
-			w.Header().Set("X-TreeSync-Local-Config-Version", strconv.FormatInt(staleErr.LocalVersion, 10))
-			w.Header().Set("X-TreeSync-Required-Config-Version", strconv.FormatInt(staleErr.RequiredVersion, 10))
-			http.Error(w, staleErr.Error(), http.StatusConflict)
+			writeConfigStaleError(w, staleErr)
 			return
 		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -2746,46 +2726,6 @@ func (a *NodeAgent) handlePush(w http.ResponseWriter, r *http.Request) {
 	count := len(req.Events)
 	resp.ReceivedEvents = &count
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func (a *NodeAgent) handleSnapshot(w http.ResponseWriter, r *http.Request) {
-	if !a.verifyInbound(w, r, nil) {
-		return
-	}
-	table := r.URL.Query().Get("table")
-	forNode := r.URL.Query().Get("for_node")
-	if forNode == "" {
-		http.Error(w, "for_node is required", http.StatusBadRequest)
-		return
-	}
-	if !a.authorizeInbound(w, r, forNode, false) {
-		return
-	}
-	afterPK := r.URL.Query().Get("after_pk")
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-
-	cfg := a.Engine.Config()
-	rule, ok := a.Engine.GetRule(table)
-	if !ok || cfg == nil {
-		http.Error(w, "rule not found", http.StatusNotFound)
-		return
-	}
-	var snapHLC hlc.Timestamp
-	if rawHLC := strings.TrimSpace(r.URL.Query().Get("snapshot_hlc")); rawHLC != "" {
-		if parsed, parseErr := hlc.Parse(rawHLC); parseErr == nil && !parsed.IsZero() {
-			snapHLC = parsed
-		}
-	}
-	if snapHLC.IsZero() {
-		snapHLC = a.Engine.Clock().Now()
-	}
-	page, err := reconcile.FetchScopedSnapshotPageWithResolver(r.Context(), a.Engine.DB(), cfg.Topology, rule, forNode, afterPK, limit, a.Engine.MakeBatchOwnerResolver(rule))
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	page.SnapshotHLC = snapHLC
-	writeJSONForReq(w, r, http.StatusOK, page)
 }
 
 func (a *NodeAgent) handleAuditBuckets(w http.ResponseWriter, r *http.Request) {
@@ -2964,32 +2904,79 @@ func (a *NodeAgent) handleHealth(w http.ResponseWriter, r *http.Request) {
 	stats := a.Engine.RuntimeStats(r.Context())
 	stats.UnreachablePeers = a.cb.OpenPeers()
 	stats.LeaderActive = a.IsLeader()
+	capture, _ := a.captureReadiness(r.Context())
+	stats.Capture = &capture
 	writeJSON(w, http.StatusOK, stats)
 }
 
-// handleReadyz serves K8s/Nginx/HAProxy readiness probes for Active-Standby HA traffic routing:
-// returns HTTP 200 strictly when this agent is online, not shutting down, DB-reachable, AND holds active leadership.
 func (a *NodeAgent) handleReadyz(w http.ResponseWriter, r *http.Request) {
-	online := a.online.Load() && !a.shuttingDown.Load()
-	leader := a.IsLeader()
-	dbErr := a.checkDBAlive(r.Context())
-	dbOK := dbErr == nil
-	ready := online && leader && dbOK
+	ready := a.Readiness(r.Context())
 	code := http.StatusOK
-	if !ready {
+	if !ready.Ready {
 		code = http.StatusServiceUnavailable
 	}
-	resp := map[string]any{
-		"ready":   ready,
-		"online":  online,
-		"leader":  leader,
-		"db_ok":   dbOK,
-		"node_id": a.Engine.NodeID(),
+	writeJSON(w, code, ready)
+}
+
+const SnapshotClockDriftCode = "SNAPSHOT_CLOCK_DRIFT"
+
+// IsSnapshotClockDrift recognizes both local engine errors and propagated peer refusals.
+func IsSnapshotClockDrift(err error) bool {
+	var driftErr *engine.SnapshotClockDriftError
+	var peerErr *transport.PeerHTTPError
+	return errors.As(err, &driftErr) ||
+		(errors.As(err, &peerErr) && peerErr.ErrorCode == SnapshotClockDriftCode)
+}
+
+func writeConfigStaleError(w http.ResponseWriter, err *model.ConfigStaleError) {
+	w.Header().Set("X-TreeSync-Error", "CONFIG_STALE")
+	w.Header().Set("X-TreeSync-Local-Config-Version", strconv.FormatInt(err.LocalVersion, 10))
+	w.Header().Set("X-TreeSync-Required-Config-Version", strconv.FormatInt(err.RequiredVersion, 10))
+	http.Error(w, err.Error(), http.StatusConflict)
+}
+
+func writeSnapshotError(w http.ResponseWriter, err error) {
+	if IsSnapshotClockDrift(err) {
+		w.Header().Set("X-TreeSync-Error", SnapshotClockDriftCode)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
-	if dbErr != nil {
-		resp["db_error"] = dbErr.Error()
+	var staleErr *model.ConfigStaleError
+	if errors.As(err, &staleErr) {
+		writeConfigStaleError(w, staleErr)
+		return
 	}
-	writeJSON(w, code, resp)
+	switch {
+	case errors.Is(err, errSnapshotExpired):
+		w.Header().Set("X-TreeSync-Error", "SNAPSHOT_EXPIRED")
+		http.Error(w, err.Error(), http.StatusGone)
+		return
+	case errors.Is(err, errSnapshotBusy):
+		w.Header().Set("X-TreeSync-Error", "SNAPSHOT_BUSY")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	case errors.Is(err, engine.ErrSnapshotConfigChanged):
+		w.Header().Set("X-TreeSync-Error", "SNAPSHOT_CONFIG_CHANGED")
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	case errors.Is(err, errSnapshotRule):
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	case errors.Is(err, errSnapshotCursor):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	case errors.Is(err, errSnapshotPeer):
+		w.Header().Set("X-TreeSync-Error", "SNAPSHOT_BOUNDARY_REQUIRED")
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	var peerErr *transport.PeerHTTPError
+	if errors.As(err, &peerErr) && (strings.HasPrefix(peerErr.ErrorCode, "SNAPSHOT_") || transport.IsConfigStaleError(peerErr)) {
+		w.Header().Set("X-TreeSync-Error", peerErr.ErrorCode)
+		http.Error(w, peerErr.Body, peerErr.StatusCode)
+		return
+	}
+	http.Error(w, err.Error(), http.StatusInternalServerError)
 }
 
 func (a *NodeAgent) handleSnapshotApply(w http.ResponseWriter, r *http.Request) {
@@ -3006,12 +2993,18 @@ func (a *NodeAgent) handleSnapshotApply(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "origin_node_id is required", http.StatusBadRequest)
 		return
 	}
+	if r.URL.Path == transport.OnlineSnapshotApplyPath && (req.Page == nil || req.Page.Boundary == nil) {
+		writeSnapshotError(w, errSnapshotPeer)
+		return
+	}
 	if !a.authorizeInbound(w, r, req.OriginNodeID, true) {
 		return
 	}
 	n, err := a.Engine.ApplySnapshotPage(r.Context(), req.Page, req.OriginNodeID, req.OriginLevel)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if !writeSyncCapacityUnavailable(w, err) {
+			writeSnapshotError(w, err)
+		}
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"applied_rows": n})
@@ -3038,7 +3031,7 @@ func (a *NodeAgent) handleSnapshotBootstrap(w http.ResponseWriter, r *http.Reque
 	}
 	n, err := a.BootstrapTableSnapshot(r.Context(), req.TableName, src)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeSnapshotError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"applied_rows": n})
@@ -3234,6 +3227,9 @@ func (a *NodeAgent) handleRemoteTriggerSync(w http.ResponseWriter, r *http.Reque
 		_, _ = a.Engine.HealPendingCaptureTables(r.Context())
 	}
 	if err := a.SyncOnce(r.Context()); err != nil {
+		if writeCaptureUnavailable(w, err) {
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -3415,6 +3411,10 @@ func writeJSONForReq(w http.ResponseWriter, r *http.Request, status int, v any) 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	writeJSONBytesForReq(w, r, status, raw)
+}
+
+func writeJSONBytesForReq(w http.ResponseWriter, r *http.Request, status int, raw []byte) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if len(raw) > 1024 && r != nil && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		if gz, gzErr := transport.GzipCompress(raw); gzErr == nil {

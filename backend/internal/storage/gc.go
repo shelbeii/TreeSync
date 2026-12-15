@@ -14,16 +14,17 @@ const DefaultGCChunkSize = 5000
 // SidecarPrunePolicy defines bounded-growth retention thresholds across all historical/tombstone sidecar tables.
 // Zero time values skip pruning that specific table.
 type SidecarPrunePolicy struct {
-	MaxOutboxSeq      int64     // Safe watermark: prune _sync_outbox seq_id <= MaxOutboxSeq (protects offline peers!)
-	OutboxBefore      time.Time // Prune confirmed _sync_outbox rows older than this
-	BuildOutboxGaps   func([]model.SyncEvent) []model.HistoryGapRecord
-	ForceOutboxBefore time.Time // Optional hard safety cap for permanently dead zombie peers (zero = strict zero-loss, never force-delete)
-	AppliedBefore     time.Time // Prune _sync_applied_events older than this
-	ConflictBefore    time.Time // Prune AUTO_RESOLVED/RESOLVED _sync_conflicts older than this (NEVER PENDING!)
-	DLQBefore         time.Time // Prune RETRIED/DISMISSED _sync_dlq older than this (NEVER PENDING!)
-	TombstoneBefore   time.Time // Prune deleted-row _sync_row_meta tombstones older than this (NEVER active rows!)
-	ChunkSize         int       // Rows deleted per chunked mini-transaction (defaults to DefaultGCChunkSize)
-	ReclaimSpace      bool      // On SQLite: run lightweight PRAGMA incremental_vacuum when rows were deleted
+	MaxOutboxSeq          int64     // Safe watermark: prune _sync_outbox seq_id <= MaxOutboxSeq (protects offline peers!)
+	OutboxBefore          time.Time // Prune confirmed _sync_outbox rows older than this
+	BuildOutboxGaps       func([]model.SyncEvent) []model.HistoryGapRecord
+	AllowForceOutboxPrune func() bool
+	ForceOutboxBefore     time.Time // Optional hard safety cap for permanently dead zombie peers (zero = strict zero-loss, never force-delete)
+	AppliedBefore         time.Time // Prune _sync_applied_events older than this
+	ConflictBefore        time.Time // Prune AUTO_RESOLVED/RESOLVED _sync_conflicts older than this (NEVER PENDING!)
+	DLQBefore             time.Time // Prune RETRIED/DISMISSED _sync_dlq older than this (NEVER PENDING!)
+	TombstoneBefore       time.Time // Prune deleted-row _sync_row_meta tombstones older than this (NEVER active rows!)
+	ChunkSize             int       // Rows deleted per chunked mini-transaction (defaults to DefaultGCChunkSize)
+	ReclaimSpace          bool      // On SQLite: run lightweight PRAGMA incremental_vacuum when rows were deleted
 }
 
 // SidecarPruneReport summarizes rows reclaimed across all sidecar tables in a single GC pass.

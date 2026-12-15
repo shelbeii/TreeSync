@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 var (
@@ -34,48 +37,146 @@ var (
 )
 
 const (
-	HeaderNodeID    = "X-TreeSync-Node"
-	HeaderTimestamp = "X-TreeSync-Timestamp"
-	HeaderSignature = "X-TreeSync-Signature"
+	HeaderNodeID           = "X-TreeSync-Node"
+	HeaderTimestamp        = "X-TreeSync-Timestamp"
+	HeaderSignature        = "X-TreeSync-Signature"
+	HeaderRequestID        = "X-TreeSync-Request-ID"
+	HeaderRequestSignature = "X-TreeSync-Request-Signature"
 
 	// DefaultMaxBodyBytes caps decoded HTTP/GZIP payloads (32MB) to prevent GZIP-bomb OOM attacks.
 	DefaultMaxBodyBytes int64 = 32 * 1024 * 1024
+
+	// DefaultMaxSkew preserves a wide ±24h clock-skew window for business sync (/push, /pull, /tunnel)
+	// where offline field servers may drift before NTP sync and per-event _sync_applied_events protects idempotency.
+	DefaultMaxSkew = 24 * time.Hour
+
+	// DefaultAdminWriteMaxSkew enforces a tight ±5m request validity window for data-plane management writes
+	// (paired with X-TreeSync-Request-ID replay/idempotency caching).
+	DefaultAdminWriteMaxSkew = 5 * time.Minute
+	MaxAdminWriteSkew        = time.Hour
+
+	// MaxRequestIDLen bounds X-TreeSync-Request-ID header length to prevent memory abuse.
+	MaxRequestIDLen = 128
 )
 
-// SignRequest computes an HMAC-SHA256 signature over (nodeID, timestamp, method, path, body)
-// and attaches authentication headers to req. Always attaches X-TreeSync-Node when nodeID is non-empty
-// so mTLS-only deployments (empty cluster_secret + verify_peer_identity) carry caller identity.
+// RequestExpiredError reports that a signed Data-Plane HTTP request timestamp falls outside the allowed skew window.
+type RequestExpiredError struct {
+	DeltaSec  int64
+	MaxSkew   time.Duration
+	AdminPath bool
+}
+
+func (e *RequestExpiredError) Error() string {
+	scope := "clock-skew"
+	if e.AdminPath {
+		scope = "admin-write"
+	}
+	return fmt.Sprintf("request timestamp outside %s validity window (%s, delta=%ds)", scope, e.MaxSkew, e.DeltaSec)
+}
+
+// IsRequestExpiredError reports whether err is a RequestExpiredError.
+func IsRequestExpiredError(err error) bool {
+	var exp *RequestExpiredError
+	return errors.As(err, &exp)
+}
+
+// AdminWriteMethods is the shared method policy for route registration and peer signing.
+func AdminWriteMethods(path string) []string {
+	path, _, _ = strings.Cut(path, "?")
+	switch path {
+	case "/api/v1/sync/schema/apply",
+		"/api/v1/sync/schema/discover",
+		"/api/v1/sync/snapshot/apply",
+		OnlineSnapshotApplyPath,
+		"/api/v1/sync/snapshot/bootstrap",
+		"/api/v1/sync/gaps/resolve",
+		"/api/v1/sync/conflicts/resolve",
+		"/api/v1/sync/dlq/retry",
+		"/api/v1/sync/dlq/dismiss",
+		"/api/v1/sync/trigger",
+		"/api/v1/sync/ownership/assign",
+		"/api/v1/sync/config/apply":
+		return []string{http.MethodPost}
+	case "/api/v1/sync/table/rows":
+		return []string{http.MethodPost, http.MethodDelete}
+	default:
+		return nil
+	}
+}
+
+func IsAdminWritePath(method, rawPath string) bool {
+	for _, allowed := range AdminWriteMethods(rawPath) {
+		if method == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// SignRequest retains the original HMAC on the wire so old receivers can still
+// authenticate. Upgraded receivers require a second signature binding the request ID.
 func SignRequest(req *http.Request, secret, nodeID string, body []byte) {
+	SignRequestAt(req, secret, nodeID, body, time.Now())
+}
+
+// SignRequestAt signs req using an explicit timestamp (useful for deterministic expiry tests).
+func SignRequestAt(req *http.Request, secret, nodeID string, body []byte, at time.Time) {
 	if nodeID != "" {
 		req.Header.Set(HeaderNodeID, nodeID)
 	}
+	if req.URL != nil && IsAdminWritePath(req.Method, req.URL.Path) && strings.TrimSpace(req.Header.Get(HeaderRequestID)) == "" {
+		req.Header.Set(HeaderRequestID, uuid.NewString())
+	}
+	reqID := strings.TrimSpace(req.Header.Get(HeaderRequestID))
+	if secret == "" && reqID == "" {
+		return
+	}
+	ts := strconv.FormatInt(at.Unix(), 10)
+	req.Header.Set(HeaderTimestamp, ts)
 	if secret == "" {
 		return
 	}
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	sig := computeHMAC(secret, nodeID, ts, req.Method, req.URL.RequestURI(), body)
-	req.Header.Set(HeaderTimestamp, ts)
-	req.Header.Set(HeaderSignature, sig)
+	uri := req.URL.RequestURI()
+	req.Header.Set(HeaderSignature, computeHMAC(secret, nodeID, ts, req.Method, uri, body))
+	if reqID != "" {
+		req.Header.Set(HeaderRequestSignature, computeHMACWithRequestID(secret, nodeID, ts, req.Method, uri, reqID, body))
+	}
 }
 
 // PreCheckAuthHeaders performs a cheap header presence & timestamp check BEFORE decompressing
 // HTTP/GZIP request bodies, preventing unauthenticated GZIP-decompression CPU/RAM exhaustion.
 func PreCheckAuthHeaders(req *http.Request, secret string) error {
+	return PreCheckAuthHeadersWithMaxSkew(req, secret, DefaultMaxSkew)
+}
+
+// PreCheckAuthHeadersWithMaxSkew validates auth headers and enforces a custom clock-skew window.
+func PreCheckAuthHeadersWithMaxSkew(req *http.Request, secret string, maxSkew time.Duration) error {
 	if secret == "" {
 		return nil
 	}
-	nodeID := req.Header.Get(HeaderNodeID)
-	tsStr := req.Header.Get(HeaderTimestamp)
-	sig := req.Header.Get(HeaderSignature)
-	if nodeID == "" || tsStr == "" || sig == "" {
+	if req.Header.Get(HeaderNodeID) == "" || req.Header.Get(HeaderTimestamp) == "" || req.Header.Get(HeaderSignature) == "" {
 		return fmt.Errorf("missing TreeSync auth headers")
 	}
-	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if reqID := strings.TrimSpace(req.Header.Get(HeaderRequestID)); len(reqID) > MaxRequestIDLen {
+		return fmt.Errorf("invalid %s header: exceeds max length %d", HeaderRequestID, MaxRequestIDLen)
+	}
+	return CheckRequestTimestamp(req, maxSkew)
+}
+
+// CheckRequestTimestamp applies the request window after verifying an mTLS-only caller,
+// and is also used during HMAC header validation.
+func CheckRequestTimestamp(req *http.Request, maxSkew time.Duration) error {
+	if maxSkew <= 0 {
+		maxSkew = DefaultMaxSkew
+	}
+	ts, err := strconv.ParseInt(req.Header.Get(HeaderTimestamp), 10, 64)
 	if err != nil {
 		return fmt.Errorf("invalid timestamp header")
 	}
-	if math.Abs(float64(time.Now().Unix()-ts)) > 86400 {
-		return fmt.Errorf("request timestamp outside 24h clock-skew window (delta=%.0fs)", float64(time.Now().Unix()-ts))
+	delta := time.Now().Unix() - ts
+	if math.Abs(float64(delta)) > maxSkew.Seconds() {
+		adminPath := req.URL != nil && IsAdminWritePath(req.Method, req.URL.Path)
+		return &RequestExpiredError{DeltaSec: delta, MaxSkew: maxSkew, AdminPath: adminPath}
 	}
 	return nil
 }
@@ -94,6 +195,12 @@ func VerifyRequest(req *http.Request, secret string, body []byte) error {
 // (e.g., [cluster_secret, previous_cluster_secret]) to support zero-downtime rolling secret rotation
 // across multi-tier clusters without interrupting live sync.
 func VerifyRequestWithSecrets(req *http.Request, secrets []string, body []byte) error {
+	return VerifyRequestWithSecretsAndMaxSkew(req, secrets, body, DefaultMaxSkew)
+}
+
+// VerifyRequestWithSecretsAndMaxSkew validates HMAC-SHA256 headers against one or more secrets
+// using an explicit timestamp validity window (e.g. DefaultAdminWriteMaxSkew for management writes).
+func VerifyRequestWithSecretsAndMaxSkew(req *http.Request, secrets []string, body []byte, maxSkew time.Duration) error {
 	var validSecrets []string
 	for _, s := range secrets {
 		if s != "" {
@@ -103,18 +210,28 @@ func VerifyRequestWithSecrets(req *http.Request, secrets []string, body []byte) 
 	if len(validSecrets) == 0 {
 		return nil
 	}
-	if err := PreCheckAuthHeaders(req, validSecrets[0]); err != nil {
+	if err := PreCheckAuthHeadersWithMaxSkew(req, validSecrets[0], maxSkew); err != nil {
 		return err
 	}
 	nodeID := req.Header.Get(HeaderNodeID)
 	tsStr := req.Header.Get(HeaderTimestamp)
+	reqID := strings.TrimSpace(req.Header.Get(HeaderRequestID))
 	sig := []byte(req.Header.Get(HeaderSignature))
+	idSig := req.Header.Get(HeaderRequestSignature)
+	if (reqID == "") != (idSig == "") {
+		return fmt.Errorf("incomplete management request signature")
+	}
+	uri := req.URL.RequestURI()
 	matched := false
 	for _, sec := range validSecrets {
-		expected := computeHMAC(sec, nodeID, tsStr, req.Method, req.URL.RequestURI(), body)
-		if hmac.Equal([]byte(expected), sig) {
-			matched = true
+		expected := computeHMAC(sec, nodeID, tsStr, req.Method, uri, body)
+		valid := hmac.Equal([]byte(expected), sig)
+		if reqID != "" {
+			expectedID := computeHMACWithRequestID(sec, nodeID, tsStr, req.Method, uri, reqID, body)
+			validID := hmac.Equal([]byte(expectedID), []byte(idSig))
+			valid = valid && validID
 		}
+		matched = matched || valid
 	}
 	if !matched {
 		return fmt.Errorf("invalid HMAC signature from node %s", nodeID)
@@ -160,7 +277,14 @@ func VerifyPeerCertIdentity(req *http.Request) error {
 }
 
 func computeHMAC(secret, nodeID, ts, method, uri string, body []byte) string {
+	return computeHMACWithRequestID(secret, nodeID, ts, method, uri, "", body)
+}
+
+func computeHMACWithRequestID(secret, nodeID, ts, method, uri, reqID string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
+	if reqID != "" {
+		mac.Write([]byte("TreeSync-Admin-Request-v1\x00"))
+	}
 	mac.Write([]byte(nodeID))
 	mac.Write([]byte("|"))
 	mac.Write([]byte(ts))
@@ -168,6 +292,10 @@ func computeHMAC(secret, nodeID, ts, method, uri string, body []byte) string {
 	mac.Write([]byte(method))
 	mac.Write([]byte("|"))
 	mac.Write([]byte(uri))
+	if reqID != "" {
+		mac.Write([]byte("|req:"))
+		mac.Write([]byte(reqID))
+	}
 	mac.Write([]byte("|"))
 	mac.Write(body)
 	return hex.EncodeToString(mac.Sum(nil))

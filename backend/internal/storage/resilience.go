@@ -189,7 +189,7 @@ func IsTransientDBError(err error) bool {
 		errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) {
 		return true
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || IsCapacityError(err) {
 		return true
 	}
 	var netErr net.Error
@@ -202,8 +202,6 @@ func IsTransientDBError(err error) bool {
 		"error 1213", // ER_LOCK_DEADLOCK
 		"error 1205", // ER_LOCK_WAIT_TIMEOUT
 		"error 1206", // ER_LOCK_TABLE_FULL
-		"error 1021", // ER_DISK_FULL
-		"error 1114", // ER_RECORD_FILE_FULL
 		"error 1040", // ER_CON_COUNT_ERROR
 		"error 1047", // ER_UNKNOWN_COM_ERROR / WSREP not ready
 		"error 1053", // ER_SERVER_SHUTDOWN
@@ -234,7 +232,6 @@ func IsTransientDBError(err error) bool {
 		"sqlstate 08006", // connection_failure
 		"sqlstate 08003", // connection_does_not_exist
 		"sqlstate 08p01", // protocol_violation / drop
-		"sqlstate 53100", // disk_full
 		"sqlstate 53200", // out_of_memory
 		"sqlstate 53300", // too_many_connections
 		"deadlock detected",
@@ -247,7 +244,6 @@ func IsTransientDBError(err error) bool {
 		// SQLite transient errors
 		"sqlite_busy",
 		"sqlite_locked",
-		"sqlite_full",
 		"sqlite_ioerr",
 		"database is locked",
 		"database table is locked",
@@ -268,6 +264,37 @@ func IsTransientDBError(err error) bool {
 		}
 	}
 	return false
+}
+
+// IsDuplicateColumnError reports whether err indicates an ALTER TABLE ADD COLUMN failed because
+// the target column already exists (MySQL 1060 / 42S21, PostgreSQL 42701, SQLite duplicate column).
+func IsDuplicateColumnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "error 1060") ||
+		strings.Contains(msg, "(42s21)") ||
+		strings.Contains(msg, "duplicate column name") ||
+		strings.Contains(msg, "sqlstate 42701") {
+		return true
+	}
+	return strings.Contains(msg, "column") && strings.Contains(msg, "already exists")
+}
+
+// IsTableAlreadyExistsError reports whether err indicates a CREATE TABLE failed because the table
+// was concurrently created (MySQL 1050 / 42S01, PostgreSQL 42P07, SQLite table already exists).
+func IsTableAlreadyExistsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "error 1050") ||
+		strings.Contains(msg, "(42s01)") ||
+		strings.Contains(msg, "sqlstate 42p07") {
+		return true
+	}
+	return (strings.Contains(msg, "table") || strings.Contains(msg, "relation")) && strings.Contains(msg, "already exists")
 }
 
 // RetryTransient executes fn with exponential backoff and jitter on fast transient database errors.

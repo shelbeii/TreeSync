@@ -181,7 +181,28 @@ func TestPruneSidecar_ChunkedBoundedGrowthAndZombieCap(t *testing.T) {
 		t.Fatal("fresh tombstone TOMB-5 should have been retained")
 	}
 
-	// Pass 2: Explicit zombie-peer ForceOutboxBefore hard cap reclaims aged seqs 6..8 while keeping fresh seqs 9..10!
+	// A capacity signal arriving before commit rolls back both the deletion and its gap evidence.
+	checks := 0
+	held, err := db.PruneSidecar(ctx, SidecarPrunePolicy{
+		ForceOutboxBefore: cutoff,
+		ChunkSize:         2,
+		AllowForceOutboxPrune: func() bool {
+			checks++
+			return checks == 1
+		},
+		BuildOutboxGaps: func(events []model.SyncEvent) []model.HistoryGapRecord {
+			return []model.HistoryGapRecord{{GapID: "capacity-race", NodeID: "node-a",
+				RemovedFromSeq: events[0].SeqID, RemovedThroughSeq: events[len(events)-1].SeqID}}
+		},
+	})
+	if err != nil || checks != 2 || held.OutboxDeleted != 0 || held.OutboxBacklogRows != 5 {
+		t.Fatalf("pressure during forced cleanup: checks=%d report=%+v err=%v", checks, held, err)
+	}
+	if gaps, err := LoadHistoryGaps(ctx, db); err != nil || len(gaps) != 0 {
+		t.Fatalf("pressure left committed gap evidence: %+v %v", gaps, err)
+	}
+
+	// Pass 2: The explicit age override works again after capacity recovers.
 	rep2, err := db.PruneSidecar(ctx, SidecarPrunePolicy{
 		MaxOutboxSeq:      5,
 		ForceOutboxBefore: cutoff,

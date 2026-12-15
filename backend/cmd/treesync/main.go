@@ -16,8 +16,10 @@ import (
 	"github.com/treesync/treesync/internal/console"
 	"github.com/treesync/treesync/internal/engine"
 	"github.com/treesync/treesync/internal/model"
+	"github.com/treesync/treesync/internal/rules"
 	"github.com/treesync/treesync/internal/server"
 	"github.com/treesync/treesync/internal/storage"
+	"github.com/treesync/treesync/internal/topology"
 	"github.com/treesync/treesync/internal/transport"
 	"github.com/treesync/treesync/internal/version"
 )
@@ -37,6 +39,11 @@ func main() {
 	case "serve":
 		if err := runServe(os.Args[2:]); err != nil {
 			log.Printf("[TreeSync] Server exited with error: %v", err)
+			os.Exit(1)
+		}
+	case "binlog-handoff":
+		if err := runBinlogHandoff(os.Args[2:]); err != nil {
+			log.Printf("[TreeSync] Binlog handoff: %v", err)
 			os.Exit(1)
 		}
 	case "init-db":
@@ -84,12 +91,18 @@ Usage:
                     with 6 independent databases, real HTTP/WS links, asymmetric firewall enforcement,
                     and the Control Plane REST API server (deploy frontend independently).
 
-  treesync serve    --config ./node.yaml [--check-config]
+  treesync serve    --config ./node.yaml [--check-config | --init-binlog-recovery-watermark]
                     Run a production TreeSync node agent against MySQL (5.6~9.x), MariaDB (10.2+),
                     PostgreSQL (10+), or SQLite. --check-config validates startup configuration and exits.
+                    --init-binlog-recovery-watermark provisions the configured local file and exits.
+
+  treesync binlog-handoff --config source.yaml --replacement-config replacement.yaml --replacement-uuid UUID
+                    Record and verify offline MySQL handoff prerequisites.
+                    Add --replacement-log FILE to stage a position or --commit to install it.
+                    Use --config source.yaml --abort before starting the checkpoint write.
 
   treesync init-db  [--config ./node.yaml] [--driver mysql|mysql56|mariadb|postgres] [--meta-db treesync_meta] [--print-sql] [--with-triggers]
-                    Initialize the dedicated metadata database/schema (if configured) and all 9 _sync_*
+                    Initialize the dedicated metadata database/schema (if configured) and all 13 _sync_*
                     sidecar tables with full Chinese table/column comments, or export DDL SQL for DBA review.
 
   treesync version`)
@@ -155,7 +168,7 @@ func runInitDB(args []string) {
 		} else {
 			fmt.Printf("-- TreeSync 系统边车表初始化脚本（driver = %s，与业务库同库/同 Schema 模式）\n", dialect)
 		}
-		fmt.Println("-- 说明：包含 9 张 _sync_* 系统边车表及完整表/列中文注释，支持重复安全执行")
+		fmt.Println("-- 说明：包含全部 _sync_* 系统边车表（含 _sync_users / _sync_sessions）及完整表/列中文注释，支持重复安全执行")
 		fmt.Println("-- =============================================================================")
 		fmt.Println()
 		for _, stmt := range ddls {
@@ -205,7 +218,7 @@ func runInitDB(args []string) {
 	if metaDB != "" {
 		targetDesc = fmt.Sprintf("dedicated meta_db=%q", metaDB)
 	}
-	log.Printf("[TreeSync init-db] Initialized all 9 _sync_* sidecar tables with comments (%s, driver=%s)", targetDesc, me.DB.Driver)
+	log.Printf("[TreeSync init-db] Initialized all 13 _sync_* sidecar tables with comments (%s, driver=%s)", targetDesc, me.DB.Driver)
 
 	if *withTriggers && len(clusterCfg.Rules) > 0 {
 		capPlugin := cdc.Create(me.DB.CaptureMode)
@@ -236,9 +249,14 @@ func runDemo(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := console.NewServer(mgr)
+	srv := console.NewServerWithOptions(mgr, console.ServerOptions{
+		DefaultAdminUsername: console.DefaultAdminUsername,
+		DefaultAdminPassword: console.DefaultAdminPassword,
+		EnableDemoEndpoints:  true,
+	})
 	addr := fmt.Sprintf(":%d", *port)
-	log.Printf("[TreeSync] Control Plane API server listening on http://127.0.0.1%s (API-only mode)", addr)
+	log.Printf("[TreeSync] Control Plane API server listening on http://127.0.0.1%s (account login enabled, default admin: %s / %s)",
+		addr, console.DefaultAdminUsername, console.DefaultAdminPassword)
 	if err := srv.ListenAndServe(ctx, addr); err != nil {
 		return fmt.Errorf("control plane API server error: %w", err)
 	}
@@ -249,6 +267,7 @@ func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "Path to YAML node config file")
 	checkConfig := fs.Bool("check-config", false, "Validate the configuration and TLS files without starting the service")
+	initWatermark := fs.Bool("init-binlog-recovery-watermark", false, "Create the configured recovery watermark file once and exit")
 	_ = fs.Parse(args)
 
 	if *cfgPath == "" {
@@ -263,15 +282,42 @@ func runServe(args []string) error {
 	if err != nil {
 		return fmt.Errorf("invalid TLS config: %w", err)
 	}
+	if *initWatermark {
+		if *checkConfig || fc.BinlogRecoveryWatermarkPath == "" {
+			return fmt.Errorf("--init-binlog-recovery-watermark requires binlog_recovery_watermark_path and cannot be combined with --check-config")
+		}
+		if err := cdc.InitializeBinlogRecoveryWatermark(context.Background(), fc.BinlogRecoveryWatermarkPath, fc.NodeID); err != nil {
+			return err
+		}
+		fmt.Printf("TreeSync provisioned binlog recovery watermark for %s\n", fc.NodeID)
+		return nil
+	}
 	if *checkConfig {
-		fmt.Println("TreeSync startup configuration is valid")
+		fmt.Println(formatCheckConfigSummary(fc, clusterCfg))
 		return nil
 	}
 	me, _ := clusterCfg.Topology.Get(fc.NodeID)
+	// Restored topology may contain the former database address. Both SQL
+	// pools must use the local startup configuration selected for this run.
+	poolConfig := me.DB
+	if fc.Tuning.AdminWriteAllowLegacy {
+		log.Printf("[TreeSync] node=%s accepts legacy management signatures during rolling upgrade", fc.NodeID)
+	}
 
 	// Register OS shutdown signals BEFORE DB startup retry loop so SIGTERM/SIGINT exits immediately.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var watermark *cdc.BinlogRecoveryWatermark
+	if fc.BinlogRecoveryWatermarkPath != "" {
+		watermark, err = cdc.OpenBinlogRecoveryWatermark(ctx, fc.BinlogRecoveryWatermarkPath, fc.NodeID)
+		if err != nil {
+			return err
+		}
+		defer watermark.Close()
+		if err := watermark.CheckCaptureAllowed(ctx); err != nil {
+			return err
+		}
+	}
 
 	var db storage.DBAdapter
 	for attempt := 1; attempt <= 30; attempt++ {
@@ -320,7 +366,15 @@ func runServe(args []string) error {
 		}
 	}
 
-	eng, err := engine.NewNodeEngineWithOptions(ctx, fc.NodeID, db, me.DB.CaptureMode, activeCfg, fc.Tuning.EnableLeaderLease)
+	var eng *engine.NodeEngine
+	if watermark != nil {
+		if me.DB.CaptureMode != topology.CaptureMySQLBinlog {
+			return fmt.Errorf("stored config must use mysql_binlog with a binlog recovery watermark")
+		}
+		eng, err = engine.NewNodeEngineWithBinlogRecoveryWatermark(ctx, fc.NodeID, db, activeCfg, watermark, fc.MySQLBinlogGTIDEventKeys)
+	} else {
+		eng, err = engine.NewNodeEngineWithOptions(ctx, fc.NodeID, db, me.DB.CaptureMode, activeCfg, fc.Tuning.EnableLeaderLease)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to init NodeEngine: %w", err)
 	}
@@ -330,18 +384,18 @@ func runServe(args []string) error {
 	// In HA Active-Standby mode on MySQL/MariaDB/PostgreSQL, dedicate an isolated 2-connection pool
 	// exclusively for leader lease heartbeats and /readyz checks so business-pool saturation cannot
 	// trigger false lease timeouts or split-brain failovers.
-	driverLower := strings.ToLower(strings.TrimSpace(me.DB.Driver))
+	driverLower := strings.ToLower(strings.TrimSpace(poolConfig.Driver))
 	if fc.Tuning.EnableLeaderLease && (driverLower == "mysql" || driverLower == "mariadb" || driverLower == "postgres" || driverLower == "postgresql" || driverLower == "pg") {
-		if leaseDB, lErr := storage.OpenAdapterWithAdapterOptions(me.DB.Driver, storage.AdapterOptions{
-			DSN:          me.DB.DSN,
-			BizSchema:    me.DB.Schema,
-			MetaDB:       me.DB.MetaDB,
+		if leaseDB, lErr := storage.OpenAdapterWithAdapterOptions(poolConfig.Driver, storage.AdapterOptions{
+			DSN:          poolConfig.DSN,
+			BizSchema:    poolConfig.Schema,
+			MetaDB:       poolConfig.MetaDB,
 			MaxOpenConns: 2,
 			MaxIdleConns: 2,
 		}); lErr == nil {
 			defer leaseDB.Close()
 			agent.SetLeaseDB(leaseDB)
-			log.Printf("[TreeSync HA] Dedicated 2-conn leader lease DB pool enabled for %s (%s)", fc.NodeID, me.DB.Driver)
+			log.Printf("[TreeSync HA] Dedicated 2-conn leader lease DB pool enabled for %s (%s)", fc.NodeID, poolConfig.Driver)
 		} else {
 			log.Printf("[TreeSync HA] WARN: failed to open dedicated lease DB pool (falling back to main pool): %v", lErr)
 		}
@@ -393,19 +447,24 @@ func runServe(args []string) error {
 	}
 
 	if fc.ConsoleAddr != "" {
+		if fc.ConsoleToken != "" || fc.ConsoleReadOnlyToken != "" {
+			log.Printf("[TreeSync Auth] WARN: console_token / console_readonly_token 已废弃并被忽略，控制台现已切换为边车库账号密码登录（仅保留 console_metrics_token 供 Prometheus 采集 /metrics）")
+		}
 		srv := console.NewServerWithOptions(mgr, console.ServerOptions{
-			AdminToken:          fc.ConsoleToken,
-			ReadOnlyToken:       fc.ConsoleReadOnlyToken,
-			AllowedOrigins:      fc.CORSAllowedOrigins,
-			EnableDemoEndpoints: fc.EnableDemoEndpoints,
-			TLSConfig:           serverTLS,
+			DefaultAdminUsername: fc.ConsoleAdminUsername,
+			DefaultAdminPassword: fc.ConsoleAdminPassword,
+			SessionTTL:           fc.ConsoleSessionTTL(),
+			MetricsToken:         fc.ConsoleMetricsToken,
+			AllowedOrigins:       fc.CORSAllowedOrigins,
+			EnableDemoEndpoints:  fc.EnableDemoEndpoints,
+			TLSConfig:            serverTLS,
 		})
 		scheme := "http"
 		if serverTLS != nil {
 			scheme = "https"
 		}
-		log.Printf("[TreeSync %s] Control Plane REST API listening on %s://%s (auth=%v demo_endpoints=%v)",
-			version.Version, scheme, fc.ConsoleAddr, fc.ConsoleToken != "" || fc.ConsoleReadOnlyToken != "", fc.EnableDemoEndpoints)
+		log.Printf("[TreeSync %s] Control Plane REST API listening on %s://%s (auth=account metrics_token=%v demo_endpoints=%v)",
+			version.Version, scheme, fc.ConsoleAddr, fc.ConsoleMetricsToken != "", fc.EnableDemoEndpoints)
 		if err := srv.ListenAndServe(ctx, fc.ConsoleAddr); err != nil {
 			return fmt.Errorf("control plane API server error: %w", err)
 		}
@@ -413,4 +472,38 @@ func runServe(args []string) error {
 		<-ctx.Done()
 	}
 	return nil
+}
+
+func formatCheckConfigSummary(fc *server.NodeFileConfig, clusterCfg *model.ClusterConfig) string {
+	var b strings.Builder
+	b.WriteString("TreeSync startup configuration is valid")
+	if fc == nil || clusterCfg == nil || clusterCfg.Topology == nil {
+		return b.String()
+	}
+	me, ok := clusterCfg.Topology.Get(fc.NodeID)
+	if !ok {
+		return b.String()
+	}
+	captureMode := me.DB.CaptureMode
+	if captureMode == "" {
+		captureMode = topology.CaptureTriggerOutbox
+	}
+	ignoreExtraCount := 0
+	for _, r := range clusterCfg.Rules {
+		if r != nil && r.Enabled && (r.SchemaMismatchPolicy == "" || r.SchemaMismatchPolicy == rules.SchemaIgnoreExtraCols) {
+			ignoreExtraCount++
+		}
+	}
+	fmt.Fprintf(&b, "\n  node=%s driver=%s capture_mode=%s config_v=%d rules=%d leader_lease=%v",
+		fc.NodeID, me.DB.Driver, captureMode, clusterCfg.Version, len(clusterCfg.Rules), fc.Tuning.EnableLeaderLease)
+	if !fc.Tuning.EnableLeaderLease {
+		b.WriteString("\n  note: tuning.enable_leader_lease=false (ensure old process exits completely before starting new process during deploy)")
+	}
+	if ignoreExtraCount > 0 {
+		fmt.Fprintf(&b, "\n  note: %d enabled rule(s) use IGNORE_EXTRA_COLS (roll out ADD COLUMN + /api/v1/schema/discover across all nodes before writing new columns)", ignoreExtraCount)
+	}
+	if len(clusterCfg.Rules) == 0 && captureMode == topology.CaptureTriggerOutbox {
+		b.WriteString("\n  note: YAML declares rules=[] (persisted DB config will be restored on boot; raw capture draining pauses until rules are active)")
+	}
+	return b.String()
 }

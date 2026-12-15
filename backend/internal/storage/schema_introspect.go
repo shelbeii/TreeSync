@@ -40,6 +40,8 @@ type ColumnSchema struct {
 	Nullable    bool        `json:"nullable"`
 	DefaultVal  string      `json:"default_val,omitempty"` // Portable scalar default only (empty if none or dialect-specific)
 	AutoInc     bool        `json:"auto_inc,omitempty"`
+	Generated   bool        `json:"generated,omitempty"` // True for VIRTUAL/STORED generated columns (excluded from DDL write & DML upsert)
+	OnUpdate    string      `json:"on_update,omitempty"` // Safe MySQL ON UPDATE clause (e.g. "CURRENT_TIMESTAMP" or "CURRENT_TIMESTAMP(3)")
 	Comment     string      `json:"comment,omitempty"`
 	OrdinalPos  int         `json:"ordinal_pos,omitempty"`
 }
@@ -54,9 +56,11 @@ type ForeignKeyRef struct {
 
 // IndexSchema describes a non-primary index on a table.
 type IndexSchema struct {
-	Name    string   `json:"name"`
-	Columns []string `json:"columns"`
-	Unique  bool     `json:"unique,omitempty"`
+	Name      string   `json:"name"`
+	Columns   []string `json:"columns"`
+	SubParts  []int    `json:"sub_parts,omitempty"`  // Optional per-column prefix length (MySQL SUB_PART; 0 = full column)
+	IndexType string   `json:"index_type,omitempty"` // Optional index type (e.g. BTREE, FULLTEXT, SPATIAL)
+	Unique    bool     `json:"unique,omitempty"`
 }
 
 // TableSummary holds lightweight table metadata (columns, primary keys, auto-increment PK flag)
@@ -77,6 +81,7 @@ type BatchTableSummaryAdapter interface {
 // TableSchema is the canonical, database-neutral representation of a business table.
 type TableSchema struct {
 	TableName    string          `json:"table_name"`
+	SourceDriver string          `json:"source_driver,omitempty"` // Originating DB driver ("mysql", "mariadb", "postgres", "sqlite") for homogeneous type fidelity
 	Columns      []ColumnSchema  `json:"columns"`
 	PrimaryKeys  []string        `json:"primary_keys"`
 	ForeignKeys  []ForeignKeyRef `json:"foreign_keys,omitempty"`
@@ -97,18 +102,21 @@ func (s *TableSchema) ColumnMap() map[string]ColumnSchema {
 // server, and console packages share a single canonical struct without circular imports.
 type ColumnCompatibilityIssue = model.ColumnCompatibilityIssue
 
-// SchemaDiff captures safe additive schema changes vs. unsafe destructive changes and column compatibility risks.
+// SchemaDiff captures safe additive/widening schema changes vs. unsafe destructive changes and column compatibility risks.
 type SchemaDiff struct {
-	TableName     string                     `json:"table_name"`
-	MissingTable  bool                       `json:"missing_table"`
-	AddedColumns  []ColumnSchema             `json:"added_columns,omitempty"`
-	UnsafeChanges []string                   `json:"unsafe_changes,omitempty"`
-	ColumnIssues  []ColumnCompatibilityIssue `json:"column_issues,omitempty"`
+	TableName       string                     `json:"table_name"`
+	MissingTable    bool                       `json:"missing_table"`
+	AddedColumns    []ColumnSchema             `json:"added_columns,omitempty"`
+	WidenedColumns  []ColumnSchema             `json:"widened_columns,omitempty"`  // Strictly lossless online widenings (e.g. VARCHAR(32)->255, INT->BIGINT, NOT NULL->NULL)
+	DroppedColumns  []string                   `json:"dropped_columns,omitempty"`  // Present on target but missing on source (never auto-dropped remotely)
+	ModifiedColumns []string                   `json:"modified_columns,omitempty"` // Non-widening column attribute/type changes requiring local trigger/cache refresh
+	UnsafeChanges   []string                   `json:"unsafe_changes,omitempty"`
+	ColumnIssues    []ColumnCompatibilityIssue `json:"column_issues,omitempty"`
 }
 
-// HasSafeChanges reports whether there is a safe additive DDL action (CREATE TABLE or ADD COLUMN).
+// HasSafeChanges reports whether there is a safe additive or lossless widening DDL action.
 func (d SchemaDiff) HasSafeChanges() bool {
-	return d.MissingTable || len(d.AddedColumns) > 0
+	return d.MissingTable || len(d.AddedColumns) > 0 || len(d.WidenedColumns) > 0
 }
 
 // HasNarrowingRisks reports whether any overlapping column has a precision, length, width, or type narrowing risk.
@@ -132,10 +140,50 @@ type SchemaIntrospectAdapter interface {
 	BuildAddColumnDDL(tableName string, col ColumnSchema) (string, error)
 }
 
+// SchemaModifyAdapter is optionally implemented by adapters that support safe online widening
+// ALTER TABLE MODIFY/ALTER COLUMN statements (MySQL/MariaDB, PostgreSQL).
+type SchemaModifyAdapter interface {
+	BuildModifyColumnDDL(tableName string, targetCol, desiredCol ColumnSchema) ([]string, error)
+}
+
+// SourceAwareSchemaDDLAdapter is optionally implemented by adapters (such as MySQLAdapter) that can
+// preserve lossless native column types when source and target share the same DB dialect family.
+type SourceAwareSchemaDDLAdapter interface {
+	BuildAddColumnDDLWithSource(sourceDriver, tableName string, col ColumnSchema) (string, error)
+	BuildModifyColumnDDLWithSource(sourceDriver, tableName string, targetCol, desiredCol ColumnSchema) ([]string, error)
+}
+
+// TriggerCoverageInspector is optionally implemented by trigger-capable DB adapters to list all
+// business tables that currently have active managed TreeSync triggers in O(1) catalog query.
+// Used by SchemaWatch to self-heal triggers lost after DROP TABLE + recreate or manual trigger drops.
+type TriggerCoverageInspector interface {
+	ListManagedTriggerTables(ctx context.Context) (map[string]bool, error)
+}
+
 var (
-	reTypeDims = regexp.MustCompile(`\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\)`)
-	rePlainNum = regexp.MustCompile(`^-?\d+(?:\.\d+)?$`)
+	reTypeDims             = regexp.MustCompile(`\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\)`)
+	rePlainNum             = regexp.MustCompile(`^-?\d+(?:\.\d+)?$`)
+	reCurrentTimestampFSP  = regexp.MustCompile(`^CURRENT_TIMESTAMP\([0-6]\)$`)
+	reMySQLOnUpdateTS      = regexp.MustCompile(`(?i)\bon\s+update\s+(current_timestamp(?:\([0-6]\))?)`)
+	reMySQLIntType         = regexp.MustCompile(`^(tinyint|smallint|mediumint|int|bigint)(?:\(\d{1,3}\))?(?:\s+unsigned)?$`)
+	reMySQLDecimalType     = regexp.MustCompile(`^decimal\((\d{1,2})(?:,(\d{1,2}))?\)(?:\s+unsigned)?$`)
+	reMySQLFloatType       = regexp.MustCompile(`^(float|double)(?:\(\d{1,2},\d{1,2}\))?(?:\s+unsigned)?$`)
+	reMySQLCharType        = regexp.MustCompile(`^(char|varchar)\((\d{1,5})\)$`)
+	reMySQLBinaryType      = regexp.MustCompile(`^(binary|varbinary)\((\d{1,5})\)$`)
+	reMySQLTemporalType    = regexp.MustCompile(`^(datetime|timestamp|time)(?:\(([0-6])\))?$`)
+	reMySQLYearType        = regexp.MustCompile(`^year(?:\(4\))?$`)
+	reMySQLBitType         = regexp.MustCompile(`^bit\((\d{1,2})\)$`)
+	reMySQLSpatialType     = regexp.MustCompile(`^(geometry|point|linestring|polygon|multipoint|multilinestring|multipolygon|geometrycollection)$`)
 )
+
+// NormalizeSafeMySQLOnUpdate extracts a safe MySQL ON UPDATE CURRENT_TIMESTAMP[(fsp)] clause from EXTRA.
+func NormalizeSafeMySQLOnUpdate(extra string) string {
+	m := reMySQLOnUpdateTS.FindStringSubmatch(strings.TrimSpace(extra))
+	if len(m) < 2 {
+		return ""
+	}
+	return strings.ToUpper(strings.TrimSpace(m[1]))
+}
 
 // ClassifyRawSQLType maps MySQL, MariaDB, PostgreSQL, and SQLite column types to a neutral LogicalType.
 func ClassifyRawSQLType(rawType string) (lt LogicalType, maxLen, precision, scale int) {
@@ -214,10 +262,16 @@ func NormalizeSafeDefault(raw string, lt LogicalType) string {
 		s = strings.TrimSpace(s[:idx])
 		upper = strings.ToUpper(s)
 	}
-	// Reject function calls / sequences except standard CURRENT_TIMESTAMP / NOW()
+	// Reject function calls / sequences except standard CURRENT_TIMESTAMP[(0-6)] / NOW()
 	if upper == "CURRENT_TIMESTAMP" || upper == "CURRENT_TIMESTAMP()" || upper == "NOW()" {
 		if lt == LogicalDateTime {
 			return "CURRENT_TIMESTAMP"
+		}
+		return ""
+	}
+	if reCurrentTimestampFSP.MatchString(upper) {
+		if lt == LogicalDateTime {
+			return upper
 		}
 		return ""
 	}
@@ -270,9 +324,9 @@ func NormalizeSafeDefault(raw string, lt LogicalType) string {
 	return ""
 }
 
-// DiffTableSchema compares source and target schemas and separates safe additive DDL
-// (missing table, added columns) from unsafe destructive changes (dropped columns, PK changes)
-// and per-column precision / scale / length / width / type narrowing risks.
+// DiffTableSchema compares source and target schemas and separates safe additive/widening DDL
+// (missing table, added columns, strictly lossless widened columns) from unsafe destructive changes
+// (dropped columns, PK changes) and per-column precision / scale / length / width / type narrowing risks.
 func DiffTableSchema(source, target *TableSchema) SchemaDiff {
 	diff := SchemaDiff{TableName: source.TableName}
 	if target == nil {
@@ -283,10 +337,20 @@ func DiffTableSchema(source, target *TableSchema) SchemaDiff {
 	srcCols := source.ColumnMap()
 
 	for _, col := range source.Columns {
+		if col.Generated {
+			continue
+		}
 		tgtCol, exists := tgtCols[strings.ToLower(col.Name)]
 		if !exists {
 			diff.AddedColumns = append(diff.AddedColumns, col)
 			continue
+		}
+		isPK := isPKCol(source.PrimaryKeys, col.Name) || isPKCol(target.PrimaryKeys, tgtCol.Name)
+		widened := IsSafeColumnWidening(col, tgtCol, isPK)
+		if widened {
+			diff.WidenedColumns = append(diff.WidenedColumns, col)
+		} else if !ColumnsStructurallyEqual(col, tgtCol) {
+			diff.ModifiedColumns = append(diff.ModifiedColumns, col.Name)
 		}
 		issues := compareColumnCompatibility(col, tgtCol)
 		for _, iss := range issues {
@@ -295,7 +359,11 @@ func DiffTableSchema(source, target *TableSchema) SchemaDiff {
 		}
 	}
 	for _, col := range target.Columns {
+		if col.Generated {
+			continue
+		}
 		if _, exists := srcCols[strings.ToLower(col.Name)]; !exists {
+			diff.DroppedColumns = append(diff.DroppedColumns, col.Name)
 			diff.UnsafeChanges = append(diff.UnsafeChanges, fmt.Sprintf("column %q exists on target but not on source (DROP COLUMN skipped for safety)", col.Name))
 		}
 	}
@@ -305,6 +373,344 @@ func DiffTableSchema(source, target *TableSchema) SchemaDiff {
 		diff.UnsafeChanges = append(diff.UnsafeChanges, fmt.Sprintf("primary key mismatch: source=(%s) target=(%s) (PK alteration skipped for safety)", srcPK, tgtPK))
 	}
 	return diff
+}
+
+func normalizedRawTypeBase(raw string) (base string, unsigned bool) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	unsigned = strings.Contains(norm, "unsigned")
+	base = norm
+	if idx := strings.IndexByte(base, '('); idx >= 0 {
+		base = strings.TrimSpace(base[:idx])
+	}
+	base = strings.TrimSpace(strings.ReplaceAll(base, "unsigned", ""))
+	base = strings.TrimSpace(strings.ReplaceAll(base, "zerofill", ""))
+	return base, unsigned
+}
+
+func textTierRank(raw string) int {
+	base, _ := normalizedRawTypeBase(raw)
+	switch base {
+	case "tinytext":
+		return 1
+	case "text":
+		return 2
+	case "mediumtext":
+		return 3
+	case "longtext", "clob":
+		return 4
+	default:
+		return 2
+	}
+}
+
+func blobTierRank(raw string) int {
+	base, _ := normalizedRawTypeBase(raw)
+	switch base {
+	case "tinyblob":
+		return 1
+	case "blob":
+		return 2
+	case "mediumblob":
+		return 3
+	case "longblob", "bytea":
+		return 4
+	default:
+		return 0
+	}
+}
+
+func floatWidthBits(raw string) int {
+	base, _ := normalizedRawTypeBase(raw)
+	switch base {
+	case "float", "float4", "real":
+		return 32
+	case "double", "double precision", "float8":
+		return 64
+	default:
+		return 64
+	}
+}
+
+func temporalKindAndFSP(col ColumnSchema) (kind string, fsp int) {
+	norm := strings.ToLower(strings.TrimSpace(col.RawType))
+	if m := reTypeDims.FindStringSubmatch(norm); len(m) >= 2 {
+		fsp, _ = strconv.Atoi(m[1])
+		if fsp < 0 {
+			fsp = 0
+		}
+		if fsp > 6 {
+			fsp = 6
+		}
+	}
+	base, _ := normalizedRawTypeBase(norm)
+	switch {
+	case strings.HasPrefix(base, "timestamp"):
+		return "timestamp", fsp
+	case strings.HasPrefix(base, "datetime"):
+		return "datetime", fsp
+	default:
+		return "", fsp
+	}
+}
+
+func stringBaseKind(raw string) string {
+	base, _ := normalizedRawTypeBase(raw)
+	switch {
+	case base == "enum":
+		return "enum"
+	case base == "set":
+		return "set"
+	case base == "char" || base == "character" || base == "bpchar":
+		return "char"
+	case strings.Contains(base, "varchar") || base == "character varying" || base == "nvarchar" || base == "":
+		return "varchar"
+	default:
+		return base
+	}
+}
+
+// IsSafeColumnWidening reports whether evolving an existing target column (tgt) into desired source column (src)
+// is strictly lossless online widening:
+//   - Never alters primary keys, generated columns, or auto_increment flags
+//   - Never narrows nullability (NULL -> NOT NULL)
+//   - Never converts signed -> unsigned or performs cross-family conversions (e.g. VARCHAR <-> INT)
+//   - Permits strictly wider lengths/tiers/integer widths/decimal precision/scale/temporal fsp and NOT NULL -> NULL
+func IsSafeColumnWidening(src, tgt ColumnSchema, isPK bool) bool {
+	if isPK || src.Generated || tgt.Generated || src.AutoInc != tgt.AutoInc {
+		return false
+	}
+	// Tightening NULL -> NOT NULL is never safe online.
+	if tgt.Nullable && !src.Nullable {
+		return false
+	}
+	nullRelaxed := !tgt.Nullable && src.Nullable
+
+	typeWidened := false
+	typeEquivalent := false
+
+	switch {
+	case src.LogicalType == LogicalString && tgt.LogicalType == LogicalString:
+		srcKind := stringBaseKind(src.RawType)
+		tgtKind := stringBaseKind(tgt.RawType)
+		if srcKind == "enum" || srcKind == "set" || tgtKind == "enum" || tgtKind == "set" {
+			if strings.EqualFold(strings.TrimSpace(src.RawType), strings.TrimSpace(tgt.RawType)) {
+				typeEquivalent = true
+			} else {
+				return false
+			}
+		} else if tgtKind == "varchar" && srcKind == "char" {
+			// VARCHAR -> CHAR changes trailing-space semantics and can truncate.
+			return false
+		} else if tgtKind == "char" && srcKind == "varchar" {
+			if src.MaxLen > 0 && tgt.MaxLen > 0 && src.MaxLen >= tgt.MaxLen {
+				typeWidened = true
+			} else {
+				return false
+			}
+		} else if srcKind == tgtKind {
+			if src.MaxLen > 0 && tgt.MaxLen > 0 {
+				if src.MaxLen > tgt.MaxLen {
+					typeWidened = true
+				} else if src.MaxLen == tgt.MaxLen {
+					typeEquivalent = true
+				} else {
+					return false
+				}
+			} else if src.MaxLen == tgt.MaxLen {
+				typeEquivalent = true
+			} else {
+				return false
+			}
+		} else {
+			return false
+		}
+
+	case tgt.LogicalType == LogicalString && src.LogicalType == LogicalText:
+		tgtKind := stringBaseKind(tgt.RawType)
+		if tgtKind == "enum" || tgtKind == "set" {
+			return false
+		}
+		typeWidened = true
+
+	case src.LogicalType == LogicalText && tgt.LogicalType == LogicalText:
+		srcRank := textTierRank(src.RawType)
+		tgtRank := textTierRank(tgt.RawType)
+		if srcRank > tgtRank {
+			typeWidened = true
+		} else if srcRank == tgtRank {
+			typeEquivalent = true
+		} else {
+			return false
+		}
+
+	case (src.LogicalType == LogicalInt || src.LogicalType == LogicalBigInt) && (tgt.LogicalType == LogicalInt || tgt.LogicalType == LogicalBigInt):
+		srcBits, srcUnsigned := intWidthBits(src)
+		tgtBits, tgtUnsigned := intWidthBits(tgt)
+		if srcBits <= 0 || tgtBits <= 0 {
+			return false
+		}
+		// Signed -> unsigned rejects negative values; never safe.
+		if !tgtUnsigned && srcUnsigned {
+			return false
+		}
+		if srcBits == tgtBits && srcUnsigned == tgtUnsigned {
+			typeEquivalent = true
+		} else if srcBits > tgtBits && (srcUnsigned == tgtUnsigned || (tgtUnsigned && !srcUnsigned)) {
+			// Same signedness with strictly wider bits, OR narrower unsigned -> wider signed (e.g. INT UNSIGNED -> BIGINT).
+			typeWidened = true
+		} else {
+			return false
+		}
+
+	case src.LogicalType == LogicalFloat && tgt.LogicalType == LogicalFloat:
+		srcBits := floatWidthBits(src.RawType)
+		tgtBits := floatWidthBits(tgt.RawType)
+		_, srcUnsigned := normalizedRawTypeBase(src.RawType)
+		_, tgtUnsigned := normalizedRawTypeBase(tgt.RawType)
+		if !tgtUnsigned && srcUnsigned {
+			return false
+		}
+		if srcBits > tgtBits {
+			typeWidened = true
+		} else if srcBits == tgtBits && srcUnsigned == tgtUnsigned {
+			typeEquivalent = true
+		} else {
+			return false
+		}
+
+	case src.LogicalType == LogicalDecimal && tgt.LogicalType == LogicalDecimal:
+		_, srcUnsigned := normalizedRawTypeBase(src.RawType)
+		_, tgtUnsigned := normalizedRawTypeBase(tgt.RawType)
+		if !tgtUnsigned && srcUnsigned {
+			return false
+		}
+		if src.Precision > 0 && tgt.Precision > 0 {
+			srcInt := src.Precision - src.Scale
+			tgtInt := tgt.Precision - tgt.Scale
+			if srcInt < tgtInt || src.Scale < tgt.Scale {
+				return false
+			}
+			if srcInt > tgtInt || src.Scale > tgt.Scale || (tgtUnsigned && !srcUnsigned) {
+				typeWidened = true
+			} else {
+				typeEquivalent = true
+			}
+		} else if src.Precision == 0 && tgt.Precision > 0 {
+			typeWidened = true
+		} else if src.Precision == 0 && tgt.Precision == 0 {
+			typeEquivalent = true
+		} else {
+			return false
+		}
+
+	case tgt.LogicalType == LogicalDate && src.LogicalType == LogicalDateTime:
+		typeWidened = true
+
+	case src.LogicalType == LogicalDateTime && tgt.LogicalType == LogicalDateTime:
+		srcKind, srcFSP := temporalKindAndFSP(src)
+		tgtKind, tgtFSP := temporalKindAndFSP(tgt)
+		// Avoid silent TIMESTAMP <-> DATETIME conversion on homogeneous MySQL (timezone semantics differ).
+		if srcKind != "" && tgtKind != "" && srcKind != tgtKind {
+			return false
+		}
+		if srcFSP > tgtFSP {
+			typeWidened = true
+		} else if srcFSP == tgtFSP {
+			typeEquivalent = true
+		} else {
+			return false
+		}
+
+	case src.LogicalType == LogicalBytes && tgt.LogicalType == LogicalBytes:
+		srcBlob := blobTierRank(src.RawType)
+		tgtBlob := blobTierRank(tgt.RawType)
+		if srcBlob > 0 && tgtBlob > 0 {
+			if srcBlob > tgtBlob {
+				typeWidened = true
+			} else if srcBlob == tgtBlob {
+				typeEquivalent = true
+			} else {
+				return false
+			}
+		} else if srcBlob > 0 && tgtBlob == 0 {
+			// BINARY/VARBINARY -> *BLOB
+			typeWidened = true
+		} else if srcBlob == 0 && tgtBlob == 0 {
+			srcBase, _ := normalizedRawTypeBase(src.RawType)
+			tgtBase, _ := normalizedRawTypeBase(tgt.RawType)
+			if tgtBase == "varbinary" && srcBase == "binary" {
+				return false
+			}
+			if src.MaxLen > 0 && tgt.MaxLen > 0 {
+				if src.MaxLen > tgt.MaxLen || (tgtBase == "binary" && srcBase == "varbinary" && src.MaxLen >= tgt.MaxLen) {
+					typeWidened = true
+				} else if src.MaxLen == tgt.MaxLen && srcBase == tgtBase {
+					typeEquivalent = true
+				} else {
+					return false
+				}
+			} else if src.MaxLen == tgt.MaxLen && srcBase == tgtBase {
+				typeEquivalent = true
+			} else {
+				return false
+			}
+		} else {
+			return false
+		}
+
+	case src.LogicalType == tgt.LogicalType:
+		if strings.EqualFold(strings.TrimSpace(src.RawType), strings.TrimSpace(tgt.RawType)) {
+			typeEquivalent = true
+		} else {
+			return false
+		}
+
+	default:
+		return false
+	}
+
+	return typeWidened || (typeEquivalent && nullRelaxed)
+}
+
+// ColumnsStructurallyEqual reports whether two ColumnSchemas have identical name, type, dimensions,
+// nullability, default, auto_increment, generated, and on_update properties.
+func ColumnsStructurallyEqual(a, b ColumnSchema) bool {
+	return strings.EqualFold(a.Name, b.Name) &&
+		a.LogicalType == b.LogicalType &&
+		strings.EqualFold(strings.TrimSpace(a.RawType), strings.TrimSpace(b.RawType)) &&
+		a.MaxLen == b.MaxLen &&
+		a.Precision == b.Precision &&
+		a.Scale == b.Scale &&
+		a.Nullable == b.Nullable &&
+		a.DefaultVal == b.DefaultVal &&
+		a.AutoInc == b.AutoInc &&
+		a.Generated == b.Generated &&
+		strings.EqualFold(strings.TrimSpace(a.OnUpdate), strings.TrimSpace(b.OnUpdate))
+}
+
+// SchemaNeedsLocalTriggerOrCacheRefresh reports whether live differs from prev in any way that
+// could stale local CDC triggers (column added/dropped/renamed/type-changed/PK changed) or schema caches.
+func SchemaNeedsLocalTriggerOrCacheRefresh(live, prev *TableSchema) bool {
+	if live == nil || prev == nil {
+		return live != prev
+	}
+	if len(live.PrimaryKeys) != len(prev.PrimaryKeys) {
+		return true
+	}
+	for i := range live.PrimaryKeys {
+		if !strings.EqualFold(live.PrimaryKeys[i], prev.PrimaryKeys[i]) {
+			return true
+		}
+	}
+	if len(live.Columns) != len(prev.Columns) {
+		return true
+	}
+	for i := range live.Columns {
+		if !ColumnsStructurallyEqual(live.Columns[i], prev.Columns[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 func formatColumnTypeLabel(c ColumnSchema) string {
@@ -429,6 +835,12 @@ func compareColumnCompatibility(src, tgt ColumnSchema) []ColumnCompatibilityIssu
 		add("string_length_narrowing", "error",
 			fmt.Sprintf("column %q character length narrowed: unbounded source %s -> bounded target %s (truncation risk)", src.Name, srcLabel, tgtLabel))
 
+	case src.LogicalType == LogicalText && tgt.LogicalType == LogicalText:
+		if textTierRank(src.RawType) > textTierRank(tgt.RawType) {
+			add("string_length_narrowing", "error",
+				fmt.Sprintf("column %q text storage tier narrowed: source %s -> target %s (truncation risk)", src.Name, srcLabel, tgtLabel))
+		}
+
 	case src.LogicalType == LogicalString && tgt.LogicalType == LogicalString:
 		if src.MaxLen > 0 && tgt.MaxLen > 0 && tgt.MaxLen < src.MaxLen {
 			add("string_length_narrowing", "error",
@@ -437,10 +849,23 @@ func compareColumnCompatibility(src, tgt ColumnSchema) []ColumnCompatibilityIssu
 		}
 
 	case src.LogicalType == LogicalBytes && tgt.LogicalType == LogicalBytes:
-		if src.MaxLen > 0 && tgt.MaxLen > 0 && tgt.MaxLen < src.MaxLen {
+		srcBlob := blobTierRank(src.RawType)
+		tgtBlob := blobTierRank(tgt.RawType)
+		if srcBlob > 0 && tgtBlob > 0 && tgtBlob < srcBlob {
+			add("bytes_length_narrowing", "error",
+				fmt.Sprintf("column %q blob storage tier narrowed: source %s -> target %s (truncation risk)", src.Name, srcLabel, tgtLabel))
+		} else if src.MaxLen > 0 && tgt.MaxLen > 0 && tgt.MaxLen < src.MaxLen {
 			add("bytes_length_narrowing", "error",
 				fmt.Sprintf("column %q binary length narrowed: source %s (max %d) -> target %s (max %d, truncation risk)",
 					src.Name, srcLabel, src.MaxLen, tgtLabel, tgt.MaxLen))
+		}
+
+	case src.LogicalType == LogicalDateTime && tgt.LogicalType == LogicalDateTime:
+		_, srcFSP := temporalKindAndFSP(src)
+		_, tgtFSP := temporalKindAndFSP(tgt)
+		if srcFSP > tgtFSP {
+			add("temporal_precision_narrowing", "warning",
+				fmt.Sprintf("column %q fractional seconds narrowed: source %s -> target %s (sub-second truncation)", src.Name, srcLabel, tgtLabel))
 		}
 
 	case src.LogicalType == LogicalDateTime && tgt.LogicalType == LogicalDate:
@@ -613,11 +1038,14 @@ func formatDefaultForDialect(def string, lt LogicalType, dialect string) string 
 	if s == "" {
 		return ""
 	}
-	if s == "CURRENT_TIMESTAMP" {
+	if strings.HasPrefix(s, "CURRENT_TIMESTAMP") {
 		if dialect == "postgres" {
 			return "NOW()"
 		}
-		return "CURRENT_TIMESTAMP"
+		if dialect == "sqlite" {
+			return "CURRENT_TIMESTAMP"
+		}
+		return s
 	}
 	if lt == LogicalBool {
 		lower := strings.ToLower(s)
@@ -671,7 +1099,7 @@ func validateSchemaIdentifiers(schema *TableSchema) error {
 }
 
 // BuildMySQLCreateTableDDL translates a neutral TableSchema into version-adaptive MySQL/MariaDB DDL
-// (honoring MySQL 5.6 767B index limits and JSON fallback automatically).
+// (preserving exact homogeneous MySQL types, prefix/fulltext/spatial indexes, and honoring MySQL 5.6 767B limits & JSON fallback).
 func BuildMySQLCreateTableDDL(info MySQLServerInfo, schema *TableSchema) ([]string, error) {
 	if err := validateSchemaIdentifiers(schema); err != nil {
 		return nil, err
@@ -682,15 +1110,25 @@ func BuildMySQLCreateTableDDL(info MySQLServerInfo, schema *TableSchema) ([]stri
 			fkColSet[strings.ToLower(fc)] = true
 		}
 	}
+	colSQLTypes := make(map[string]string, len(schema.Columns))
+	activeCols := make(map[string]bool, len(schema.Columns))
 	var colDefs []string
 	for _, col := range schema.Columns {
+		if col.Generated {
+			continue
+		}
 		isPK := isPKCol(schema.PrimaryKeys, col.Name)
 		isIndexedKey := isPK || fkColSet[strings.ToLower(col.Name)]
-		def, err := buildMySQLColDef(info, col, isPK, isIndexedKey, len(schema.PrimaryKeys), false)
+		def, sqlType, err := buildMySQLColDefWithType(info, schema.SourceDriver, col, isPK, isIndexedKey, len(schema.PrimaryKeys), false)
 		if err != nil {
 			return nil, err
 		}
+		colSQLTypes[strings.ToLower(col.Name)] = sqlType
+		activeCols[strings.ToLower(col.Name)] = true
 		colDefs = append(colDefs, def)
+	}
+	if len(colDefs) == 0 {
+		return nil, fmt.Errorf("table %q has no non-generated columns", schema.TableName)
 	}
 	if len(schema.PrimaryKeys) > 0 {
 		quotedPKs := make([]string, len(schema.PrimaryKeys))
@@ -703,21 +1141,53 @@ func BuildMySQLCreateTableDDL(info MySQLServerInfo, schema *TableSchema) ([]stri
 		if idx.Name == "" || len(idx.Columns) == 0 || ValidateIdentifier(idx.Name) != nil {
 			continue
 		}
+		idxType := strings.ToUpper(strings.TrimSpace(idx.IndexType))
 		valid := true
 		qCols := make([]string, len(idx.Columns))
 		for i, c := range idx.Columns {
-			if ValidateIdentifier(c) != nil {
+			if ValidateIdentifier(c) != nil || !activeCols[strings.ToLower(c)] {
 				valid = false
 				break
 			}
-			qCols[i] = fmt.Sprintf("`%s`", c)
+			colTypeUpper := strings.ToUpper(colSQLTypes[strings.ToLower(c)])
+			// MySQL cannot create direct B-Tree indexes on JSON columns.
+			if colTypeUpper == "JSON" && idxType != "FULLTEXT" {
+				valid = false
+				break
+			}
+			subPart := 0
+			if i < len(idx.SubParts) && idx.SubParts[i] > 0 {
+				subPart = idx.SubParts[i]
+			}
+			if idxType != "FULLTEXT" && idxType != "SPATIAL" && mysqlTypeRequiresIndexPrefix(colTypeUpper) {
+				maxPrefix := 255
+				if !info.SupportsLargePrefix {
+					maxPrefix = 191 / max(1, len(idx.Columns))
+					if maxPrefix < 32 {
+						maxPrefix = 32
+					}
+				}
+				if subPart <= 0 || (!info.SupportsLargePrefix && subPart > maxPrefix) {
+					subPart = maxPrefix
+				}
+			}
+			if subPart > 0 && idxType != "FULLTEXT" && idxType != "SPATIAL" {
+				qCols[i] = fmt.Sprintf("`%s`(%d)", c, subPart)
+			} else {
+				qCols[i] = fmt.Sprintf("`%s`", c)
+			}
 		}
 		if !valid {
 			continue
 		}
-		if idx.Unique {
+		switch {
+		case idxType == "FULLTEXT":
+			colDefs = append(colDefs, fmt.Sprintf("FULLTEXT KEY `%s` (%s)", idx.Name, strings.Join(qCols, ", ")))
+		case idxType == "SPATIAL":
+			colDefs = append(colDefs, fmt.Sprintf("SPATIAL KEY `%s` (%s)", idx.Name, strings.Join(qCols, ", ")))
+		case idx.Unique:
 			colDefs = append(colDefs, fmt.Sprintf("UNIQUE KEY `%s` (%s)", idx.Name, strings.Join(qCols, ", ")))
-		} else {
+		default:
 			colDefs = append(colDefs, fmt.Sprintf("KEY `%s` (%s)", idx.Name, strings.Join(qCols, ", ")))
 		}
 	}
@@ -733,7 +1203,7 @@ func BuildMySQLCreateTableDDL(info MySQLServerInfo, schema *TableSchema) ([]stri
 		qCols := make([]string, len(fk.Columns))
 		qRefs := make([]string, len(fk.RefColumns))
 		for i := range fk.Columns {
-			if ValidateIdentifier(fk.Columns[i]) != nil || ValidateIdentifier(fk.RefColumns[i]) != nil {
+			if ValidateIdentifier(fk.Columns[i]) != nil || ValidateIdentifier(fk.RefColumns[i]) != nil || !activeCols[strings.ToLower(fk.Columns[i])] {
 				valid = false
 				break
 			}
@@ -754,32 +1224,279 @@ func BuildMySQLCreateTableDDL(info MySQLServerInfo, schema *TableSchema) ([]stri
 
 // BuildMySQLAddColumnDDL generates a safe ALTER TABLE ADD COLUMN statement for MySQL/MariaDB.
 func BuildMySQLAddColumnDDL(info MySQLServerInfo, tableName string, col ColumnSchema) (string, error) {
+	return BuildMySQLAddColumnDDLWithSource(info, "", tableName, col)
+}
+
+// BuildMySQLAddColumnDDLWithSource generates a safe ALTER TABLE ADD COLUMN statement preserving
+// native MySQL types when originating from MySQL/MariaDB.
+func BuildMySQLAddColumnDDLWithSource(info MySQLServerInfo, sourceDriver, tableName string, col ColumnSchema) (string, error) {
 	if err := ValidateIdentifier(tableName); err != nil {
 		return "", err
 	}
 	if err := ValidateIdentifier(col.Name); err != nil {
 		return "", err
 	}
-	def, err := buildMySQLColDef(info, col, false, false, 1, true)
+	if col.Generated {
+		return "", fmt.Errorf("skipping generated column %s.%s", tableName, col.Name)
+	}
+	def, _, err := buildMySQLColDefWithType(info, sourceDriver, col, false, false, 1, true)
 	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("ALTER TABLE `%s` ADD COLUMN %s", tableName, def), nil
 }
 
+// BuildMySQLModifyColumnDDL generates a strictly lossless widening ALTER TABLE MODIFY COLUMN statement
+// for MySQL/MariaDB after re-validating IsSafeColumnWidening(desiredCol, targetCol, false).
+func BuildMySQLModifyColumnDDL(info MySQLServerInfo, sourceDriver, tableName string, targetCol, desiredCol ColumnSchema) ([]string, error) {
+	if err := ValidateIdentifier(tableName); err != nil {
+		return nil, err
+	}
+	if err := ValidateIdentifier(desiredCol.Name); err != nil {
+		return nil, err
+	}
+	if !IsSafeColumnWidening(desiredCol, targetCol, false) {
+		return nil, nil
+	}
+	merged := desiredCol
+	if merged.Comment == "" {
+		merged.Comment = targetCol.Comment
+	}
+	if merged.OnUpdate == "" {
+		merged.OnUpdate = targetCol.OnUpdate
+	}
+	def, _, err := buildMySQLColDefWithType(info, sourceDriver, merged, false, false, 1, false)
+	if err != nil {
+		return nil, err
+	}
+	return []string{fmt.Sprintf("ALTER TABLE `%s` MODIFY COLUMN %s", tableName, def)}, nil
+}
+
+func mysqlTypeRequiresIndexPrefix(upperSQLType string) bool {
+	return strings.Contains(upperSQLType, "TEXT") || strings.Contains(upperSQLType, "BLOB")
+}
+
+func isHomogeneousMySQLSource(sourceDriver string) bool {
+	d := strings.ToLower(strings.TrimSpace(sourceDriver))
+	return d == "mysql" || d == "mariadb"
+}
+
+func isExplicitForeignDriver(sourceDriver string) bool {
+	d := strings.ToLower(strings.TrimSpace(sourceDriver))
+	return d != "" && d != "mysql" && d != "mariadb"
+}
+
+func validateMySQLEnumOrSet(raw string) (string, bool) {
+	norm := strings.TrimSpace(raw)
+	lower := strings.ToLower(norm)
+	var kw string
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "enum(") && strings.HasSuffix(norm, ")"):
+		kw = "ENUM"
+		rest = norm[5 : len(norm)-1]
+	case strings.HasPrefix(lower, "set(") && strings.HasSuffix(norm, ")"):
+		kw = "SET"
+		rest = norm[4 : len(norm)-1]
+	default:
+		return "", false
+	}
+	if rest == "" || strings.ContainsAny(rest, ";\r\n\x00") || strings.Contains(rest, "--") || strings.Contains(rest, "/*") {
+		return "", false
+	}
+	// Strictly parse comma-separated single-quoted literals.
+	i := 0
+	count := 0
+	for i < len(rest) {
+		for i < len(rest) && rest[i] == ' ' {
+			i++
+		}
+		if i >= len(rest) || rest[i] != '\'' {
+			return "", false
+		}
+		i++
+		closed := false
+		for i < len(rest) {
+			if rest[i] == '\\' {
+				if i+1 >= len(rest) {
+					return "", false
+				}
+				i += 2
+				continue
+			}
+			if rest[i] == '\'' {
+				if i+1 < len(rest) && rest[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				i++
+				closed = true
+				break
+			}
+			i++
+		}
+		if !closed {
+			return "", false
+		}
+		count++
+		for i < len(rest) && rest[i] == ' ' {
+			i++
+		}
+		if i == len(rest) {
+			break
+		}
+		if rest[i] != ',' {
+			return "", false
+		}
+		i++
+	}
+	if count == 0 {
+		return "", false
+	}
+	return kw + "(" + rest + ")", true
+}
+
+func sanitizeMySQLNativeType(info MySQLServerInfo, sourceDriver string, col ColumnSchema, isPK, isIndexedKey bool, pkCount int) (string, bool) {
+	if isExplicitForeignDriver(sourceDriver) {
+		return "", false
+	}
+	raw := strings.TrimSpace(col.RawType)
+	if raw == "" || strings.ContainsAny(raw, ";\r\n\x00`") || strings.Contains(raw, "--") || strings.Contains(raw, "/*") {
+		return "", false
+	}
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	lower := strings.ToLower(collapsed)
+
+	// Enum / Set preserve literal list verbatim after strict lexical validation.
+	if strings.HasPrefix(lower, "enum(") || strings.HasPrefix(lower, "set(") {
+		return validateMySQLEnumOrSet(collapsed)
+	}
+
+	switch lower {
+	case "tinytext", "text", "mediumtext", "longtext":
+		if isIndexedKey {
+			return "", false // Let mysqlTypeForLogical cap PK/FK text safely
+		}
+		// Preserve exact text tier (e.g. MEDIUMTEXT / LONGTEXT) instead of downgrading to 64KB TEXT.
+		if lower == "text" && !isHomogeneousMySQLSource(sourceDriver) {
+			return "TEXT", true
+		}
+		return strings.ToUpper(lower), true
+	case "tinyblob", "blob", "mediumblob", "longblob":
+		// When sourceDriver is unknown (legacy single-col DDL), keep SQLite "BLOB" as LONGBLOB
+		// unless explicitly known to be MySQL/MariaDB or a MySQL-specific tier (tiny/medium/long).
+		if lower == "blob" && !isHomogeneousMySQLSource(sourceDriver) {
+			return "", false
+		}
+		return strings.ToUpper(lower), true
+	case "json":
+		if info.SupportsJSONObject {
+			return "JSON", true
+		}
+		return "LONGTEXT", true
+	case "date":
+		return "DATE", true
+	}
+
+	if reMySQLIntType.MatchString(lower) {
+		return strings.ToUpper(lower), true
+	}
+	if m := reMySQLDecimalType.FindStringSubmatch(lower); len(m) >= 2 {
+		p, _ := strconv.Atoi(m[1])
+		s := 0
+		if len(m) >= 3 && m[2] != "" {
+			s, _ = strconv.Atoi(m[2])
+		}
+		if p >= 1 && p <= 65 && s >= 0 && s <= p && s <= 30 {
+			return strings.ToUpper(lower), true
+		}
+	}
+	if reMySQLFloatType.MatchString(lower) {
+		return strings.ToUpper(lower), true
+	}
+	if m := reMySQLCharType.FindStringSubmatch(lower); len(m) == 3 {
+		kw := strings.ToUpper(m[1])
+		n, _ := strconv.Atoi(m[2])
+		maxAllowed := 16383
+		if kw == "CHAR" {
+			maxAllowed = 255
+		}
+		if n >= 1 && n <= maxAllowed {
+			if isIndexedKey && !info.SupportsLargePrefix {
+				limit := 191
+				if isPK && pkCount > 1 {
+					limit = 191 / pkCount
+					if limit < 32 {
+						limit = 32
+					}
+				}
+				if n > limit {
+					n = limit
+				}
+			}
+			return fmt.Sprintf("%s(%d)", kw, n), true
+		}
+	}
+	if m := reMySQLBinaryType.FindStringSubmatch(lower); len(m) == 3 {
+		kw := strings.ToUpper(m[1])
+		n, _ := strconv.Atoi(m[2])
+		maxAllowed := 65535
+		if kw == "BINARY" {
+			maxAllowed = 255
+		}
+		if n >= 1 && n <= maxAllowed {
+			return fmt.Sprintf("%s(%d)", kw, n), true
+		}
+	}
+	if reMySQLTemporalType.MatchString(lower) {
+		return strings.ToUpper(lower), true
+	}
+	if reMySQLYearType.MatchString(lower) {
+		return "YEAR", true
+	}
+	if m := reMySQLBitType.FindStringSubmatch(lower); len(m) == 2 {
+		n, _ := strconv.Atoi(m[1])
+		if n >= 1 && n <= 64 {
+			return fmt.Sprintf("BIT(%d)", n), true
+		}
+	}
+	if reMySQLSpatialType.MatchString(lower) && isHomogeneousMySQLSource(sourceDriver) {
+		return strings.ToUpper(lower), true
+	}
+	return "", false
+}
+
 func buildMySQLColDef(info MySQLServerInfo, col ColumnSchema, isPK, isIndexedKey bool, pkCount int, forAlter bool) (string, error) {
-	sqlType := mysqlTypeForLogical(info, col, isPK, isIndexedKey, pkCount)
+	def, _, err := buildMySQLColDefWithType(info, "", col, isPK, isIndexedKey, pkCount, forAlter)
+	return def, err
+}
+
+func buildMySQLColDefWithType(info MySQLServerInfo, sourceDriver string, col ColumnSchema, isPK, isIndexedKey bool, pkCount int, forAlter bool) (string, string, error) {
+	sqlType, ok := sanitizeMySQLNativeType(info, sourceDriver, col, isPK, isIndexedKey, pkCount)
+	if !ok {
+		sqlType = mysqlTypeForLogical(info, col, isPK, isIndexedKey, pkCount)
+	}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("`%s` %s", col.Name, sqlType))
 
 	defVal := formatDefaultForDialect(col.DefaultVal, col.LogicalType, "mysql")
+	// MySQL forbids DEFAULT on TEXT/BLOB/JSON/GEOMETRY columns.
+	upperType := strings.ToUpper(sqlType)
+	forbidsDefault := mysqlTypeRequiresIndexPrefix(upperType) || upperType == "JSON" || reMySQLSpatialType.MatchString(strings.ToLower(upperType))
+	if forbidsDefault {
+		defVal = ""
+	}
 	nullable := col.Nullable
 	if isPK {
 		nullable = false
 	}
 	if forAlter && !nullable && defVal == "" {
-		if zeroDef := safeZeroDefaultSQL(col.LogicalType, "mysql"); zeroDef != "" {
-			defVal = zeroDef
+		if !forbidsDefault {
+			if zeroDef := safeZeroDefaultSQL(col.LogicalType, "mysql"); zeroDef != "" {
+				defVal = zeroDef
+			} else {
+				nullable = true
+			}
 		} else {
 			// MySQL forbids DEFAULT on TEXT/JSON/BLOB -> allow NULL when altering existing non-empty table
 			nullable = true
@@ -795,12 +1512,17 @@ func buildMySQLColDef(info MySQLServerInfo, col ColumnSchema, isPK, isIndexedKey
 	} else if defVal != "" {
 		b.WriteString(" DEFAULT " + defVal)
 	}
+	if col.OnUpdate != "" && col.LogicalType == LogicalDateTime {
+		if onUpd := NormalizeSafeMySQLOnUpdate("ON UPDATE " + col.OnUpdate); onUpd != "" {
+			b.WriteString(" ON UPDATE " + onUpd)
+		}
+	}
 	if col.Comment != "" {
 		safeComment := strings.ReplaceAll(col.Comment, "\\", "\\\\")
 		safeComment = strings.ReplaceAll(safeComment, "'", "''")
 		b.WriteString(" COMMENT '" + safeComment + "'")
 	}
-	return b.String(), nil
+	return b.String(), sqlType, nil
 }
 
 func mysqlTypeForLogical(info MySQLServerInfo, col ColumnSchema, isPK, isIndexedKey bool, pkCount int) string {
@@ -881,15 +1603,23 @@ func BuildPostgresCreateTableDDL(bizSchema string, schema *TableSchema) ([]strin
 	}
 	tbl := qualifyPGIdent(bizSchema, schema.TableName)
 
+	activeCols := make(map[string]bool, len(schema.Columns))
 	var colDefs []string
 	var comments []string
 	for _, col := range schema.Columns {
+		if col.Generated {
+			continue
+		}
+		activeCols[strings.ToLower(col.Name)] = true
 		def := buildPostgresColDef(col, isPKCol(schema.PrimaryKeys, col.Name), len(schema.PrimaryKeys), false)
 		colDefs = append(colDefs, def)
 		if col.Comment != "" {
 			comments = append(comments, fmt.Sprintf(`COMMENT ON COLUMN %s."%s" IS '%s'`,
 				tbl, col.Name, strings.ReplaceAll(col.Comment, "'", "''")))
 		}
+	}
+	if len(colDefs) == 0 {
+		return nil, fmt.Errorf("table %q has no non-generated columns", schema.TableName)
 	}
 	if len(schema.PrimaryKeys) > 0 {
 		qPKs := make([]string, len(schema.PrimaryKeys))
@@ -933,7 +1663,7 @@ func BuildPostgresCreateTableDDL(bizSchema string, schema *TableSchema) ([]strin
 		valid := true
 		qCols := make([]string, len(idx.Columns))
 		for i, c := range idx.Columns {
-			if ValidateIdentifier(c) != nil {
+			if ValidateIdentifier(c) != nil || !activeCols[strings.ToLower(c)] {
 				valid = false
 				break
 			}
@@ -964,8 +1694,41 @@ func BuildPostgresAddColumnDDL(bizSchema, tableName string, col ColumnSchema) (s
 	if err := ValidateIdentifier(col.Name); err != nil {
 		return "", err
 	}
+	if col.Generated {
+		return "", fmt.Errorf("skipping generated column %s.%s", tableName, col.Name)
+	}
 	def := buildPostgresColDef(col, false, 1, true)
 	return fmt.Sprintf("ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s", qualifyPGIdent(bizSchema, tableName), def), nil
+}
+
+// BuildPostgresModifyColumnDDL generates strictly lossless widening ALTER TABLE ALTER COLUMN statements
+// for PostgreSQL after re-validating IsSafeColumnWidening(desiredCol, targetCol, false).
+func BuildPostgresModifyColumnDDL(bizSchema, tableName string, targetCol, desiredCol ColumnSchema) ([]string, error) {
+	if err := ValidateIdentifier(tableName); err != nil {
+		return nil, err
+	}
+	if err := ValidateIdentifier(desiredCol.Name); err != nil {
+		return nil, err
+	}
+	if bizSchema != "" {
+		if err := ValidateIdentifier(bizSchema); err != nil {
+			return nil, err
+		}
+	}
+	if !IsSafeColumnWidening(desiredCol, targetCol, false) {
+		return nil, nil
+	}
+	tbl := qualifyPGIdent(bizSchema, tableName)
+	var stmts []string
+	wantType := postgresTypeForLogical(desiredCol)
+	curType := postgresTypeForLogical(targetCol)
+	if !strings.EqualFold(wantType, curType) {
+		stmts = append(stmts, fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN "%s" TYPE %s`, tbl, desiredCol.Name, wantType))
+	}
+	if !targetCol.Nullable && desiredCol.Nullable {
+		stmts = append(stmts, fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN "%s" DROP NOT NULL`, tbl, desiredCol.Name))
+	}
+	return stmts, nil
 }
 
 func buildPostgresColDef(col ColumnSchema, isPK bool, pkCount int, forAlter bool) string {
@@ -1040,15 +1803,23 @@ func BuildSQLiteCreateTableDDL(schema *TableSchema) ([]string, error) {
 	if err := validateSchemaIdentifiers(schema); err != nil {
 		return nil, err
 	}
+	activeCols := make(map[string]bool, len(schema.Columns))
 	var colDefs []string
 	inlineSingleAutoPK := false
 	for _, col := range schema.Columns {
+		if col.Generated {
+			continue
+		}
+		activeCols[strings.ToLower(col.Name)] = true
 		isPK := isPKCol(schema.PrimaryKeys, col.Name)
 		if isPK && len(schema.PrimaryKeys) == 1 && col.AutoInc && (col.LogicalType == LogicalInt || col.LogicalType == LogicalBigInt) {
 			inlineSingleAutoPK = true
 		}
 		def := buildSQLiteColDef(col, isPK, len(schema.PrimaryKeys), false)
 		colDefs = append(colDefs, def)
+	}
+	if len(colDefs) == 0 {
+		return nil, fmt.Errorf("table %q has no non-generated columns", schema.TableName)
 	}
 	if len(schema.PrimaryKeys) > 0 && !inlineSingleAutoPK {
 		qPKs := make([]string, len(schema.PrimaryKeys))
@@ -1092,7 +1863,7 @@ func BuildSQLiteCreateTableDDL(schema *TableSchema) ([]string, error) {
 		valid := true
 		qCols := make([]string, len(idx.Columns))
 		for i, c := range idx.Columns {
-			if ValidateIdentifier(c) != nil {
+			if ValidateIdentifier(c) != nil || !activeCols[strings.ToLower(c)] {
 				valid = false
 				break
 			}
@@ -1118,6 +1889,9 @@ func BuildSQLiteAddColumnDDL(tableName string, col ColumnSchema) (string, error)
 	}
 	if err := ValidateIdentifier(col.Name); err != nil {
 		return "", err
+	}
+	if col.Generated {
+		return "", fmt.Errorf("skipping generated column %s.%s", tableName, col.Name)
 	}
 	def := buildSQLiteColDef(col, false, 1, true)
 	return fmt.Sprintf(`ALTER TABLE "%s" ADD COLUMN %s`, tableName, def), nil

@@ -34,7 +34,13 @@ func TestRulePreviewCoverageAndVersionedPublish(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	handler := NewServerWithOptions(mgr, ServerOptions{AdminToken: "preview-admin", ReadOnlyToken: "preview-reader"}).Handler()
+	handler := NewServerWithOptions(mgr, ServerOptions{
+		DefaultAdminUsername:           "admin",
+		DefaultAdminPassword:           "PreviewAdmin#2026",
+		DefaultAdminMustChangePassword: boolPtr(false),
+	}).Handler()
+	admin, _ := testLogin(t, handler, "admin", "PreviewAdmin#2026")
+	reader, _ := testCreateAndLoginUser(t, handler, admin, "preview_reader", "PreviewReadInit#1", "PreviewRead#2026", "viewer")
 	post := func(path, token string, rule rules.SyncRule, status int) []byte {
 		t.Helper()
 		body, err := json.Marshal(rule)
@@ -52,7 +58,6 @@ func TestRulePreviewCoverageAndVersionedPublish(t *testing.T) {
 	}
 	const rulePath = "/api/v1/rules"
 	const previewPath = rulePath + "/preview"
-	const admin = "preview-admin"
 	explicit := rules.SyncRule{ID: "preview-explicit", TableName: "preview_explicit", PrimaryKey: "id", Enabled: true}
 	post(rulePath, admin, explicit, http.StatusOK)
 	before := mgr.Config().Version
@@ -60,7 +65,7 @@ func TestRulePreviewCoverageAndVersionedPublish(t *testing.T) {
 		ID: "preview-wildcard", TableName: "preview_*", ExcludeTables: []string{"preview_excluded"},
 		Enabled: true, ScopeType: rules.ScopeBroadcast, Direction: rules.DirectionDownOnly,
 	}
-	post(previewPath, "preview-reader", draft, http.StatusForbidden)
+	post(previewPath, reader, draft, http.StatusForbidden)
 	var preview cluster.RuleImpactPreview
 	if err := json.Unmarshal(post(previewPath, admin, draft, http.StatusOK), &preview); err != nil {
 		t.Fatal(err)

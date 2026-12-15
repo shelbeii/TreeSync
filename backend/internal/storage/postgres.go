@@ -252,7 +252,7 @@ func (a *PostgresAdapter) bizTable(tableName string) string {
 }
 
 // BuildPostgresSystemTableDDLs generates the complete PostgreSQL initialization DDL script
-// (optional CREATE SCHEMA, all 9 _sync_* sidecar tables, indexes, and full Chinese COMMENTs).
+// (optional CREATE SCHEMA, all _sync_* sidecar tables, indexes, and full Chinese COMMENTs).
 func BuildPostgresSystemTableDDLs(metaSchema string) ([]string, error) {
 	metaSchema = strings.TrimSpace(metaSchema)
 	if metaSchema != "" {
@@ -400,6 +400,36 @@ func BuildPostgresSystemTableDDLs(metaSchema string) ([]string, error) {
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`, q("_sync_config_store")),
 		fmt.Sprintf(`COMMENT ON TABLE %s IS 'TreeSync 集群拓扑与同步规则持久化配置表（保证 Web 控制台在线修改重启不丢失）'`, q("_sync_config_store")),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+			user_id VARCHAR(64) PRIMARY KEY,
+			username VARCHAR(64) NOT NULL UNIQUE,
+			display_name VARCHAR(128) NOT NULL DEFAULT '',
+			password_hash VARCHAR(255) NOT NULL,
+			role VARCHAR(32) NOT NULL DEFAULT 'viewer',
+			enabled SMALLINT NOT NULL DEFAULT 1,
+			must_change_password SMALLINT NOT NULL DEFAULT 0,
+			failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+			locked_until_ms BIGINT NOT NULL DEFAULT 0,
+			last_login_at_ms BIGINT NOT NULL DEFAULT 0,
+			created_at_ms BIGINT NOT NULL DEFAULT 0,
+			updated_at_ms BIGINT NOT NULL DEFAULT 0,
+			created_by VARCHAR(64) NOT NULL DEFAULT ''
+		)`, q("_sync_users")),
+		fmt.Sprintf(`COMMENT ON TABLE %s IS 'TreeSync 控制面用户账号与角色权限表'`, q("_sync_users")),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+			token_hash VARCHAR(64) PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL,
+			created_at_ms BIGINT NOT NULL DEFAULT 0,
+			expires_at_ms BIGINT NOT NULL DEFAULT 0,
+			last_seen_at_ms BIGINT NOT NULL DEFAULT 0,
+			client_ip VARCHAR(128) NOT NULL DEFAULT '',
+			user_agent VARCHAR(255) NOT NULL DEFAULT ''
+		)`, q("_sync_sessions")),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_sessions_user ON %s (user_id)`, q("_sync_sessions")),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_sessions_expires ON %s (expires_at_ms)`, q("_sync_sessions")),
+		fmt.Sprintf(`COMMENT ON TABLE %s IS 'TreeSync 控制面服务端持久化登录会话表'`, q("_sync_sessions")),
 	)
 
 	return stmts, nil
@@ -483,6 +513,43 @@ func (a *PostgresAdapter) runPostgresMigrations(ctx context.Context) error {
 		}
 		_, _ = a.db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, name) VALUES (2, 'row_meta_owner_node_id') ON CONFLICT (version) DO NOTHING`, a.sysTable("_sync_schema_migrations")))
 	}
+	// Migration 3: Ensure _sync_users and _sync_sessions tables exist on upgraded PostgreSQL nodes.
+	applied = 0
+	if err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE version = 3`, a.sysTable("_sync_schema_migrations"))).Scan(&applied); err == nil && applied == 0 {
+		for _, ddl := range []string{
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+				user_id VARCHAR(64) PRIMARY KEY,
+				username VARCHAR(64) NOT NULL UNIQUE,
+				display_name VARCHAR(128) NOT NULL DEFAULT '',
+				password_hash VARCHAR(255) NOT NULL,
+				role VARCHAR(32) NOT NULL DEFAULT 'viewer',
+				enabled SMALLINT NOT NULL DEFAULT 1,
+				must_change_password SMALLINT NOT NULL DEFAULT 0,
+				failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+				locked_until_ms BIGINT NOT NULL DEFAULT 0,
+				last_login_at_ms BIGINT NOT NULL DEFAULT 0,
+				created_at_ms BIGINT NOT NULL DEFAULT 0,
+				updated_at_ms BIGINT NOT NULL DEFAULT 0,
+				created_by VARCHAR(64) NOT NULL DEFAULT ''
+			)`, a.sysTable("_sync_users")),
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+				token_hash VARCHAR(64) PRIMARY KEY,
+				user_id VARCHAR(64) NOT NULL,
+				created_at_ms BIGINT NOT NULL DEFAULT 0,
+				expires_at_ms BIGINT NOT NULL DEFAULT 0,
+				last_seen_at_ms BIGINT NOT NULL DEFAULT 0,
+				client_ip VARCHAR(128) NOT NULL DEFAULT '',
+				user_agent VARCHAR(255) NOT NULL DEFAULT ''
+			)`, a.sysTable("_sync_sessions")),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_sessions_user ON %s (user_id)`, a.sysTable("_sync_sessions")),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_sessions_expires ON %s (expires_at_ms)`, a.sysTable("_sync_sessions")),
+		} {
+			if _, err := a.db.ExecContext(ctx, ddl); err != nil {
+				return fmt.Errorf("create postgres auth sidecar table: %w", err)
+			}
+		}
+		_, _ = a.db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, name) VALUES (3, 'console_users_and_sessions') ON CONFLICT (version) DO NOTHING`, a.sysTable("_sync_schema_migrations")))
+	}
 	return nil
 }
 
@@ -562,20 +629,6 @@ func pgPKExpr(prefix string, pkCols []string) string {
 		parts[i] = ref(c)
 	}
 	return fmt.Sprintf("concat_ws('%s', %s)", CompositePKSep, strings.Join(parts, ", "))
-}
-
-func pgPKWhere(pkCols []string, pkVal string) (string, []any, error) {
-	vals, err := SplitPKValue(pkVal, pkCols)
-	if err != nil {
-		return "", nil, err
-	}
-	conds := make([]string, len(pkCols))
-	args := make([]any, len(pkCols))
-	for i, c := range pkCols {
-		conds[i] = fmt.Sprintf(`CAST("%s" AS TEXT) = $%d`, c, i+1)
-		args[i] = vals[i]
-	}
-	return strings.Join(conds, " AND "), args, nil
 }
 
 func buildPostgresTriggerFuncBody(tableName, pkCol, effectiveMeta string) string {
@@ -957,19 +1010,28 @@ func (a *PostgresAdapter) QueryTablePage(ctx context.Context, q TablePageQuery) 
 // pgPKWhereWithTypes builds an index-friendly native-typed WHERE predicate purely in memory
 // using pre-fetched PK LogicalTypes (safe to call inside an open DB transaction without pool re-entry).
 func pgPKWhereWithTypes(pkCols []string, pkVal string, pkTypes map[string]LogicalType) (string, []any, error) {
+	return pgPKWhereWithTypesFrom(pkCols, pkVal, pkTypes, 1)
+}
+
+func pgPKWhereWithTypesFrom(pkCols []string, pkVal string, pkTypes map[string]LogicalType, firstParam int) (string, []any, error) {
 	vals, err := SplitPKValue(pkVal, pkCols)
 	if err != nil {
 		return "", nil, err
 	}
 	coerced, ok := CoercePKValues(pkCols, vals, pkTypes)
-	if ok && len(coerced) == len(pkCols) {
-		conds := make([]string, len(pkCols))
-		for i, c := range pkCols {
-			conds[i] = fmt.Sprintf(`"%s" = $%d`, c, i+1)
-		}
-		return strings.Join(conds, " AND "), coerced, nil
+	conds := make([]string, len(pkCols))
+	if !ok {
+		coerced = make([]any, len(pkCols))
 	}
-	return pgPKWhere(pkCols, pkVal)
+	for i, col := range pkCols {
+		if ok {
+			conds[i] = fmt.Sprintf(`"%s" = $%d`, col, firstParam+i)
+		} else {
+			conds[i] = fmt.Sprintf(`CAST("%s" AS TEXT) = $%d`, col, firstParam+i)
+			coerced[i] = vals[i]
+		}
+	}
+	return strings.Join(conds, " AND "), coerced, nil
 }
 
 // pgPKWhereTyped builds an index-friendly native-typed WHERE predicate using cached PK LogicalTypes,
@@ -1204,6 +1266,9 @@ func (a *PostgresAdapter) IsEventApplied(ctx context.Context, eventID string) (b
 }
 
 func (a *PostgresAdapter) ApplyRemoteEventTx(ctx context.Context, evt model.SyncEvent, action string, finalData map[string]any, newMeta *conflict.RowMeta) (bool, error) {
+	if evt.Op == model.OpRepairUpsert && evt.ExpectedAbsent {
+		return applyAbsentRow(ctx, a, BatchApplyItem{Event: evt, Action: action, FinalData: finalData, NewMeta: newMeta})
+	}
 	if err := ValidateIdentifier(evt.TableName); err != nil {
 		return false, err
 	}
@@ -1319,6 +1384,9 @@ func (a *PostgresAdapter) applyRemoteEventTxOnce(ctx context.Context, evt model.
 		}
 	}
 
+	if err := persistClockFloor(ctx, tx, a.sysTable("_sync_config_store"), "postgres", rowMetaClock(evt.HLC, newMeta)); err != nil {
+		return false, err
+	}
 	if err := commitLeaderWrite(ctx, tx, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
 		return false, err
 	}
@@ -1390,32 +1458,10 @@ func (a *PostgresAdapter) UpsertRowMeta(ctx context.Context, meta *conflict.RowM
 }
 
 func (a *PostgresAdapter) AppendOutbox(ctx context.Context, evt *model.SyncEvent) (int64, error) {
-	var id int64
-	err := RetryTransient(ctx, 4, func() error {
-		scanErr := a.db.QueryRowContext(ctx, fmt.Sprintf(`
-			INSERT INTO %s(
-				event_id, table_name, op, pk_column, pk_value, owner_node_id, old_owner_node_id,
-				target_nodes_json, origin_node_id, origin_level, received_from, hops_json,
-				hlc_ts, hlc_logical, hlc_node, base_hlc, before_json, after_json, changed_cols_json, config_version
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
-			ON CONFLICT (event_id) DO NOTHING
-			RETURNING seq_id`, a.sysTable("_sync_outbox")),
-			evt.EventID, evt.TableName, evt.Op, evt.PKColumn, evt.PKValue,
-			evt.OwnerNodeID, evt.OldOwnerNodeID, marshalJSON(evt.TargetNodes),
-			evt.OriginNodeID, evt.OriginLevel, evt.ReceivedFrom, marshalJSON(evt.Hops),
-			evt.HLC.PhysicalMS, evt.HLC.Logical, evt.HLC.NodeID, evt.BaseHLC.String(),
-			marshalJSON(evt.BeforeData), marshalJSON(evt.AfterData), marshalJSON(evt.ChangedCols), evt.ConfigVersion).Scan(&id)
-		if errors.Is(scanErr, sql.ErrNoRows) {
-			id = 0
-			return nil
-		}
-		return scanErr
-	})
-	if err != nil {
+	if _, err := a.CommitLocalCaptureBatchTx(ctx, []BatchCaptureItem{{Event: evt}}, 0); err != nil {
 		return 0, err
 	}
-	evt.SeqID = id
-	return id, nil
+	return evt.SeqID, nil
 }
 
 func (a *PostgresAdapter) FetchOutboxAfter(ctx context.Context, afterSeq int64, limit int) ([]model.SyncEvent, error) {
@@ -1726,21 +1772,20 @@ func (a *PostgresAdapter) PruneSidecar(ctx context.Context, policy SidecarPruneP
 	chunk := normalizeGCChunkSize(policy.ChunkSize)
 
 	if policy.MaxOutboxSeq > 0 && !policy.OutboxBefore.IsZero() {
-		tbl := a.sysTable("_sync_outbox")
-		n, err := a.pgExecChunkedDelete(ctx, chunk,
-			fmt.Sprintf(`DELETE FROM %s WHERE ctid IN (SELECT ctid FROM %s WHERE seq_id <= $1 AND created_at < $2 LIMIT $3)`, tbl, tbl),
-			policy.MaxOutboxSeq, policy.OutboxBefore)
+		n, err := pruneOutbox(ctx, a.db, "postgres", a.sysTable("_sync_leader_lease"), a.sysTable("_sync_outbox"), a.sysTable("_sync_config_store"),
+			policy.OutboxBefore, min(chunk, DefaultGCChunkSize), false, policy)
+		rep.OutboxDeleted += n
 		if err != nil {
 			return rep, err
 		}
-		rep.OutboxDeleted += n
 	}
 	if !policy.ForceOutboxBefore.IsZero() {
-		n, err := pruneExpiredOutbox(ctx, a.db, "postgres", a.sysTable("_sync_leader_lease"), a.sysTable("_sync_outbox"), a.sysTable("_sync_config_store"), policy.ForceOutboxBefore, min(chunk, 500), policy.BuildOutboxGaps)
+		n, err := pruneOutbox(ctx, a.db, "postgres", a.sysTable("_sync_leader_lease"), a.sysTable("_sync_outbox"), a.sysTable("_sync_config_store"),
+			policy.ForceOutboxBefore, min(chunk, 500), true, policy)
+		rep.OutboxDeleted += n
 		if err != nil {
 			return rep, err
 		}
-		rep.OutboxDeleted += n
 	}
 	if !policy.AppliedBefore.IsZero() {
 		tbl := a.sysTable("_sync_applied_events")
