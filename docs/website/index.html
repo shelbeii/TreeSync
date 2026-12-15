@@ -139,7 +139,7 @@
       <a class="brand" href="#top">
         <span class="brand-logo">TS</span>
         <span>TreeSync 使用文档</span>
-        <span class="brand-tag">v1.4.4</span>
+        <span class="brand-tag">v1.4.5</span>
       </a>
       <nav class="doc-switch" aria-label="文档切换">
         <a href="index.html" class="active">📖 使用文档</a>
@@ -309,12 +309,13 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o treesync ./cm
 # 2. 按需先初始化边车库（或启动 serve 时自动幂等初始化）
 ./treesync init-db --config /etc/treesync/group-hq.yaml
 
-# 3. 启动各节点服务（配置 console_addr 与至少一种控制面令牌）
+# 3. 启动各节点服务（控制台默认自动在边车库创建管理员 admin / Admin@123，首次登录强制改密）
 ./treesync serve --config /etc/treesync/group-hq.yaml
 
 # 4. 独立构建前端静态资源（按需修改 dist/config.js 中的 apiBase 或 Nginx 反代 /api）
 cd ../frontend &amp;&amp; npm install &amp;&amp; npm run build</code></pre>
           </div>
+          <p>通过各节点地址打开控制台时，拓扑大屏会默认选中对应节点。代理域名无法唯一匹配节点时，可在站点的 <code>config.js</code> 设置 <code>localNodeId</code>，值使用实际拓扑节点 ID。</p>
         </div>
       </section>
 
@@ -322,7 +323,7 @@ cd ../frontend &amp;&amp; npm install &amp;&amp; npm run build</code></pre>
       <section class="doc-section" id="db-prep">
         <div class="eyebrow">03 · Database Setup</div>
         <h2>数据库准备、专用边车库与主键规范</h2>
-        <p>推荐通过 <code>db.meta_db: "treesync_meta"</code> 将 11 张 <code>_sync_*</code> 系统边车表隔离到同实例专用库/Schema，业务库零污染且保持原生跨库 ACID 事务一致。</p>
+        <p>推荐通过 <code>db.meta_db: "treesync_meta"</code> 将 13 张 <code>_sync_*</code> 系统边车表隔离到同实例专用库/Schema，业务库零污染且保持原生跨库 ACID 事务一致。</p>
 
         <div class="grid-2">
           <div class="code-wrap" style="margin:0">
@@ -351,12 +352,12 @@ GRANT ALL PRIVILEGES ON SCHEMA treesync_meta TO treesync;
         </div>
 
         <div class="code-wrap">
-          <div class="code-header"><span>一键 SQL 脚本（建边车库 + 11 张表 + 32 槽位 + 建用户授权，单文件执行即就绪）</span><button class="copy-btn" data-copy>复制</button></div>
+          <div class="code-header"><span>一键 SQL 脚本（建边车库 + 13 张表 + 32 槽位 + 建用户授权，单文件执行即就绪）</span><button class="copy-btn" data-copy>复制</button></div>
           <pre><code># 方式 1：直接执行仓库内置的一键脚本（或打开顶部「节点上线指南」onboarding.html 动态生成定制 SQL）
 mysql -uroot -p &lt; deploy/sql/init-sidecar-mysql.sql
 psql -U postgres -d your_biz_db -f deploy/sql/init-sidecar-postgres.sql
 
-# 方式 2：DBA 审核导出纯 9 表 DDL（含 MySQL 5.6 适配版）
+# 方式 2：DBA 审核导出纯 13 表 DDL（含 MySQL 5.6 适配版）
 ./treesync init-db --driver mysql    --meta-db treesync_meta --print-sql &gt; init_mysql.sql
 ./treesync init-db --driver mysql56  --meta-db treesync_meta --print-sql &gt; init_mysql56.sql
 ./treesync init-db --driver postgres --meta-db treesync_meta --print-sql &gt; init_pg.sql</code></pre>
@@ -466,13 +467,13 @@ psql -U postgres -d your_biz_db -f deploy/sql/init-sidecar-postgres.sql
     scope_type: "BROADCAST"             # 主键留空即自动探测单列或复合联合主键
     direction: "BIDIRECTIONAL"
     conflict_strategy: "HLC_LWW"
-    sync_ddl: true                      # 运行期自动同步新建表 &amp; 新增列（支持 MySQL ↔ PG 异构翻译）
+    sync_ddl: true                      # 运行期自动同步新建表、新增列与严格无损扩宽（同构 MySQL 类型保真）
     auto_discover: true                 # 定时自动发现新表与新列并热更新触发器</code></pre>
         </div>
         <div class="grid-3">
           <div class="card">
             <div class="card-title"><span class="badge b-blue">安全边界</span></div>
-            <p style="margin:0;font-size:13px;">仅自动同步<strong>安全增量 DDL</strong>（<code>CREATE TABLE</code> / <code>ADD COLUMN</code>），<strong>严禁自动执行删表/删列/改主键</strong>；无主键表自动跳过并告警。</p>
+            <p style="margin:0;font-size:13px;">仅自动同步<strong>新建表 / 新增列 / 严格无损扩宽</strong>（如 <code>VARCHAR</code> 变长、<code>INT→BIGINT</code>、<code>NOT NULL→NULL</code>），同构 MySQL 无损保留 <code>LONGTEXT/UNSIGNED/DATETIME(fsp)</code>；<strong>严禁自动删表/删列/缩窄/改主键</strong>，且本地触发器全场景自动自愈。</p>
           </div>
           <div class="card">
             <div class="card-title"><span class="badge b-green">外键保序</span></div>
@@ -489,25 +490,31 @@ psql -U postgres -d your_biz_db -f deploy/sql/init-sidecar-postgres.sql
       <section class="doc-section" id="ops">
         <div class="eyebrow">06 · Operations &amp; API</div>
         <h2>核心 API、主备高可用与有界存储运维</h2>
-        <p>升级有控制台的节点时，应在每个目标的 <code>node.yaml</code> 中引用管理员令牌 <code>TREESYNC_CONSOLE_TOKEN</code>，由该目标的 <code>nodeEnvFile</code> 或 Ferry 应用密钥注入。用服务相同的环境和工作目录执行 <code>treesync serve --check-config --config ./node.yaml</code>，可在启动前核对 YAML、环境变量和 TLS。升级后检查 <code>/readyz</code> 及控制台登录。</p>
-        <p>生产控制面至少配置一个令牌。跨信任域使用绑定节点身份的 mTLS。现有节点的采集模式需要更新启动 YAML 并重启。发布门禁保留固定源码归档与候选二进制漏洞扫描结果。</p>
+        <p>后端源码构建、生产镜像与发布门禁使用 Go 1.27.5。</p>
+        <p>升级有控制台的节点时，控制面已全面切换为边车库账号密码登录（不再依赖 <code>console_token</code> / <code>console_readonly_token</code>，旧配置自动忽略）。空库首次启动自动创建默认管理员（默认 <code>admin</code> / <code>Admin@123</code>，可通过 <code>console_admin_username</code> / <code>console_admin_password</code> 覆盖），首次登录强制修改密码。用服务相同的环境和工作目录执行 <code>treesync serve --check-config --config ./node.yaml</code>，可在启动前核对 YAML、环境变量、TLS 并查看发布风险提示（<code>enable_leader_lease=false</code> 串行启停、<code>IGNORE_EXTRA_COLS</code> 加列顺序、<code>rules=[]</code> 暂停排空保护）。Ferry 部署探针统一使用 <code>/readyz</code>，升级后核对 <code>/readyz</code> 与控制台登录。</p>
+        <p>控制台内置 <code>admin</code>（系统管理员，独占用户管理）、<code>operator</code>（运维操作员）与 <code>viewer</code>（只读审计员）三角色权限；跨信任域使用绑定节点身份的 mTLS。现有节点的采集模式需要更新启动 YAML 并重启。发布门禁保留固定源码归档与候选二进制漏洞扫描结果。</p>
+        <p>MySQL 采集模式切换应在停写、排空和核对确认位点后执行。首次启用原生采集时，核对触发器与 Binlog 的交接边界。SQLite 容量耗尽时先恢复可用空间，再从持久位点重试并核对业务行与墓碑。</p>
+        <p>新版节点按行流式核对差异桶，使用发起节点的系统临时目录保存磁盘索引。远端单行仍受响应帧限制。暂停显式表规则后仍可只读对账。滚动升级回退旧接口时沿用旧版响应限制。</p>
+        <p>控制台单表和整库对账按页查看差异，宽行按需打开。明细最多保留 15 分钟，每份限 1 GiB，已发布明细共限 2 GiB 或 16 份。请为报告和主键匹配索引预留临时磁盘。报告失效或控制面切换后可重新对账。</p>
         <p>MySQL 5.6 等旧版单触发器服务器变更触发器定义时，安排停写维护。旧版 MySQL 或 MariaDB 建议显式设置会话 <code>time_zone='+00:00'</code>，避免夏令时重叠时刻无法写入。升级旧版水位采集前先暂停业务写入并确认最后一轮采集完成。</p>
         <div class="table-wrap">
           <table>
             <thead><tr><th>端点</th><th>方法</th><th>用途说明</th></tr></thead>
             <tbody>
-              <tr><td><code>/healthz</code> &amp; <code>/readyz</code></td><td>GET</td><td>存活探针 &amp; <strong>主备切流探针</strong>（Active Leader 返回 <code>200</code>，Standby 返回 <code>503</code> 并拒写，MySQL/PG 使用独立 2 连接租约池探活）</td></tr>
-              <tr><td><code>/metrics</code></td><td>GET</td><td>Prometheus 指标：节点在线、熔断数、冲突/死信、<strong>未解决历史缺口（<code>treesync_open_history_gaps</code>）</strong>、五表 GC 与积压、Leader/Fencing Term、DB 连接池、环形缓冲命中与并发 Apply 分片</td></tr>
+              <tr><td><code>/healthz</code> &amp; <code>/readyz</code></td><td>GET</td><td>存活与就绪探针。就绪检查包含数据库连接、租约与采集状态。备机和采集受阻的实例返回 <code>503</code>。</td></tr>
+              <tr><td><code>/metrics</code></td><td>GET</td><td>Prometheus 指标（仅支持 <code>Authorization: Bearer</code> / <code>X-TreeSync-Token</code> 请求头，可使用专用最小权限 <code>console_metrics_token</code>）：节点在线/可观测/策略受限/不可达/暂停数、熔断数、冲突/死信、<strong>未解决历史缺口（<code>treesync_open_history_gaps</code>）</strong>、发布零丢数观测（<code>treesync_schema_extra_cols_dropped_total</code> / <code>treesync_raw_capture_paused_no_rules</code> / <code>treesync_raw_capture_unmatched_discarded_total</code>）、五表 GC 与积压、Leader/Fencing Term、DB 连接池、环形缓冲命中与并发 Apply 分片</td></tr>
               <tr><td><code>/api/v1/rules/preview</code> 与 <code>/api/v1/rules</code></td><td>POST</td><td>预览草稿的表覆盖和可能接收节点。发布可携带 <code>expected_config_version</code>，版本已更新时返回 <code>409</code>。</td></tr>
               <tr><td><code>/api/v1/sync/bootstrap-preview</code> &amp; <code>/bootstrap-db</code></td><td>POST</td><td>规则作用域或整库初始化预览与执行：自动解析规则匹配表、检测 <code>DECIMAL</code>/长度/整型缩窄风险与 <code>config_version</code> 冲突（409），按外键顺序建表灌数并返回 <code>SUCCESS</code>/<code>PARTIAL_SUCCESS</code>/<code>FAILED</code> 与失败表重试</td></tr>
-              <tr><td><code>/api/v1/reconcile/compare(-db)</code> &amp; <code>/repair(-db)</code></td><td>POST</td><td>单表或整库对账与条件修复。以相同 <code>repair_id</code> 和参数重试时可查回原任务。已完成的 <code>NOOP</code> 返回原结果，修复新差异需使用新 ID。</td></tr>
+              <tr><td><code>/api/v1/workbench/{nodeId}/tables/{table}/rows</code></td><td>GET</td><td>返回与 <code>rows</code> 同序的 <code>row_keys</code>。记录操作使用服务端主键，超出浏览器安全精度的整数以字符串返回。预览截断后须成功读取完整记录才能编辑。</td></tr>
+              <tr><td><code>/api/v1/reconcile/compare(-db)</code> &amp; <code>/repair(-db)</code></td><td>POST</td><td>单表或整库对账与条件修复。单表可用 <code>max_pages_per_run</code> 限制本次修复页数。收到 <code>REPAIR_PENDING</code> 后，使用相同 <code>repair_id</code> 和参数继续。修复新增差异需使用新 ID。</td></tr>
+              <tr><td><code>/api/v1/reconcile/reports/{id}</code> 与 <code>/{id}/rows/{row}</code></td><td>GET / DELETE</td><td>对账请求传入 <code>paged: true</code>，有差异时返回 <code>detail_id</code>。按表和主键筛选分页，宽行可单独读取。删除报告资源可释放其明细。</td></tr>
               <tr><td><code>/api/v1/cluster/gaps</code> · <code>/jobs</code> · <code>/rebuild</code> · <code>/resolve</code></td><td>GET/POST</td><td>查看历史缺口并沿记录的链路重建。可用 <code>max_pages_per_run</code> 限制处理页数。无对端的 Binlog 缺口涉及多个邻居时，逐条确认后人工核销。</td></tr>
               <tr><td><code>/api/v1/topology/config/publish-status</code></td><td>GET</td><td>查询配置摘要、节点实际版本与生效时间。待确认节点可重推同一配置。</td></tr>
               <tr><td><code>/api/v1/schema/discover</code></td><td>POST</td><td>立即扫描并广播运行期新建表 / 新增列（Web 控制台规则页一键触发）</td></tr>
               <tr><td><code>/api/v1/cluster/runtime</code> &amp; <code>/api/v1/gc/run</code></td><td>GET/POST</td><td>查询主备 HA、熔断、5 表有界 GC、Outbox 积压与超限宽行阻塞（<code>blocked_oversized_events</code>，<code>max_bytes=0</code> 表示代理未提供上限），或手动执行一轮安全分块 GC（HTTP Pull/Push 默认按字节预算自动拆批）</td></tr>
-              <tr><td><code>/api/v1/topology/nodes</code> · <code>/{id}/probe</code> · <code>/rules</code> · <code>/dlq/retry-all</code></td><td>REST</td><td>动态增删节点与三态实时探测/配置补推、热改单表/整库规则与死信一键批量重试</td></tr>
+              <tr><td><code>/api/v1/topology/nodes</code> · <code>/{id}/probe</code> · <code>/rules</code> · <code>/dlq/retry-all</code></td><td>REST</td><td>动态增删改节点（统一返回逐节点 <code>publish</code> 回执）与四态实时探测（含非对称策略受限 <code>policy_restricted</code> 区分）、热改单表/整库规则与死信一键批量重试</td></tr>
               <tr><td><code>/api/v1/conflicts</code> · <code>/api/v1/dlq</code> · <code>/api/v1/events</code>（及单条详情）</td><td>GET</td><td>支持 <code>page</code> / <code>page_size</code> / <code>node_id</code> / <code>status</code>(<code>op</code>) / <code>q</code> 服务端分页检索与 <code>include_payload=0</code> 轻量列表，统一返回逐节点覆盖度 <code>coverage</code>（区分全集群与仅可达节点统计），单条详情按需调用 <code>/api/v1/dlq/{nodeId}/{dlqId}</code> 与 <code>/api/v1/events/{nodeId}/{eventId}</code></td></tr>
-              <tr><td><code>/api/v1/auth/status</code></td><td>GET</td><td>查询控制面认证状态与角色</td></tr>
+              <tr><td><code>/api/v1/auth/*</code> &amp; <code>/api/v1/users*</code></td><td>REST</td><td>账号登录、登出、首次/自助改密、登录态查询，以及系统管理员（<code>admin</code>）独占的用户增删改、角色分配、密码重置与解锁接口</td></tr>
               <tr><td><code>/api/v1/workbench/{nodeId}/tables/{table}/rows</code></td><td>REST</td><td>大表主键索引游标分页（<code>limit</code>/<code>after_pk</code>）、O(log N) 主键精查（<code>pk</code>）、5s 限流关键字检索（<code>q</code>）、边车归属视图（<code>owner_mode</code>/<code>row_owners</code>）、显式 SQL <code>NULL</code> 保留与长文本截断预览/单行全量查询</td></tr>
               <tr><td><code>/api/v1/ownership/assign</code></td><td>POST</td><td>零侵入在线调拨行归属节点（仅改边车 <code>_sync_row_meta.owner_node_id</code>，不改业务表任何列，自动撤回旧分支并同步新分支）</td></tr>
             </tbody>
@@ -519,26 +526,62 @@ psql -U postgres -d your_biz_db -f deploy/sql/init-sidecar-postgres.sql
           <div class="code-header"><span>tuning（边车 9 表有界 GC + 并发分片 + 主备租约）</span><button class="copy-btn" data-copy>复制</button></div>
           <pre><code>tuning:
   batch_size: 500                  # 单批同步行数（配合多行 UPSERT 1 次 fsync/批）
+  max_batches_per_cycle: 20        # 单轮本地采集与单邻居常规同步批次数
+  max_concurrency: 16               # 本节点同时执行的邻居同步和探测数
   apply_shards: 8                  # MySQL/PG 按主键哈希并行分片数（1~64）
   outbox_retention_days: 7         # 已确认同步的 _sync_outbox 保留天数（严守最慢邻居水位）
-  outbox_max_retention_days: 0     # 0=严格零丢数；设如 90 可兜底清理永久僵尸节点积压
+  outbox_max_retention_days: 0     # 0=保留未确认事件，正值允许按天强清理并登记缺口
+  outbox_warn_rows: 50000          # 未确认行数告警阈值
+  outbox_warn_age_sec: 3600        # 最早未确认事件年龄告警阈值（秒）
+  sidecar_min_free_mb: 128         # 可用磁盘空间告警阈值（MiB）
+  # sidecar_capacity_path: /var/lib/mysql  # 可选，代理可见的数据库卷目录
+  repair_job_max_mb: 512           # 单任务修复载荷预算（MiB）
+  repair_node_max_mb: 4096         # 协调节点修复载荷预算（MiB）
+  repair_temp_job_max_mb: 1024     # 每次建计划或复核的临时预算（MiB）
+  repair_temp_node_max_mb: 8192    # 同一节点工作目录的总临时预算（MiB）
+  # repair_temp_dir: /var/lib/treesync/repair  # 可选，默认系统临时目录
+  repair_receipt_keep_sec: 604800  # 完成后的逐页回执保留期（秒）
   applied_retention_days: 30       # 幂等表保留天数
   conflict_retention_days: 30      # 已结案冲突保留天数（永不删 PENDING）
   dlq_retention_days: 30           # 已处理死信保留天数（永不删 PENDING）
   row_meta_tombstone_days: 30      # 已删除行墓碑保留天数（永不删活跃行）
   gc_chunk_size: 5000              # 单次分批删除行数（防长事务锁表与 WAL 膨胀）
   schema_watch_interval_sec: 30    # 整库新表/新列自动巡检周期
+  admin_write_max_skew_sec: 300    # 数据面管理写时间窗（秒，30~3600）
+  admin_write_allow_legacy: false # 仅在滚动升级期间临时启用
   enable_leader_lease: false       # 设为 true 即可同库部署双进程 Active-Standby 原子租约热备</code></pre>
         </div>
 
-        <h3>可选安全加固（均默认关闭/零门槛，按需在节点 YAML 追加）</h3>
+        <p>滚动更新零丢数要点（详见 <code>docs/17-release-zero-loss-audit-and-hardening.md</code>）：未开启 <code>enable_leader_lease</code> 时单节点须等旧进程排空退出再启动新进程（严禁双活重叠）；推荐先升级集团再逐级滚动升级；业务含 <code>ADD COLUMN</code> 且采用 <code>IGNORE_EXTRA_COLS</code> 时，应先在全树节点加列并调用 <code>POST /api/v1/schema/discover</code> 刷新触发器再上线写新列代码（若 <code>treesync_schema_extra_cols_dropped_total</code> 增长，补列后 ≤3s 自动恢复并用 Merkle 对账补齐缺失列）。分批升级前先核对各节点校时。新版节点仍需接收旧版管理请求时，可临时启用 <code>tuning.admin_write_allow_legacy</code>。全网升级后关闭并验证配置下发与快照初始化。Prometheus 推荐通过 <code>Authorization: Bearer</code> 请求头使用专用最小权限 <code>console_metrics_token</code>（仅允许 <code>GET/HEAD /metrics</code>）。</p>
+        <p>增量推送收到 <code>503 LOCAL_CAPTURE_BACKLOG</code> 时，发送端从原位点重试。持续出现时排查接收端 CDC 和数据库负载。</p>
+        <p>Binlog 报位点无法校验或源身份变化时，保留 <code>binlog_checkpoint</code> 和实例身份日志。核对日志文件与备份，恢复原源库后再启动采集。升级时先在原源库补齐位点的身份字段，再安排换主。</p>
+        <p>采集暂不可用时，增量同步返回 <code>503 CDC_UNAVAILABLE</code> 并保留确认位点。通过 <code>/readyz</code> 中的 <code>db_ok</code> 和 <code>capture</code> 区分数据库连通性与采集故障。手动触发在预检阶段被拒绝时可在恢复后使用原请求 ID。控制台的全树同步会列出未完成本轮同步的节点。</p>
+        <p><code>BINLOG_HISTORY_CHANGED</code> 表示当前日志与确认事务不一致。保留原位点和日志，核查日志重置或备份恢复记录。所需历史无法恢复时，核对源端和目标端数据，再重新建立同步基线。</p>
+        <p>单活 <code>mysql_binlog</code> 节点可在 YAML 顶层设置 <code>binlog_recovery_watermark_path</code>，指向源数据库备份之外的持久卷。首次启用时运行 <code>treesync serve --config node.yaml --init-binlog-recovery-watermark</code>，随后按原命令启动。该选项与 <code>tuning.enable_leader_lease</code> 互斥。水位不匹配时保留文件、源库和日志，用于恢复核验。</p>
+        <p>MySQL 开启 <code>gtid_mode=ON</code> 后，可以在 <code>binlog_checkpoint.mysql_gtid_set</code> 核对最后一笔完整确认的 GTID 位点。旧位点需要等到正常日志轮转并确认下一笔业务事务。换主前独立核对替换库追平情况和所需历史日志。</p>
+        <p>单活 MySQL 节点启用独立恢复水位并保存 GTID 确认点后，可在 YAML 顶层添加 <code>mysql_binlog_gtid_event_keys: true</code> 并重启。<code>binlog_checkpoint.gtid_keys_after</code> 出现后，新事务使用与文件位置无关的事件 ID。启用边界持续生效，升级时保持版本支持和原独立水位。遇到 <code>BINLOG_GTID_KEY_UNVERIFIED</code> 时保留原位点并核查日志和 GTID 模式。生产节点仍向已绑定的实例订阅。</p>
+        <p>MySQL 8.4 单活节点可执行离线换源预检。两库启用持久 <code>super_read_only</code>，清除冲突的持久设置 <code>read_only=OFF</code>，并停止复制通道，再运行 <code>treesync binlog-handoff --config source.yaml --replacement-config replacement.yaml --replacement-uuid &lt;UUID&gt;</code>。两份配置使用同一节点和水位文件。预检继续暂停采集。中断后以同一 UUID 重试。恢复原库前运行 <code>treesync binlog-handoff --config source.yaml --abort</code>。</p>
+        <p>接管时在同一预检命令追加 <code>--replacement-log &lt;文件名&gt;</code>，验证替换库中包含确认事务的日志。收到 <code>staged</code> 后保持旧库围栏。在替换库的受控写入窗口将运行时 <code>super_read_only</code> 设为 <code>OFF</code>，保持 <code>read_only=ON</code> 和持久只读围栏。替换库启用 <code>innodb_flush_log_at_trx_commit=1</code> 后执行 <code>--commit</code>。中断时使用相同参数重试，收到 <code>committed</code> 后才按计划启动替换库。</p>
+        <p>启用租约的 MySQL 主备节点共享同一物理实例和元数据 schema。使用非 UTC 会话时区的旧代理应先正常停机并释放租约，再升级。遇到源身份不一致时，按 <code>mysql_ha_source</code> 恢复业务池和租约池的真实目标，再核对 <code>/readyz</code> 和租约任期。</p>
+        <p>主备跨实例接管前先释放原库租约或等待到期。预检和提交沿用 <code>treesync binlog-handoff</code>。含租约迁移的报告返回 <code>lease_term_floor</code>，中断后使用相同的 <code>--commit</code> 恢复。提交完成后保留旧库围栏，使用支持该协议的代理，在替换库运行配置中启用租约模式，移除单活水位和事件键启用配置。已迁移检查点会延续 GTID 事件键。</p>
+        <p>后台按空闲邻居轮转同步，追平期间仍可调度健康分支。手动同步与后台共用邻居名额。调整 <code>max_batches_per_cycle</code> 时，同时记录健康分支确认尾延迟和恢复分支追平时间。</p>
+        <h3>边车容量与离线积压</h3>
+        <p>节点 <code>/metrics</code> 每 30 秒更新 <code>treesync_outbox_unconfirmed_rows</code> 和 <code>treesync_outbox_oldest_unconfirmed_seconds</code>。任一阈值触发 <code>treesync_outbox_backlog_warning</code>，日志指出确认最慢的邻居。<code>treesync_sidecar_capacity_pressure</code> 标记容量压力。SQLite 自动探测数据库卷。远程 MySQL/PostgreSQL 在各自数据库主机监控磁盘和配额。</p>
+        <p>收到 <code>503 SIDECAR_CAPACITY</code> 后恢复数据库卷空间或配额。增量重试沿用原位点，表级分批修复沿用原 <code>repair_id</code>。检查容量压力解除、积压回落、持久确认追平和对账结果。</p>
+        <h3>修复配额与回执</h3>
+        <p>边车额度计量修复载荷，数据库卷仍需为 WAL、索引和其他数据留出空间。临时额度单独计算，同机同节点 ID 的代理使用同一本地目录。收到 <code>507 REPAIR_QUOTA_EXCEEDED</code> 后等待回收、扩额或恢复临时卷空间，再用原 ID 续跑。完成任务的逐页回执默认保留 7 天，归档后原表级 ID 返回 <code>410 REPAIR_RECEIPT_EXPIRED</code>，长期保存的终态摘要阻止重复执行。需要处理新增差异时先核对，再使用新 ID。</p>
+        <p>恢复旧备份后收到 <code>409 OUTBOX_REPLAY_GAP</code> 时，原拉取位点保留。打开恢复节点的历史缺口，运行链路重建并核对业务数据，再继续拉取。仅推送且没有持久拉取确认的链路，恢复前先核对完整基线。</p>
+        <p>在线初始化要求源和目标均已升级。下级目标配置滞后时，推送端会尝试下发一次会话配置并重试原页。每个源节点允许两个同时进行的读取会话，每个最长三分钟。遇到快照过期或配置已变更时重新初始化对应表。分页期间的新变更继续按原同步位点传输。</p>
+        <h3>控制面账号认证、RBAC 与数据面 TLS</h3>
         <div class="code-wrap">
-          <div class="code-header"><span>可选控制面双角色令牌认证 + 数据面/控制面 HTTPS &amp; mTLS</span><button class="copy-btn" data-copy>复制</button></div>
-          <pre><code>previous_cluster_secret: "${TREESYNC_SECRET_OLD:-}" # 可选：滚动轮换 cluster_secret 期间零停机兼容旧密钥
-console_token: "${TREESYNC_CONSOLE_TOKEN}"          # 管理员 Bearer 令牌
-console_readonly_token: "${TREESYNC_RO_TOKEN:-}"    # 可选只读查看令牌（仅允许 GET 与 /metrics）
-cors_allowed_origins: ["https://ops.example.com"]   # 可选 CORS 白名单（留空默认 "*"）
-enable_demo_endpoints: false                        # serve 模式默认关闭演练/漂移注入端点
+          <div class="code-header"><span>边车库账号密码登录（默认 admin / Admin@123，首次强制改密）+ Prometheus 令牌 + HTTPS &amp; mTLS</span><button class="copy-btn" data-copy>复制</button></div>
+          <pre><code>previous_cluster_secret: "${TREESYNC_SECRET_OLD:-}"          # 可选：滚动轮换 cluster_secret 期间零停机兼容旧密钥
+console_admin_username: "${TREESYNC_ADMIN_USERNAME:-admin}"  # 可选：空库默认管理员用户名（默认 admin）
+console_admin_password: "${TREESYNC_ADMIN_PASSWORD:-}"       # 可选：空库初始密码（留空默认 Admin@123，首次登录强制改密）
+console_session_ttl_hours: 24                                # 可选：登录会话有效期（小时，1~720，默认 24）
+console_metrics_token: "${TREESYNC_METRICS_TOKEN:-}"         # 可选：专用 Prometheus 采集令牌（仅限 Header 方式 GET/HEAD /metrics）
+cors_allowed_origins: ["https://ops.example.com"]            # 可选 CORS 白名单（留空默认 "*"）
+enable_demo_endpoints: false                                 # serve 模式默认关闭演练/漂移注入端点
 tls:
   enabled: false                                    # 设为 true 即对数据面(含 wss://)与控制面启用 TLS/mTLS
   cert_file: "/etc/treesync/tls/node.crt"
@@ -574,8 +617,8 @@ cd backend &amp;&amp; go test -count=1 ./...
           <div class="faq-body">首选 <strong>集团 ↔ 分公司用 <code>reverse_ws_tunnel</code></strong>（集团单向拨号建立全双工通道，免开集团入站端口、不依赖跳板机），<strong>分公司 ↔ 站级用 <code>direct_push_pull</code></strong>，站级开 <code>allow_direct_failover: true</code>。如合规强制走跳板机则设 <code>ssh_bastion</code>——即便跳板机宕机，集团也会自动降级直连保同步不中断。</div>
         </details>
         <details class="faq">
-          <summary>Q2：边车库 11 张 <code>_sync_*</code> 表长期运行会不会把磁盘撑爆？</summary>
-          <div class="faq-body"><strong>不会。</strong>4 张状态/暂存表天然恒定或即用即删；其余 5 张表（<code>outbox</code> / <code>applied</code> / <code>conflicts</code> / <code>dlq</code> / <code>row_meta</code> 删除墓碑）全部内置<strong>分批小事务防锁表 GC</strong>，并针对 <code>PENDING</code> 冲突/死信与活跃行严格保护；SQLite 还会自动执行 <code>incremental_vacuum</code> 归还磁盘页。唯一需关注的是某节点彻底报废却未从拓扑移除时会卡住 <code>outbox</code> 水位，监控 <code>treesync_outbox_backlog_rows</code> 告警或配置 <code>outbox_max_retention_days</code> 即可兜底。</div>
+          <summary>Q2：边车库 13 张 <code>_sync_*</code> 表长期运行会不会把磁盘撑爆？</summary>
+          <div class="faq-body">邻居长期离线时，未确认 Outbox 会继续占用存储。默认 <code>outbox_max_retention_days: 0</code> 保留这些事件，即使触发积压或容量告警也仍按持久确认水位清理。发现告警后检查离线节点和数据库卷空间。管理员配置正值才允许按天强清理并登记历史缺口，已知容量压力期间会暂停这条路径。</div>
         </details>
         <details class="faq">
           <summary>Q3：任意节点（集团/分公司/站级/跳板机）宕机或专线中断会丢数据吗？</summary>
@@ -584,10 +627,11 @@ cd backend &amp;&amp; go test -count=1 ./...
         <details class="faq">
           <summary>Q4：MySQL 开启 Binlog 后创建触发器报 1419 错误怎么办？</summary>
           <div class="faq-body">两种方式任选：① 在 MySQL 配置 <code>log_bin_trust_function_creators = 1</code>；② 直接切换为零触发器的 <code>capture_mode: mysql_binlog</code>（需 <code>binlog_format = ROW</code>、<code>binlog_row_image = FULL</code> 及 <code>REPLICATION SLAVE, REPLICATION CLIENT</code> 权限）。</div>
+          <div class="faq-body">升级 Binlog 采集节点前，先确认旧进程已追平。支持 <code>binlog_row_metadata=FULL</code> 的 MySQL 可开启该设置。历史列顺序无法确认时按日志中的表和位置核对，采集会保留原位点。使用 <code>watermark_poll</code> 时，需在业务更新时维护 <code>updated_at</code>。</div>
         </details>
         <details class="faq">
-          <summary>Q5：业务表加字段或新建表怎么发版？</summary>
-          <div class="faq-body">开启 <code>sync_ddl: true</code> + <code>auto_discover: true</code> 时，新建表和新增列会自动翻译同步到全树（支持 MySQL ↔ PG 异构）；未开启 <code>sync_ddl</code> 时，默认 <code>IGNORE_EXTRA_COLS</code> 也保证各节点可按任意顺序灰度加列而不中断同步。</div>
+          <summary>Q5：业务表加列、扩宽、改名或删列怎么发版？</summary>
+          <div class="faq-body">开启 <code>sync_ddl: true</code> 时，新建表、新增列与严格无损扩宽（如 <code>VARCHAR</code> 变长、<code>INT→BIGINT</code>、<code>TEXT→LONGTEXT</code>、<code>NOT NULL→NULL</code>）会自动保真同步到全树；手工执行 DDL 后调用 <code>POST /api/v1/schema/discover</code> 可秒级刷新触发器消除 30s 巡检窗口。即使关闭 <code>sync_ddl</code>，<code>trigger_outbox</code> 节点也会定时自动重建过期/缺失的本地触发器（防删列报 <code>1054</code> 或删表重建漏捕）。<strong>删列/改名/删表/<code>TRUNCATE</code>/改主键</strong>不会自动广播，请先放宽可空或按多节点滚动 SOP 操作。</div>
         </details>
         <details class="faq">
           <summary>Q6：整库同步遇到无主键表或外键约束怎么办？</summary>
@@ -595,7 +639,7 @@ cd backend &amp;&amp; go test -count=1 ./...
         </details>
         <details class="faq">
           <summary>Q7：同一节点如何部署双机热备（Active-Standby）防止单点进程故障？</summary>
-          <div class="faq-body">两台进程连接同一个数据库并在配置中开启 <code>tuning.enable_leader_lease: true</code>，无需 etcd/ZooKeeper；负载均衡器配置检查 <code>GET /readyz</code>（主 <code>200</code> / 备 <code>503</code>），滚动升级切主 &lt; 1 秒，进程崩溃超过 <code>lease_ttl_sec</code> 自动接管。</div>
+          <div class="faq-body">两台进程连接同一数据库并开启 <code>tuning.enable_leader_lease: true</code>。负载均衡器使用 <code>GET /readyz</code> 检查节点，只向返回 <code>200</code> 的主节点切流。进程崩溃后备机按租约期限接管。</div>
         </details>
         <details class="faq">
           <summary>Q8：遇到单条坏数据或约束冲突会卡死整批同步吗？</summary>
@@ -629,13 +673,26 @@ cd backend &amp;&amp; go test -count=1 ./...
       });
     });
 
-    // Copy buttons
+    // Copy buttons (with execCommand fallback for HTTP intranet deployments)
+    async function copyTextSafe(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        try { await navigator.clipboard.writeText(text); return true; } catch (_) {}
+      }
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed'; ta.style.top = '-9999px'; ta.style.left = '-9999px';
+      document.body.appendChild(ta); ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
+      document.body.removeChild(ta);
+      return ok;
+    }
     document.querySelectorAll('[data-copy]').forEach(btn => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const text = btn.closest('.code-wrap').querySelector('pre').innerText;
-        navigator.clipboard?.writeText(text);
+        const ok = await copyTextSafe(text);
         const orig = btn.textContent;
-        btn.textContent = '已复制 ✓';
+        btn.textContent = ok ? '已复制 ✓' : '复制失败';
         setTimeout(() => btn.textContent = orig, 1400);
       });
     });
@@ -672,12 +729,12 @@ cd backend &amp;&amp; go test -count=1 ./...
       const nodeId = role === 'group' ? 'group-hq' : (role === 'branch' ? 'branch-east' : 'station-e1');
       const parentId = role === 'group' ? '' : (role === 'branch' ? 'group-hq' : 'branch-east');
       const dsn = driver === 'postgres'
-        ? 'postgres://treesync:${TREESYNC_DB_PASS}@127.0.0.1:5432/treesync_biz?sslmode=disable'
-        : 'treesync:${TREESYNC_DB_PASS}@tcp(127.0.0.1:3306)/treesync_biz?parseTime=true&charset=utf8mb4';
+        ? "host=127.0.0.1 port=5432 user=treesync password='${TREESYNC_DB_PASSWORD}' dbname=treesync_biz sslmode=disable"
+        : 'treesync:${TREESYNC_DB_PASSWORD}@tcp(127.0.0.1:3306)/treesync_biz?parseTime=true&charset=utf8mb4';
 
       document.getElementById('wFileName').textContent = nodeId + '.yaml';
 
-      const consoleLine = role === 'group' ? 'console_addr: ":27320"\nconsole_token: "${TREESYNC_CONSOLE_TOKEN}"\n' : '';
+      const consoleLine = role === 'group' ? 'console_addr: ":27320"\n# 控制台采用边车库账号登录（默认 admin / Admin@123，首次登录强制改密）\n# console_metrics_token: "${TREESYNC_METRICS_TOKEN:-}"\n' : '';
       const bastionBlock = transport === 'ssh_bastion' && role !== 'group'
         ? '    bastion:\n      enabled: true\n      host: "10.10.1.5"\n      port: 22\n      username: "sync-jump"\n      private_key_path: "/etc/treesync/id_ed25519"\n'
         : '';
@@ -744,9 +801,9 @@ ${ruleBlock}`;
     ['wRole','wDriver','wTransport','wSyncMode','wConflict','wHA'].forEach(id => {
       document.getElementById(id).addEventListener('change', renderYAML);
     });
-    document.getElementById('wCopyBtn').addEventListener('click', () => {
-      navigator.clipboard?.writeText(document.getElementById('wOutput').textContent);
-      const b = document.getElementById('wCopyBtn'); b.textContent = '已复制 ✓';
+    document.getElementById('wCopyBtn').addEventListener('click', async () => {
+      const ok = await copyTextSafe(document.getElementById('wOutput').textContent);
+      const b = document.getElementById('wCopyBtn'); b.textContent = ok ? '已复制 ✓' : '复制失败';
       setTimeout(() => b.textContent = '复制', 1400);
     });
     document.getElementById('wDownBtn').addEventListener('click', () => {

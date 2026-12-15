@@ -1,7 +1,7 @@
 # TreeSync 实现原理与技术细节文档（Living Implementation Guide）
 
 > **文档编号**：TS-DOC-07  
-> **当前同步版本**：v1.4.4  
+> **当前同步版本**：v1.4.5<br>
 > **文档性质**：**活文档（Living Document）** —— 本文档随代码演进持续同步更新。每次新增核心特性、修改核心算法、调整表结构/协议或增减技术依赖时，必须同步更新对应章节及文末《演进变更同步日志》。
 
 ---
@@ -19,17 +19,19 @@ TreeSync 是一款面向 **“集团 → 分公司 → 站级 → 任意 N 级�
 
 ## 2. 技术栈与核心依赖选型
 
-### 2.1 后端技术栈（Go 1.27.4，纯 Go 零 CGO）
+### 2.1 后端技术栈（Go 1.27.5，纯 Go 零 CGO）
 
 | 依赖 / 技术 | 版本 | 用途与选型原因 |
 | --- | --- | --- |
-| **Go 标准库 (`net/http`, `database/sql`, `compress/gzip`, `crypto/hmac`)** | Go 1.27.4 | 零框架开销实现 HTTP/2 复用、路由分发（Go 1.22+ 增强 `ServeMux`）、HMAC-SHA256 鉴权、GZIP `sync.Pool` 压缩池化与 `context` 级联取消 |
+| **Go 标准库 (`net/http`, `database/sql`, `compress/gzip`, `crypto/hmac`)** | Go 1.27.5 | 零框架开销实现 HTTP/2 复用、路由分发（Go 1.22+ 增强 `ServeMux`）、HMAC-SHA256 鉴权、GZIP `sync.Pool` 压缩池化与 `context` 级联取消 |
 | **`github.com/go-sql-driver/mysql`** | v1.9.2 | MySQL 5.6 ~ 9.x / Percona / MariaDB 10.2+/11.x 驱动，支持连接池与参数化批处理 |
 | **`github.com/go-mysql-org/go-mysql`** | v1.17.0 | 原生 MySQL / MariaDB ROW 格式 Binlog 流协议解析（零触发器 CDC 模式，含 MySQL 8.0.20+ `TransactionPayloadEvent` 压缩事务与 `UseDecimal` 精确小数解析） |
+| **`github.com/pingcap/tidb/pkg/parser`** | 随 `go.mod` 固定 | 解析 Binlog 中的 MySQL DDL，按日志顺序更新历史列定义。复用已有间接依赖的版本。 |
 | **`github.com/jackc/pgx/v5`** | v5.13.0 | 高性能 PostgreSQL 10 ~ 17+ 原生驱动（通过 `stdlib` 接入 `database/sql`），支持事务级 GUC 与 `ON CONFLICT` |
 | **`modernc.org/sqlite`** | v1.36.0 | **纯 Go 编译的 SQLite 3.x（零 CGO）**，支撑 10 秒 6 节点沙箱演练与本地进程内全量集成测试，免去交叉编译 C 工具链烦恼 |
 | **`github.com/gorilla/websocket`** | v1.5.4-0.20240701034025-d67f41855da4 | 实现集团向分公司反拨的**全双工反向 WebSocket 隧道**（`reverse_ws_tunnel`），内置 Ping/Pong 心跳、微批字节/条数双阈值分帧与解耦消费协程 |
-| **`golang.org/x/crypto/ssh`** | v0.60.0 | 内置原生 RFC 4254 SSH 客户端与跳板机服务端（支持可选 `known_hosts` / `host_key_fingerprint` 校验与 `--allow-targets` 白名单），提供 `ssh_bastion` 内存级端口转发隧道 |
+| **`golang.org/x/crypto`** | v0.60.0 | 内置原生 RFC 4254 SSH 客户端与跳板机服务端（`ssh`，支持 `known_hosts`/`host_key_fingerprint` 与 `--allow-targets` 白名单），以及控制面账号密码加盐哈希（`bcrypt`） |
+| **`golang.org/x/sys`** | v0.50.0 | 复用原锁定版本读取本地边车文件系统的可用空间，支持 Windows、Linux、macOS 和 FreeBSD |
 | **`gopkg.in/yaml.v3`** | v3.0.1 | 节点 YAML 配置文件解析与 `${ENV_VAR}` 环境变量展开 |
 | **`github.com/google/uuid`** | v1.6.0 | 节点实例纪元 `node_epoch`、冲突 ID、死信 ID 及修复/DDL 事件 ID 生成 |
 
@@ -37,7 +39,7 @@ TreeSync 是一款面向 **“集团 → 分公司 → 站级 → 任意 N 级�
 
 | 依赖 / 技术 | 版本 | 用途说明 |
 | --- | --- | --- |
-| **React 19 + TypeScript 5.8 + Vite 6** | React 19.1 / TS 5.8 / Vite 6.3 | 独立部署的 Web 管理控制台（拓扑大屏、规则管理、实时演练台、冲突 Diff 仲裁、Merkle 对账、事件与死信观测），通过运行时 `config.js` 或同源反向代理对接纯 API 控制面 |
+| **React 19 + TypeScript 5.8 + Vite 6** | React 19.1 / TS 5.8 / Vite 6.3 | 独立部署的 Dark Liquid Glass 深色液态玻璃 Web 管理控制台（含分屏视差登录页、首次强制改密页、用户与权限管理页、拓扑大屏、规则管理、实时演练台、冲突 Diff 仲裁、Merkle 对账、事件与死信观测），通过运行时 `config.js` 或同源反向代理对接纯 API 控制面 |
 | **`lucide-react`** | v0.511 | 轻量矢量图标库 |
 | **Docker Compose（双 E2E 矩阵）** | Alpine 3.22 + 7 数据库官方镜像 | 自动化端到端验证：7 数据库多版本矩阵（MySQL 5.6/5.7/8.0/8.4/9.x + MariaDB 11.4 + PG 17）与 3 隔离 Linux 子网真 MySQL 8.4 + SSH 跳板机混沌测试 |
 
@@ -53,7 +55,7 @@ flowchart TB
     end
 
     subgraph AGENT["调度、容灾与高可用层 (internal/server)"]
-        SCHED["NodeAgent 并发调度器 (Per-Peer 锁 + 16 并发扇出 + 全双工 Pull/Push)"]
+        SCHED["NodeAgent 按邻居调度（默认 16 并发、全双工 Pull/Push）"]
         CB["PeerCircuitBreaker (HALF_OPEN 单探针 + 非阻塞探活 + 跳板机降级/半分区三角旁路)"]
         HA["LeaseGuard (DB 租约 Active-Standby + Fencing Term)"]
         BG["后台守护协程 (5 表分批 GC / 自动模式发现 / Merkle 巡检自愈)"]
@@ -88,20 +90,21 @@ flowchart TB
 
 | 包路径 | 核心文件 | 职责说明 |
 | --- | --- | --- |
-| `backend/cmd/treesync` | `main.go` | CLI 入口：`serve`、`demo`、`init-db`（含 `--print-sql`）、`bastion`、`version` |
+| `backend/cmd/treesync` | `main.go`、`binlog_handoff.go` | CLI 入口，包括 `serve`、`demo`、`init-db`、`bastion`、`version` 和 MySQL 受控换源 `binlog-handoff` |
 | `backend/internal/topology` | `topology.go` | N 级树建模、物化路径计算、节点业务编码 `BizCodes` O(1) 索引、祖先/后代查询、非对称防火墙策略校验、容灾旁路目标计算 |
 | `backend/internal/rules` | `rules.go` | 表/列/行同步规则、通配符 `*`/`biz_*` 与黑名单匹配、3 模式零侵入归属（`AUTO_ORIGIN`/`LOOKUP`/`COLUMN`）、O(1) 零分配树形路由（`ShouldRouteEventToNeighbor`/`NodeInEventScope`/`IsNodeInRawScope`）、跨分支归属迁移计算 |
 | `backend/internal/hlc` | `hlc.go` | 混合逻辑时钟（PhysicalMS + Logical + NodeID）实现与字典序可比编码 |
 | `backend/internal/conflict` | `conflict.go` | 并发冲突检测、5 种确定性冲突策略、边车 `RowMeta.OwnerNodeID` 与 `$treesync_deleted` 删除墓碑哨兵管理及插件注册表 |
-| `backend/internal/cdc` | `capture.go`, `mysql_binlog.go` | 触发器采集（含 `PendingTriggerHealer` 后建表自愈）、MySQL/MariaDB 原生 ROW Binlog 采集（含 10,000 有界背压）、水位轮询采集 |
-| `backend/internal/storage` | `adapter.go`, `batch.go`, `gc.go`, `page_query.go`, `audit_query*.go`, `owner_lookup.go`, `resilience.go`, `schema_introspect.go`, `mysql*.go`, `postgres*.go`, `sqlite*.go` | 数据库方言适配、版本探测、Multi-Row 批事务（含单主键 `DELETE IN(...)` 批删、2MB 字节上限、PK 升序防死锁、`SeqID` 回填）、`BatchRowLookupAdapter` 批量查行、`_sync_row_meta.owner_node_id` 自动迁移、维度表批量查表 `OwnerLookupAdapter`、5 表分块防锁表 GC、大表主键游标分页、冲突/死信/流水服务端分页、中立表结构内省与跨库 DDL 翻译、动态驱动注册表 |
+| `backend/internal/cdc` | `capture.go`、`mysql_binlog.go`、`binlog_stream.go`、`binlog_schema.go`、`binlog_handoff_commit.go` | 触发器采集、MySQL/MariaDB ROW Binlog、源身份校验与续流、受控换源的协调与回执、水位轮询 |
+| MySQL 租约授权与接管 | `storage/mysql_ha_source.go`、`storage/mysql_ha_handoff.go` | 核验租约来源，共享授权发布、任期围栏和接管检查点校验 |
+| `backend/internal/storage` | `adapter.go`, `auth_store.go`, `batch.go`, `gc.go`, `page_query.go`, `audit_query*.go`, `owner_lookup.go`, `resilience.go`, `schema_introspect.go`, `mysql*.go`, `postgres*.go`, `sqlite*.go` | 数据库方言适配、版本探测、控制面账号/会话边车存储（`_sync_users` / `_sync_sessions` 原子默认管理员初始化、最后管理员防删与会话吊销）、Multi-Row 批事务（含单主键 `DELETE IN(...)` 批删、2MB 字节上限、PK 升序防死锁、`SeqID` 回填）、`BatchRowLookupAdapter` 批量查行、`SnapshotBatchAdapter` 批量检查快照缺失主键、`_sync_row_meta.owner_node_id` 自动迁移、维度表批量查表 `OwnerLookupAdapter`、5 表分块防锁表 GC、大表主键游标分页、冲突/死信/流水服务端分页、中立表结构内省与跨库 DDL 翻译、动态驱动注册表 |
 | `backend/internal/engine` | `engine.go`, `batch_engine.go`, `outbox_ring.go`, `ownership.go`, `whole_db.go`, `interceptor.go` | 复制核心状态机：单事务捕获（可线性化并发合并）、四合一批应用与中继、4096 槽位正交行锁与节点级并发分片信号量、8192 槽位内存热点 `outboxRing`、3 模式零侵入归属与双代轮转维度查表缓存（逐键精准失效 + 短负缓存）、在线边车归属调拨 `AssignRowOwner`、8 分片并行、外键分层回放、二分毒丸隔离、独立 `schemaDiscoverMu` 表结构发现与 `OpDDL` 屏障、O(1) `/health` 应用计数缓存与业务拦截器链 |
-| `backend/internal/transport` | `auth.go`, `client.go`, `tunnel.go`, `bastion.go`, `bastion_server.go` | HMAC-SHA256 鉴权、GZIP 池化与炸弹限流、HTTP 瞬态重试、反向 WS 微批隧道、SSH 跳板机拨号与服务端、自定义拨号器注册表 |
-| `backend/internal/server` | `node_server.go`, `whole_db_ops.go`, `circuit_breaker.go`, `lease.go`, `config_loader.go` | `NodeAgent` 生命周期、全双工并行同步、Per-Peer 熔断与多节点容灾、Active-Standby 租约选主、整库初始化/对账、23 项 `RuntimeTuning` |
+| `backend/internal/transport` | `auth.go`, `client.go`, `audit_rows.go`, `tunnel.go`, `bastion.go`, `bastion_server.go` | HMAC-SHA256 鉴权、GZIP 池化与炸弹限流、HTTP 瞬态重试、对账明细分帧、反向 WS 微批隧道、SSH 跳板机拨号与服务端、自定义拨号器注册表 |
+| `backend/internal/server` | `node_server.go`、`sidecar_monitor.go`、`audit_rows.go`、`audit_compare.go`、`audit_details.go`、`peer_sync_scheduler.go`、`circuit_breaker.go`、`lease.go`、`config_loader.go` | `NodeAgent` 生命周期、按邻居调度全双工同步、容量和未确认积压采样、熔断与容灾旁路、Active-Standby 租约、整库初始化、对账磁盘匹配与分页明细 |
 | `backend/internal/reconcile` | `reconcile.go` | O(1) 内存流式 16 分桶 256 位模加多重集合 Merkle 对账（Phase 1 零行哈希驻留）、分页作用域快照、跨库小数尾零归一化 |
-| `backend/internal/console` & `cluster` | `console_api.go`, `manager.go` | 控制面 REST API、`/healthz`、`/readyz`、`/metrics` 指标暴露、多节点联邦管理与 6 节点沙箱集群 |
+| `backend/internal/console` & `cluster` | `console_api.go`, `auth_api.go`, `users_api.go`, `audit_reports.go`, `manager.go` | 控制面 REST API、边车库账号登录与会话鉴权、三角色 RBAC 与用户管理、临时对账报告生命周期、`/healthz`、`/readyz`、`/metrics` 指标暴露、多节点联邦管理与 6 节点沙箱集群 |
 | 规则发布预览与初始化界面 | `cluster/rule_preview.go`、`engine/rule_preview.go`、`BootstrapDialog.tsx`、`RulePublishReview.tsx`、`utils/navigation.ts` | 草稿表覆盖预览、配置版本校验、共用初始化窗口、节点与表上下文跳转 |
-| 同步可靠性 | `engine/scope_transition.go`、`engine/event_key.go`、`storage/repair_guard.go`、`storage/audit_snapshot.go`、`storage/outbox_gc.go`、`server/repair_job.go`、`cluster/gap_verification.go` | 配置激活与存量迁移、历史键消歧、事务内条件修复、快照审计、删除证据与断点复核 |
+| 同步可靠性 | `engine/scope_transition.go`、`engine/event_key.go`、`storage/repair_guard.go`、`storage/repair_configs.go`、`storage/audit_snapshot.go`、`storage/outbox_gc.go`、`server/repair_job.go`、`server/repair_plan_store.go`、`cluster/gap_verification.go` | 配置激活与存量迁移、历史键消歧、事务内条件修复、持久分页计划、快照审计、删除证据与断点复核 |
 
 ---
 
@@ -131,7 +134,7 @@ flowchart TB
 - **`mysql_binlog`（零触发器，MySQL 5.6~9.x & MariaDB 10.2+/11.x）**：
   - 基于 `go-mysql` 伪装从库拉取 ROW 格式 Binlog 流，按 `BEGIN / MariadbGTIDEvent` → `RowsEvent` → `XIDEvent / COMMIT` 组装事务级 `RawChange`；
   - 自动适配 MySQL 8.4 移除 `SHOW MASTER STATUS` 后的 `SHOW BINARY LOG STATUS`；
-  - 内部维护 **`maxBuffer = 10000` 的 `sync.Cond` 有界阻塞队列**实现天然背压（防止突发大流量 OOM），并将消费位点 `(file, pos)` 持久化至 `_sync_config_store(binlog_checkpoint)`，重启精准续传。
+  - `sync.Cond` 控制默认 10,000 行的缓冲水位。`_sync_config_store(binlog_checkpoint)` 保存源身份、文件、偏移和对应的历史列顺序，供同源重启续流。
 - **`watermark_poll`**：按更新时间戳列轮询采集，供禁止任何触发器与 Binlog 权限的受限库兜底。持久化待确认行镜像和已确认游标。
 
 #### 2）三重防回环（Echo Loop Prevention）
@@ -181,24 +184,26 @@ sequenceDiagram
 
 ### 4.4 混合逻辑时钟（HLC）与 5 种确定性冲突仲裁
 
-- **HLC 算法（`internal/hlc`）**：每个时间戳为三元组 `(PhysicalMS, Logical, NodeID)`，比较按字典序全序定义（永不出现平局）。本地发事件时取 `max(wallClock, lastPhysical)`，若物理时钟未前进或回拨则递增 `Logical`；收到远端事件时与本地时间取最大值推进；节点启动时扫描最近 16 条 `_sync_outbox` 恢复时钟，彻底免疫节点重启叠加 NTP 时钟回拨。
+- **HLC 算法（`internal/hlc`）**：按 `(PhysicalMS, Logical, NodeID)` 排序。本地版本高于已知行版本，物理时钟回拨时由逻辑计数推进。批量采集、快照和远端应用在提交事务内推进 `_sync_config_store` 的 `hlc_commit_floor`。启动及新租约任期先恢复上界。旧边车首次启动时从现有行版本和 Outbox 最大 HLC 回填。
 - **冲突检测**：每行在 `_sync_row_meta` 记录 `last_hlc` 和列级时间戳 `col_stamps_json`。当远端事件携带的 `BaseHLC < localMeta.LastHLC`（双方未见到对方最新写入即并行编辑同一行），判定为并发冲突并交由对应表的 `ConflictResolver`：
   1. `HLC_LWW`：全序 HLC 较大者整行胜出（满足交换律与结合律，乱序到达必然收敛）；
   2. `HIGHER_LEVEL_WINS`：拓扑 `Level` 更小（层级更高，如集团 L0 > 分公司 L1 > 站级 L2）胜出，同级按 HLC 决胜；
   3. `LOWER_LEVEL_WINS`：拓扑 `Level` 更大（现场/站级优先）胜出；
   4. `FIELD_MERGE`：**列级 LWW-Element-Map CRDT 无损合并** —— 逐列比对 `ColStamps[col]`，保留每一列 HLC 更大的值（例如集团改 `status`、站级改 `notes` 并发执行，双方字段均被无损保留）；
-  5. `MANUAL_REVIEW`：挂起写入 `_sync_conflicts(status='PENDING')` 供控制台可视化 Diff 裁决；管理员裁决后单事务落库并生成更高 HLC 权威事件全网广播，自动关闭其他节点同主键的 `PENDING` 冲突。
+  5. `MANUAL_REVIEW`：同一事务内领取事件幂等记录、创建待仲裁项并写入所需中继。管理员裁决与业务行、行版本和 Outbox 一同提交，并关闭同一事件的历史重复项。
 
 ### 4.5 整库同步、外键拓扑保序与异构安全 DDL 引擎
 
-1. **中立逻辑类型模型（`SchemaIntrospectAdapter`）**：
-   - 将 MySQL（`information_schema`）、PostgreSQL（`information_schema` + `pg_index` + `pg_constraint` + `pg_description`）、SQLite（`PRAGMA table_info / foreign_key_list / index_list`）的物理结构统一抽象为包含 11 种 `LogicalType`（`string/text/int/bigint/float/decimal/bool/datetime/date/json/bytes`）、单列/复合主键、外键依赖与索引的 `TableSchema`。
-   - 默认值清洗器 `NormalizeSafeDefault` 仅保留跨库可移植标量默认值，自动剔除方言专属表达式（如 PG `nextval(...)`），并在 `ALTER TABLE ADD COLUMN` 新增非空列时自动补齐安全零值（MySQL `TEXT/JSON/BLOB` 列禁默认值则安全回退可空）。
+1. **中立逻辑类型模型与同构保真（`SchemaIntrospectAdapter` / `SchemaModifyAdapter` / `SourceAwareSchemaDDLAdapter`）**：
+   - 将 MySQL（`information_schema`）、PostgreSQL（`information_schema` + `pg_index` + `pg_constraint` + `pg_description`）、SQLite（`PRAGMA table_info / foreign_key_list / index_list`）的物理结构统一抽象为包含 11 种 `LogicalType`、`SourceDriver`、单列/复合主键、外键依赖与索引（含 MySQL `SUB_PART` 前缀长度、`INDEX_TYPE` 及函数索引容错）的 `TableSchema`，并在列查询与 DDL 生成中自动识别/过滤 `VIRTUAL/STORED GENERATED` 生成列；
+   - 当源与目标同属 MySQL/MariaDB 时，通过白名单词法校验 `sanitizeMySQLNativeType` 无损保留 `TINYTEXT/TEXT/MEDIUMTEXT/LONGTEXT`、`UNSIGNED`、`DATETIME/TIMESTAMP/TIME(0-6)`、`ON UPDATE CURRENT_TIMESTAMP`、`BINARY/VARBINARY`、`ENUM/SET` 等原生类型（MySQL 5.6 仍自动降级 `JSON→LONGTEXT` 与 767B 索引限长），并对缺前缀的 `TEXT/BLOB` 二级索引自动补安全前缀长度防 `Error 1170`；
+   - 默认值清洗器 `NormalizeSafeDefault` 仅保留跨库可移植标量默认值（含 `CURRENT_TIMESTAMP(0-6)`），自动剔除方言专属表达式（如 PG `nextval(...)`），并在 `ALTER TABLE ADD COLUMN` 新增非空列时自动补齐安全零值（MySQL `TEXT/JSON/BLOB` 列禁默认值则安全回退可空）。
 2. **通配符展开与优先级**：`HotReloadConfig` 将显式表规则优先注册，再对 `"*"` / `"biz_*"` 通配符扫描 `ListTables()`，过滤 `_sync_*`、`sqlite_*` 与 `exclude_tables`，自动探测单列或复合主键；**无主键表安全跳过并登记 `skipped_no_pk_tables`**。
-3. **`OpDDL` 有序屏障与安全边界**：
-   - `DiscoverAndSyncLocalSchema` 对比实时结构与 `knownSchemas` 快照：发现新表发射 `OpDDL(CREATE_TABLE)`，发现新增列发射 `OpDDL(ADD_COLUMNS)` 并自动重建本地触发器；
-   - 接收端 `applyBatchFast` 将 `OpDDL` 作为**有序屏障**切分批次：先提交前置 DML → 执行目标库方言翻译后的 `CREATE TABLE IF NOT EXISTS` / `ADD COLUMN` 并动态注册规则与触发器 → 再应用同批后续 DML；
-   - **安全铁律**：`DiffTableSchema` 显式区分安全增量与破坏性变更，**绝不自动执行 `DROP TABLE`、`DROP COLUMN`、改主键或缩窄类型**。
+3. **`OpDDL` 有序屏障、安全扩宽与全场景触发器自愈**：
+   - `DiscoverAndSyncLocalSchema` 对比实时结构与 `knownSchemas` 快照：发现新表发射 `OpDDL(CREATE_TABLE)`，发现新增列发射 `OpDDL(ADD_COLUMNS)`，发现严格无损扩宽（`IsSafeColumnWidening`，如 `VARCHAR` 变长、`INT→BIGINT`、`TEXT→LONGTEXT`、`DECIMAL` 增位宽、`NOT NULL→NULL`）发射 `OpDDL(MODIFY_COLUMNS)`；并统一在释放 `schemaDiscoverMu` 后再触发 `fireOutboxHook`；
+   - **本地触发器全场景自愈（含关闭 `SyncDDL`）**：无论本地发生 `ADD/DROP/MODIFY/RENAME COLUMN` 或主键变化，均刷新 `knownSchemas`、失效缓存并重建本地触发器（消除 MySQL/SQLite 删列后的 `Error 1054`）；通过 `TriggerCoverageInspector.ListManagedTriggerTables`（O(1) 单条元数据查询）检测 `DROP TABLE` 后快速重建或外部误删触发器的表并自动重装；`schema-watch-loop` 通过 `NeedsLocalSchemaWatch()` 对所有 `trigger_outbox` 节点开启本地触发器巡检自愈；
+   - 接收端 `applyBatchFast` 将 `OpDDL` 作为**有序屏障**切分批次：先提交前置 DML → `applyDDLEvent`、`ApplyRemoteTableSchemaDetailed`、`ApplyRemoteAddedColumns` 与 `ApplyRemoteModifiedColumns` 统一通过 `schemaDiscoverMu` 与后台扫描串行互斥，消除双通道并发执行同表 DDL 引发的 `Duplicate column name` 竞态及半途误发现广播；`ADD_COLUMNS` / `CREATE_TABLE` 通过 `IsDuplicateColumnError`（MySQL 1060 / PG 42701 / SQLite）与 `IsTableAlreadyExistsError` 二次复核幂等放行，`MODIFY_COLUMNS` 基于目标实时列二次验证 `IsSafeColumnWidening` 防止并发乱序缩窄（SQLite 与旧版节点安全跳过不报错），`RetryDLQ` 使用 `applyDDLEventNoQuarantine` 避免失败重试克隆重复死信 → 再应用同批后续 DML；
+   - **安全铁律**：`DiffTableSchema` 显式区分安全增量/扩宽与破坏性变更，**绝不自动执行 `DROP TABLE`、`DROP COLUMN`、改主键、缩窄类型或 `NULL → NOT NULL`**。
 4. **无特权外键分层回放（`applyDMLSegment`）**：
    - 利用 Kahn 算法（`SortTablesByFKDeps` / `ComputeFKLevels`）对业务表计算外键深度层级（遇到外键环路按字典序安全破环）；
    - 当批内存在跨表外键依赖时，**UPSERT 按 `level 0 → maxLevel`（父先于子）执行，DELETE 按 `maxLevel → 0`（子先于父）执行**，同层级内保持多连接分片并行；无跨表外键时走零额外开销的 8 分片直通路径。
@@ -206,7 +211,7 @@ sequenceDiagram
 ### 4.6 非对称网络穿透、多节点容灾与 Active-Standby 高可用
 
 - **安全、密钥轮换、mTLS 身份校验与限流**：所有数据面请求强制携带 `X-TreeSync-Node`、`X-TreeSync-Timestamp`（防重放窗口）、`X-TreeSync-Signature`（HMAC-SHA256）；支持 `previous_cluster_secret` 双密钥常量时间并行验证（`VerifyRequestWithSecrets`）实现跨节点零停机滚动轮换；mTLS 下支持可选 `tls.verify_peer_identity: true`（`VerifyPeerCertIdentity`），强制将已校验客户端证书的 CN / DNS SAN / URI SAN 与 `X-TreeSync-Node` 绑定防节点身份冒充；HTTP 解压强制受 `ReadMaybeGzipLimited`（默认 32MB）保护防 GZIP Bomb OOM；WS 单帧限流 16MB，且 `TunnelHub` 在队列满丢事件后自动置 `pausedUntilSync` 暂停后续 WS 推流直至 HTTP 游标追平后 `ResumePush`，彻底杜绝外键/后 DDL 乱序误入 DLQ。
-- **Per-Peer 熔断器（`PeerCircuitBreaker`）与节点级共享并发信号量**：`Allow()` 对 99% 健康 `CLOSED` / 未到期 `OPEN` 路径走无竞争 `RLock` 快路径，仅状态跃迁取写锁；指数退避抖动拓宽至 20% 区间（`[0.80, 1.00] × backoff`）打破集群重试风暴；`recordPeerProbe` 严格排除 HTTP `400/401/403` 鉴权配置错误与 `context.Canceled`（杜绝密钥错配误触发故障转移）；`SyncOnce` 改用节点级共享 `syncSem`（防定时+手动并发叠加超限）并按配置版本自动清理已移除拓扑节点的 `cb`/`peerLocks` 条目，且 `IsForcedOffline()` 取代循环内 `Snapshot()` 消除 O(N²) 拷贝。
+- **逐邻居熔断与节点级并发上限**。`PeerCircuitBreaker.Allow()` 在健康和退避等待状态读取快速路径，指数退避使用 `[0.80, 1.00] × backoff` 抖动。鉴权、配置和请求取消错误不计入网络故障。按配置版本清理已移除节点的熔断记录。调度与停机规则见 4.31。
 - **全场景多节点容灾矩阵与跳板机加固**：
   - **分公司宕机**：集团检测后自动穿透直连开启 `allow_direct_failover` 的下属站级接管同步，分公司恢复后自动切回并幂等追平；
   - **4 级以上连环宕机**：对 `cb.OpenPeers()` 中所有离线非直接后代执行后台 `HALF_OPEN` 探活，确保 L1+L2 同时宕机后 L2 先恢复时秒级重新纳管；
@@ -240,25 +245,26 @@ sequenceDiagram
 - **子树感知交互式 SVG 拓扑可视化（`frontend/src/components/TopologyGraph.tsx` / `OverviewPage.tsx`）**：
   - 布局算法由“按层级等宽平铺”升级为 **DFS 后序子树宽度分配（Tidy Tree）**，确保任意多级父节点居中落于自身子树上方、彻底消除跨分支连线交叉；容灾直连旁路（`failover_direct`）基于被绕过中间层节点坐标进行左右对称弧线避让与三次贝塞尔中点代数求解，避免多旁路胶囊重叠；
   - 节点卡片解耦视觉语义（顶部渐变条编码层级、脉冲光点编码三态健康、外发光焦点环编码选中态），自动剥离节点名中重复的 `(IP)` 后缀并与 `endpoint` 主机端口独立排版，新增单机探活 RTT（`probe_rtt_ms`，免疫跨机 NTP 时钟偏差）、最近 64 条滑动窗口同步延迟（`avg_latency_ms` / `latency_samples`，自动剔除 >60s 历史补数与负时钟差离群值，零样本显示 `--` / 最近同步时间而非误标 `<1ms`）、DB/CDC 微徽章、`Leader` 标识、配置版本漂移与局部熔断等“正常静默、异常显性”浮标；
+  - `OverviewPage` 默认选中并高亮本控制台对应的节点。依次使用 `config.js` 的 `localNodeId`、与访问地址主机名唯一匹配的节点、`/api/v1/cluster/runtime` 的 `node_id`，最后回退到列表首项。图卡和详情共用选中节点，手动选择优先于轮询更新。
   - 控制面 `Manager.Overview()` 在输出容灾旁路连线时同时覆盖整机离线（`FailoverBypassTargets`）与局部半分区三角旁路（`root.Engine.ActiveBypassTargets()`），并同步将受阻主链路标记为 `active=false` 与对齐节点 `failover_active` 状态，消除无旁路连线时的孤立容灾浮标；
   - 拓扑大屏根据活跃旁路列出接管双方，并结合目标的直接上级状态与主链路状态显示原因。上级在线、主链路中断时提示具体链路。上级不可达或暂停时显示对应节点状态。
   - 链路层支持按传输模式分色箭头、三次贝塞尔 S 曲线、`<animateMotion>` 双向流光粒子（>24 条链路或开启减少动效时自动降级）、动态图例筛选、节点上下游血缘路径高亮、拖拽平移 / `Ctrl+滚轮` 缩放 / 全屏大屏及「深色大屏 / 浅色清透」双主题切换。
-- **DB 原子租约主备高可用（`LeaseGuard` + 独立租约连接池 + 控制面热备门控 + 升主热重载）**：在独立边车表 `_sync_leader_lease` 上通过三库原子 CAS + **数据库服务端 UTC 时钟**计算租约；MySQL/PG 开启 HA 时自动开辟**独立 2 连接 `leaseDB` 池**专供租约心跳与 `/readyz` 探活，彻底隔离业务连接池打满引发的假失权；启动时若开启 HA 则以 `standbyStart=true` 启动 `NodeEngine`（`MySQLBinlogCapture` 通过 `HACaptureController` 在备机期严禁拉流缓存 T0 事件，降备即清空内存缓冲），`ha-lease-loop` 启动瞬间发起首轮选主；升主回调 `OnHALeaderChange(ctx, true)` 自动刷新 `outboxRing`/查找缓存/统计缓存、从最近 16 条 outbox 推进 HLC、重载共享库中更新的 `cluster_config` 并从最新 `binlog_checkpoint` 续传；控制面新增 `withLeaderGuard`（热备拒绝 `/api/v1/*` 写操作返回 `503`）与 `withAuditLog` 结构化审计日志。
-- **MySQL ROW Binlog 生产级防丢行加固**：`binlogTxProcessor` 统一表名小写归一化（兼容 `lower_case_table_names`）、启动校验 `@@binlog_row_image=FULL`、首次启动无位点时在 `StartSync` 成功后立即持久化初始 `binlog_checkpoint`（`resolveStartPosition` 遇 DB 故障严格 fail-closed 防静默跳过位点）、位点被 MySQL 清理时打 `WARN` 重置并落盘；新增 `HandleEventErr` 在列元数据查询瞬态报错时暂停事件推进并指数退避重试（绝不静默丢行提前推位点，且压缩事务 `TransactionPayloadEvent` 内对已删表按单表跳过不回滚健康同事务表）；每行通过事务内单调 `txRowsEventSeq` 生成 4 段确定性 `SourceEventKey`（`<file>:<effPos>:<evSeq>:<rowIdx>`，消除 MySQL 8.0.20+ 压缩事务同 `LogPos` 碰撞）驱动引擎侧 `cap-binlog-<node>-<epoch>-<key>` 幂等去重；`Ack` 校验 `streamGen` 与 `!standby` 防降备后倒退位点；`SetMaxBuffer` 扩容即时 `spaceCond.Broadcast()`。
-- **拉取式多页快照一致 HLC 与严格 Schema 报错**：`BootstrapTableSnapshot` 透传第 1 页的 `snapshot_hlc` 至第 2..N 页（`FetchSnapshotPageWithHLC`）保证整表拉取拥有一致的时间点基线；`ApplySnapshotPage` / `applySnapshotPageBatch` 在 `SchemaSendToDLQ` 模式下遇到缺失列显式返回错误而非静默跳过行。
+- **DB 原子租约主备高可用（`LeaseGuard` + 独立租约连接池 + 控制面热备门控 + 升主热重载）**：在独立边车表 `_sync_leader_lease` 上通过三库原子 CAS + **数据库服务端 UTC 时钟**计算租约；MySQL/PG 开启 HA 时自动开辟**独立 2 连接 `leaseDB` 池**专供租约心跳与 `/readyz` 探活，彻底隔离业务连接池打满引发的假失权；启动时若开启 HA 则以 `standbyStart=true` 启动 `NodeEngine`（`MySQLBinlogCapture` 通过 `HACaptureController` 在备机期严禁拉流缓存 T0 事件，降备即清空内存缓冲），`ha-lease-loop` 启动瞬间发起首轮选主；升主回调 `OnHALeaderChange(ctx, true)` 自动刷新 `outboxRing`/查找缓存/统计缓存、从持久化上界恢复 HLC、重载共享库中更新的 `cluster_config` 并从最新 `binlog_checkpoint` 续传；控制面新增 `withLeaderGuard`（热备拒绝 `/api/v1/*` 写操作返回 `503`）与 `withAuditLog` 结构化审计日志。
+- **MySQL ROW Binlog 续传与去重。** `binlogTxProcessor` 统一表名大小写，`HandleEventErr` 在无法确认列顺序时暂停推进。`TransactionPayloadEvent` 中已删除表的处理保留同一压缩事务内其他表的行。行事件用 `<file>:<effPos>:<evSeq>:<rowIdx>` 生成确定性键，支持重启重放。采集确认与进程内退备互斥，持久化事务仍校验数据库租约。
+- **多页快照与 Schema 校验**：推送和拉取使用同一源端数据库读取视图。按主键分页，业务行、归属和行版本都来自该视图。接收端按规则检查目标列，遇到严格 Schema 不匹配时报告对应的表和主键。
 - **全链路 64 位雪花 ID 精度保真与在线 DDL 零丢列刷新**：在 `internal/model/json_numbers.go` 为 `SyncEvent` / `RawChange` / `ConflictRecord` / `SnapshotPage` / `AuditRowDiff` 及 `transport` 响应模型统一实现 `UseNumber()` + `int64` 精确归一化反序列化，杜绝跨 HTTP / WS / DLQ / 工作台传输时 IEEE-754 `float64` 截断 `> 2^53` 的 64 位 `BIGINT` 主键或序列号；引擎 `filterTargetSchema` 在 `IGNORE_EXTRA_COLS` 下首次遇到缓存外新列名时自动触发一次目标表结构刷新并记录已核验缺失列，消除目标库刚执行 `ALTER TABLE ADD COLUMN` 后 30s 缓存窗口内静默丢列问题。
-- **可选零门槛安全加固与 TLS/mTLS**：生产控制面要求 `console_token`（管理员）与 `console_readonly_token`（只读 `GET`）双令牌 Bearer 认证及可选 `cors_allowed_origins`（启动时至少配置一种令牌）；生产 `serve` 模式默认关闭 `inject-drift`/`simulate-conflict` 演练接口、本地/远端工作台统一强校验规则白名单并禁止访问 `_sync_*` 元数据表；支持可选 `tls:` 一键启用数据面（含 `wss://`）与控制面 HTTPS/mTLS；配置解析仅展开显式 `${VAR}` / `${VAR:-default}`，保留密码中的字面 `$` 并对缺失变量启动即报错。
+- **账号体系、三角色权限与 TLS/mTLS 安全加固**：控制面全面切换为基于边车库（`_sync_users` / `_sync_sessions`）的正式账号密码登录与 Bearer 会话认证（三角色 RBAC：`admin`、`operator`、`viewer`；首次默认管理员 `admin` / `Admin@123` 强制改密，旧 `console_token` / `console_readonly_token` 已废弃忽略），保留最小权限 `console_metrics_token` 专供 Prometheus 请求头抓取 `GET/HEAD /metrics`；生产 `serve` 模式默认关闭 `inject-drift`/`simulate-conflict` 演练接口、本地/远端工作台统一强校验规则白名单并禁止访问 `_sync_*` 元数据表；支持可选 `cors_allowed_origins` 与 `tls:` 一键启用数据面（含 `wss://`）与控制面 HTTPS/mTLS；配置解析仅展开显式 `${VAR}` / `${VAR:-default}`，保留密码中的字面 `$` 并对缺失变量启动即报错。
 
 ### 4.7 两阶段 16 分桶 Merkle 对账与跨库数值归一化
 
-- **O(1) 内存流式两阶段 16 分桶 Merkle 对账（v2 类型感知哈希协议协商）与安全防覆盖修复（`internal/reconcile` / `internal/server` / `internal/engine`）**：按 `FNV-1a(pkVal) % 16` 分入 16 个确定性哈希桶，采用 **256 位模加（mod $2^{256}$）可交换多重集合累加器（`multisetBucketAcc`）** 计算桶摘要（完全与 MySQL/PG/SQLite 排序规则无关且杜绝 XOR 同项自消）：**Phase 1** 全程流式累加不分配 `RowHash` Map、无需收集/排序 PK（亿级行仍恒定 <4KB 内存、响应 <2KB，同时消除重复 `ProjectColumns` 与循环内重复主键解析，`scanDynamicRows` 复用扫描缓冲）；**Phase 2** 仅当存在红桶时传入 `bucket_ids` 按需拉取差异桶行哈希与行内容（与 Phase 1 桶摘要逐比特一致）。比对任意一对节点 `(source, target)` 时自动取较深层级节点的共享可见作用域（`sharedAuditScopeNodeID`），提供三种修复模式：**`MERGE_KEEP_SOURCE` / `MERGE_KEEP_TARGET`（双向安全回补、零删除，空值默认安全模式，非法拼写返回 400）** 与 **`SOURCE_WINS`（整库修复采用两阶段外键保序：Phase 1 父→子 Upsert，Phase 2 子→父逆序 Delete）**。
+- **两阶段 16 分桶 Merkle 对账**按 `FNV-1a(pkVal) % 16` 分桶，使用 256 位模加多重集合累加器 `multisetBucketAcc` 计算与扫描顺序无关的摘要。一阶段只返回摘要。二阶段流式读取差异桶，见 4.36。两个节点以较深层级节点为共享作用域。`MERGE_KEEP_SOURCE`、`MERGE_KEEP_TARGET` 执行双向回补，`SOURCE_WINS` 执行整库修复时按外键正序写入、逆序删除。
 - **Merkle v2 类型感知行哈希与滚动升级协议协商**：`CompareNodes` 优先协商 `HashVersion=2`（`HashProjectedRowV2` + `ColumnTypeMap`），依据列 `LogicalType` 区分数值列与文本列：仅对 `DECIMAL`/`FLOAT`/`INT`/`BIGINT` 归一化尾零（`"100.50" == "100.5"`、`"-0.00" == "0"`），对 `VARCHAR`/`TEXT` 原样保留精度（精确检出 `"1.10"` 与 `"1.1"` 漂移），使用前缀标签与长度定界彻底隔离 `SQL NULL` 与字面量 `"<NULL>"` 并消除 `|`/`=` 边界碰撞；遇到旧版本远端节点时自动回落 `HashVersion=1` 兼容对比。
 - **修复目标侧条件写（CAS）与双向回补删除墓碑防复活**：`RepairFromReportWithID` / `repairTableUpsertsOnly` 为每条修复事件附加目标行基线期望（缺失行 `ExpectedAbsent=true`，不一致/删除行 `ExpectedTargetHash` + `ExpectedHashVersion`）；接收端在 `applyShard` / `applySingleEvent` 持行锁校验实时行态，若比对后目标发生并发直写则保留实时业务行、计入 `concurrent_skipped`、不落 `_sync_applied_events` 幂等表且不中继脏修复；多跳中继（`makeRelay` / `filterOriginRelaySeeds`）自动剥离 CAS 字段确保下游兄弟/子孙节点正常收敛。双向 `MERGE_KEEP_*` 在回补 `ExtraOnTarget` 前批量查询源端 `_sync_row_meta`（`POST /api/v1/sync/row-meta/batch`），若源端存在 `$treesync_deleted` 删除墓碑则跳过回补并计入 `tombstone_protected_count`，杜绝已删行借对账复活。
 - **复合主键分隔符安全 v2 编解码（`storage.EncodePKValues` / `SplitPKValue`）**：普通复合键保持与历史完全一致的 `a|b` 格式（100% 兼容存量 `_sync_row_meta`、`_sync_outbox` 与快照游标）；当任意主键值包含字面 `|` 或 `ts2:` 前缀时自动切换无歧义长度前缀编码 `ts2:<len>:<val>|<len>:<val>`，彻底消除 `("a|b","c")` 与 `("a","b|c")` 的碰撞并统一覆盖触发器归一化、Binlog、Watermark、分页查询与 Merkle 对账。
 - **可断点续跑的历史缺口重建与双结论诚信核销（`storage/gap_store.go` / `cluster/manager.go`）**：将 `GapRecoveryJob` 进度持久化于 `_sync_config_store(gap_recovery_jobs)`，`Manager.RebuildHistoryGap` 按外键拓扑顺序逐表执行 Merkle v2 + CAS + 墓碑保护修复并在每表验证通过后落盘检查点（支持 `MaxTablesPerRun` 分批与进程重启无缝续跑）；仅在全部受影响表复核 100% 一致后才自动核销缺口，并显式保留双结论（`current_state_verified: true`、`history_complete: false`）供审计追踪。
 - **任意两节点对账修复的全树自动收敛（`PushFrom` + 源端零副作用中继种子 `ORIGIN`）**：当集团控制面代理执行任意两节点（如站级↔分公司、分公司↔集团、集团↔站级等全部 6 种组合）修复时，`deliverRepairEvents` 通过 `PeerClient.PushFrom` 保留真实逻辑来源 `fromNodeID`（防止远端将代理者集团误判为 `receivedFrom` 而拦截向上中继），`OpRepairUpsert` 与 `OpRevokeDelete` 统一沿规则可见作用域（而非锁定单节点）广播，并对源节点其余分支下发 `ORIGIN` 中继种子（零业务 DML 副作用、保护本地 `exclude_columns`），修复完成后立即触发有界全树同步波次，确保树中所有相关祖先、中间层、后代及广播节点自动收敛一致。
 
-### 4.8 11 张 `_sync_*` 边车表与全量有界存储 GC
+### 4.8 13 张 `_sync_*` 边车表与全量有界存储 GC
 
 | 边车表 | 用途 | 增长属性与治理机制 |
 | --- | --- | --- |
@@ -273,6 +279,7 @@ sequenceDiagram
 | `_sync_dlq` | 异常毒丸死信队列 | **分块 GC**：仅清理过期 `RETRIED`/`DISMISSED`，**永久保留 `PENDING`** |
 | `_sync_row_meta` | 行/列级 HLC 版本元数据 | **分块 GC + 30 天防复活守卫**：通过自动迁移维护索引列 `is_deleted` 与联合索引 `idx_row_meta_deleted_updated(is_deleted, updated_at)`，分块精准回收过期墓碑（同样受最早未确认 Outbox 时间封顶防僵尸复活），**零扫描活跃行** |
 | `_sync_schema_migrations` / `_sync_leader_lease` | 边车自迁移账本与原子主备租约 | **自动幂等迁移**（升级零人工 DDL）；租约表 **`O(1)` 原子 CAS 更新** |
+| `_sync_users` / `_sync_sessions` | 控制面用户账号（bcrypt 哈希、三角色、锁定期、强制改密标记）与服务端持久化会话（SHA-256 令牌哈希） | **`O(账号数/活跃会话)`**；按 `expires_at` 定期清理过期会话，禁用/降权/改密/删号即时级联吊销会话 |
 
 - **防锁表分块实现**：MySQL 使用 `DELETE ... LIMIT ?` 循环 + `RetryTransient`；PostgreSQL 使用 `WHERE ctid IN (SELECT ctid ... LIMIT $N)`；SQLite 使用 `WHERE rowid IN (SELECT rowid ... LIMIT ?)` 且块间释放写锁，配合新建库前置 `PRAGMA auto_vacuum = INCREMENTAL` 与 GC 后 `PRAGMA incremental_vacuum(256)` 归还物理磁盘页；5 张表均建有时间/状态联合索引（兼容 MySQL 5.6 767B 限长）。
 
@@ -330,7 +337,199 @@ sequenceDiagram
 
 ### 4.15 发布前配置校验
 
-`treesync serve --check-config` 在读取节点配置、展开环境变量和构造 TLS 配置后退出，位于数据库适配器和监听器初始化之前。控制台令牌继续由 `LoadNodeFileConfig` 统一校验。Ferry 可用必填应用密钥提前检查管理员令牌是否已录入。
+`treesync serve --check-config` 在读取节点配置、展开环境变量和构造 TLS 配置后退出，位于数据库适配器和监听器初始化之前。控制面账号配置（`console_admin_username`、`console_admin_password`、`console_session_ttl_hours`）与 `console_metrics_token` 由 `LoadNodeFileConfig` 统一校验。
+
+### 4.16 安全与可靠性专项加固（TS-DOC-14）
+
+- **监控指标鉴权**　控制面从认证请求头读取会话令牌或专用采集令牌。`console_metrics_token` 的私有访问范围严格限于 `GET/HEAD /metrics`（访问任意 `/api/v1/*` 返回 `403`）。控制台通过当前用户会话 Bearer 请求头读取并显示指标。
+- **快照时间校验**　`ApplySnapshotPage` 在批量和逐行写入前统一校验 `SnapshotHLC`。时钟偏差超限时返回 `SnapshotClockDriftError`，业务行、版本元数据和本机 HLC 保持原状。推送、拉取初始化及控制面单表快照入口保留 `400 SNAPSHOT_CLOCK_DRIFT`。
+- **`Overview()` 并发安全探活**：`Manager.Overview()` 改为两阶段无竞争结构，先在单协程收集启用探测目标，再并行写入互不相交的预分配切片槽位 `probed[idx]`，`wg.Wait()` 后单协程归并至 `remoteStats`，根除混合启停拓扑下的并发 map 写入崩溃。
+- **管理写请求**　`transport.AdminWriteMethods` 驱动路由方法限制和签名判定。管理写请求默认校验 ±5 分钟的时间窗。新版客户端保留原 HMAC 请求头，并附上绑定 `X-TreeSync-Request-ID` 的独立签名。滚动升级时可在新版接收节点临时启用 `tuning.admin_write_allow_legacy`。兼容期间同一旧签名会去重，使用不同签名的旧请求分别处理。增量推送、拉取和隧道继续使用原有时间窗。
+- **管理写回执**　`AdminRequestStore` 在现有 `_sync_config_store` 的 `admin_request:` 命名空间以事务占位，再执行操作。共享边车的主备实例可读取同一份记录，占位和回执提交受租约任期保护。过期时间以数据库时钟计算，定期分批清理。结果已记录时，重复请求返回原状态和可缓存的回执。进程在执行期间退出时，未确认的占位会保留，防止再次执行同一请求。相同请求 ID 携带不同内容返回 `409 REQUEST_ID_CONFLICT`。
+- **节点增删改配置发布回执闭环**：`AddNodeWithReport`、`UpdateNodeMaskedWithReport`、`DeleteNodeWithReport` 统一走 `propagateAndBuildPublishResult` 持久化回执至 `_sync_config_store(last_config_publish)`，控制面 `POST`/`PUT`/`DELETE /api/v1/topology/nodes` 向后兼容地透出 `config_version`、`publish` 与 `propagate_errors`；前端提取共享 `ConfigPublishBanner` 并在节点页与规则页一致展示逐节点生效状态与一键重试。
+- **节点与链路状态**　`PolicyBlockedError` 对应 `policy_restricted`，豁免熔断，并在探活、节点列表和联邦查询保留此状态。拓扑主链路独立检查两端的探活和报障，已知中断的链路始终标记为 `inactive`。只能确认当前控制台受策略限制时标记为 `policy_restricted`。`active` 布尔字段继续供既有前端使用。
+
+### 4.17 数据路径复审整改
+
+- **快照写入**　初始化保留目标端现有业务行和带版本的行记录。批量写入复用事务内主键不存在条件，防止目标端尚未进入 CDC 的业务写入被覆盖。内置适配器的逐行入口也执行同一条件。
+- **归属切换**　规则迁移使用新拓扑和正常采集的归属解析逻辑。维度表无映射时沿用边车归属，查表失败时中止当前页并保留迁移游标。
+- **仲裁与死信**　保留本节点以实时业务行作为裁决结果，并在事务中核对行内容。接受远端和自定义合并遇到本地记录变化时要求复核。死信重试校验 HLC 偏差、配置版本和规则范围，仍超限的事件保留在待处理队列。
+- **采集**　Binlog 位点保存对应的有序列名，历史 DDL 按日志顺序更新列定义。优先使用事件列名，列顺序无法确认或行宽不符时保留位点并报错。水位轮询发现配置表缺少水位列时记录该表错误，同时继续处理健康表。
+- **工作台**　控制面返回与 `rows` 对齐的 `row_keys`，并将超过浏览器安全精度的整数编码为十进制字符串。写操作使用行所属的表及服务端主键，异步查询按请求代次提交。截断预览的完整行加载成功后才开放编辑。
+
+### 4.18 分阶段生产整改第一阶段
+
+- 采集返回产出数与排空状态，触发器与 Binlog 路径按原始批次判断进度。规则过滤和单条派生多事件都不影响排空判定。接收端确认前预算用完时，数据面推送返回 `503 LOCAL_CAPTURE_BACKLOG`，位点留待重试，链路继续同步已持久化事件。
+- `storage/clock_floor.go` 管理持久化版本上界。`storage/manual_conflict.go` 将事件领取与待仲裁记录纳入存储事务。发布门禁新增两库并发入队和时钟上界测试。
+- 一致性验收证据、恢复演练计划与容量测试标准见 [TS-DOC-15](15-staged-production-hardening.md)。
+
+### 4.19 Binlog 位点恢复与滚动交接
+
+- 启动时在同一 SQL 连接读取实例身份、`binlog_checkpoint`、文件范围与列顺序。MySQL 采用 `server_uuid`，MariaDB 优先采用 `server_uid`，旧版 MariaDB 使用 `hostname`、`port` 与 `server_id` 的组合。旧位点在原源升级时原地补齐 `source` 字段。偏移越界、位点损坏、源身份变化时停止启动并保留原记录。
+- `binlog_stream.go` 在注册每条订阅连接前校验实际源身份。同源重连从已经完整放入内存队列的事务边界继续，丢弃断线时未完成的解码状态。进程重启从已持久化的确认位点继续。旧流只关闭自身连接，避免向当前地址发送上一实例的线程 ID。
+- 幂等账本、行版本和归属查询，以及写入 Outbox 和推进位点，都在经过源身份校验的连接上执行。确认保存失败时保留未确认的缓冲行。存在历史位点时，订阅失败会保留位点并返回错误。
+- 同源日志文件可确认为当前系列中已清理的旧文件时，先记录持久化缺口，再保存新起点。恢复复核采集位点前同样检查持久化源身份。跨主库续流还需要验证 GTID 或其他事务连续性证明。[MySQL `server_uuid`](https://dev.mysql.com/doc/refman/8.4/en/replication-options.html#sysvar_server_uuid) · [MariaDB `server_uid`](https://mariadb.com/docs/server/server-management/variables-and-modes/server-system-variables#server_uid)
+- 热备在晋升后的新租约任期读取并回填 HLC 上界。升级备机期间，旧主仍可继续在原有行版本和 Outbox 中记录最新版本。
+
+### 4.20 在线快照与增量衔接
+
+- `server/online_snapshot.go` 管理源端读取会话。首读固定数据库视图并记录 `boundary`，含会话 ID、源与目标节点、源代际、配置版本与摘要及可见的最大 Outbox 序号。MySQL 和 PostgreSQL 使用可重复读，文件型 SQLite 使用独立连接读取 WAL。内存型 SQLite 共用适配器连接。
+- 同一会话以相同主键游标重试会读取相同的数据和归属。源端每节点同时允许两个读取会话，每个最长三分钟。配置变化、会话过期、停机或主备切换后须重新从第一页开始。每页最多 200 行，稀疏范围按扫描预算返回续传游标，宽页按字节预算缩小。
+- 快照只填充目标缺失行，保留已存在行和已应用的删除版本。已跟踪行保留源端行级及字段级 HLC，未跟踪行使用最低版本。即使后来中继的事件早于快照 HLC，事件仍按业务行版本正常仲裁。
+- 快照期间源端暂缓 Outbox 清理。快照边界的 Outbox 序号只用于核对。推送和拉取的确认位点仍由正常增量提交推进。整库初始化每张表拥有自己的读取视图。
+- 在线初始化需要相同的源和目标配置版本及摘要。会话推送通过 `POST /api/v1/sync/snapshot/session/apply` 校验目标、来源和生效配置。拉取通过 `GET /api/v1/sync/snapshot` 返回 `boundary.id`，后续携带 `snapshot_id` 与 `after_pk`，结束后通过同路径的 `DELETE` 释放资源。
+- 推送页遇到下级节点的 `CONFIG_STALE` 时，源端重新发送会话绑定的配置，最多尝试一次，再按原读取边界重试被拒绝的页。版本相同但摘要不同、配置更新到更高版本或源会话失效时停止执行。
+
+### 4.21 MySQL 直接写入的主键并发
+
+MySQL/MariaDB 直接 Upsert 先用普通查询判断主键是否可见，未命中时直接插入，避免多个新主键先锁同一索引间隙。已存在行会按主键加锁后更新。遇到唯一键冲突时再次核对同一个主键，保护其他主键上的行。复合主键压测每轮使用独立边车，以便重复验证确认位点和清理结果。[InnoDB 语句加锁规则](https://dev.mysql.com/doc/refman/8.4/en/innodb-locks-set.html)
+
+### 4.22 Binlog 采集就绪与同步拒绝
+
+- `cdc/binlog_readiness.go` 原子发布启动、续连、流正常、受阻和备机状态。恢复订阅时，核验已确认事务或处理首个事件后进入 `streaming`。断线、终止错误和列顺序无法确认时发布相应状态，探针可以在位点写入期间读取状态。
+- `server/readiness.go` 供数据面和控制台的 `/readyz` 共用。`db_ok` 反映数据库可连通性，`capture` 单独报告采集状态。原生 Binlog 运行时，探针抽查业务池和专用租约池是否连接到当前采集源。相同连接池只查一次，结果缓存一秒，并发请求共用一次检查。该探测补充采集事务内的源身份校验。
+- 数据面的增量拉取、推送和手动触发在采集不可用时返回 `503 CDC_UNAVAILABLE`，反向 WebSocket 拒绝确认未应用的批次。手动触发在登记请求 ID 前检查采集状态，预检失败的请求可在恢复后使用同一 ID 重试。对端的链路熔断器释放探测名额，保留原同步游标。签名的 `/api/v1/sync/health` 同时提供采集状态和原可达性字段。
+- 控制台的全树同步按节点返回 `errors`。存在未完成的节点时，报告 `status: "incomplete"`。远端返回采集不可用时，管理器保留链路的可达性判定，前端按未完成同步提示。
+
+### 4.23 Binlog 确认事务校验
+
+- `cdc/binlog_anchor.go` 用 SHA-256 校验原始事务事件及字节范围。采集器只随事务最后一条事件的确认写入 `binlog_checkpoint.anchor`，与文件、偏移、源身份、历史列序一同持久化。运行期间从最后一笔完整入队事务的位置重连，使用该事务的内存校验信息。
+- 启动和重连从记录的事务起点订阅。在同一订阅连接读取并校验确认区间后继续读取新事件，已验证的区间不会再次进入 Outbox。发现内容或区间变化时，采集报告 `BINLOG_HISTORY_CHANGED`，保留持久化位点。核验只回读对应事务，不需要从日志文件开头扫描。
+- MariaDB 使用 `go-mysql` 的 `FillZeroLogPos` 还原 MariaDB 11.4+ 可能省略的日志结束偏移，同时订阅 `ANNOTATE_ROWS_EVENT`，保持事务区间连续。摘要使用原始事件字节。生成同步事件键时沿用原始头字段和旧订阅规则，避免升级后部分已入队事务被重复入队。[MariaDB 日志位置选项](https://mariadb.com/docs/server/ha-and-performance/standard-replication/replication-and-binary-log-system-variables#binlog_legacy_event_pos)
+- 已有位点及新建的初始位点可缺少 `anchor`。后续完整事务确认时写入校验。已启用事务校验的流遇到不能构造校验的新边界时停采，避免静默丢掉校验。原文件已清理并按缺口登记流程启动时，从新起点重新建立校验。该机制依赖确认边界对应的日志内容，可用于同源续流。
+
+### 4.24 独立 Binlog 恢复水位
+
+- `cdc/binlog_recovery_watermark.go` 在源数据库备份范围之外使用单写者 SQLite 文件。文件绑定节点 ID、节点代际、源实例身份和元数据 schema，记录已确认的 `binlog_checkpoint` 版本及其原始载荷摘要。记录与 Outbox 的现存最大序号无关，合法清理不会降低水位。
+- Outbox 事务提交后，采集器在独立文件记录待确认项，随后在核验源身份的 MySQL 连接上按原版本与摘要更新检查点，最后提交独立水位并完成采集确认。SQLite 使用独占连接、回滚日志及 `synchronous=EXTRA`，禁止两个进程同时持有同一水位文件。[SQLite 日志与同步选项](https://www.sqlite.org/pragma.html)
+- 重启时核验数据库位置。源位点匹配已确认值时，清除未完成的待确认项并沿原位点重放。源位点匹配待确认项时，在同源 Binlog 校验后完成独立提交。源位点比已确认值旧、同版本内容不同或绑定不匹配时拒绝启动。运行中重连恢复就绪前也比较水位。
+- 单节点部署可选 `binlog_recovery_watermark_path`，新文件由显式命令创建。文件缺失、内容损坏或写入失败会阻断采集。租约主备需要所有候选进程共享独立的仲裁状态，当前本地文件用于单活进程。
+
+### 4.25 MySQL GTID 确认点
+
+- `cdc/binlog_gtid.go` 在原生 MySQL 订阅连接的 `gtid_mode=ON` 时，从已核验的持久化确认点或新文件开头的 `Previous_gtids` 事件取得基线。后续按事件顺序累加 GTID，跳过业务处理的事务也进入物理前缀。基线取自日志位置，连接握手期间的全局执行集合不用于采集确认。[MySQL GTID 生命周期](https://dev.mysql.com/doc/refman/8.4/en/replication-gtids-lifecycle.html)
+- 日志读取与落盘确认分离。处于入队缓冲区的事务保存一份不随读流推进变化的 GTID 快照。整笔事务最后一行完成持久化时，`mysql_gtid_set` 与文件、偏移、源身份和事务摘要一起保存到 `binlog_checkpoint`。启用独立恢复水位时，校验摘要会覆盖这一字段。
+- 旧位点可缺少 GTID 字段。采集器沿原文件位置读取，等到下一次正常轮转并核对文件头后建立基线。匿名事务、不能证实的事务边界或尺寸超限的 GTID 集合会使当前位置缺少该字段。二进制文件头和持久化 GTID 文本各限 8 KiB，继续使用现有文件位点。已记录的日志清理缺口及其后重新建立的物理前缀须结合对账判断。
+- 生产订阅从已绑定源实例的文件位点开始。替换库实验使用实际持久化集合验证所需历史。正式切换还需业务池与租约池协调隔离旧源，并验证替换库的日志内容、历史列顺序及独立水位迁移。
+
+### 4.26 MySQL GTID 行事件键
+
+- 单活 MySQL 已配置独立恢复水位并保存经事务摘要验证的 GTID 确认点后，可在启动时启用 `mysql_binlog_gtid_event_keys`。采集器记录当时源日志的末尾 `gtid_keys_after`，与原确认点一同持久化。末尾以前的事务继续使用原事件键，含此前部分已入队的事务。首次启用后，后续确认和重启均保留这一边界。
+- 边界后的完整事务按 GTID 的 SID、标签和序号识别。行序号在整个事务内递增，包含被过滤的行，更新的前后镜像合计占一个序号。文件名、物理偏移、压缩包和行事件分组可变化。引擎将事务行键、逻辑节点、持久 `node_epoch` 和衍生事件后缀生成固定长度的 `cap-gtid-…` 事件 ID。复用的 Applied 账本须包含已经处理的事件。
+- 采集连接必须维持 `gtid_mode=ON`。边界后的业务事务缺少完整 GTID 证据时报告 `BINLOG_GTID_KEY_UNVERIFIED` 并保留确认点。同源所需日志被清理时先记录缺口，再停在原位点。跨实例重放还要求复制保留原事务的 GTID、行内容及顺序，并核对边车账本和历史列定义。双库验收使用受控停写和实验夹具建立替换库的物理位点。生产启动仍拒绝已绑定的源 UUID 变化。
+
+### 4.27 MySQL 离线换源准备
+
+- `cdc/binlog_handoff.go` 以独占的独立水位为起点，核对节点代际、原检查点版本及摘要、原日志事务锚点。检查点须已到达 GTID 行事件键启用边界，且无待确认的水位写入。原库冻结后，在同一 SQLite 记录写入目标 UUID 和原库冻结的 GTID 集合。准备期间水位使用版本 2，普通启动与检查点写入均受阻。旧版本也会拒绝识别这一水位格式。
+- 每个实例分别从业务池和独立探测池核对 UUID。业务连接核对运行和持久设置中的 `super_read_only`、复制线程停止状态、通道重启策略及复制和日志过滤条件。持久化的 `read_only=OFF` 会阻断预检。复制线程可越过客户端只读限制，因此配置了通道的实例须以 `skip_replica_start` 启动。当前流程适用于 MySQL 8.4 异步复制。 [MySQL 只读限制](https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_read_only) · [复制启动选项](https://dev.mysql.com/doc/refman/8.4/en/replication-options-replica.html#sysvar_skip_replica_start)
+- 替换库须完整追平冻结集合，执行集合无额外事务，已清理集合只可包含已确认事务。边车中的节点代际和检查点须与原库水位一致。每次重试均复核原冻结集合，目标通过后再复核原库，然后持久化结果。准备验证与源绑定迁移是两个阶段。准备期间仍保留原绑定。
+- `--abort` 复核原库的围栏、事务锚点和冻结合集后解除本地启动阻断。两库的写入权限与检查点由原有状态决定。替换位点的验证和提交见下一节。
+
+### 4.28 MySQL 物理位点验证与接管提交
+
+- `--replacement-log` 从指定文件的 `Previous_gtids` 追踪实际提交，在文件内查找等于原确认集合的完整事务并建立替换库物理锚点。单纯从包含确认集合的文件头开始会缺少锚点，因此需要保留包含确认事务的文件。目标检查点保存原确认集合和历史列顺序，GTID 行事件键在新锚点后继续生效。
+- `cdc/binlog_handoff_log.go` 读取两个实例从确认位点到冻结末尾的连续日志，校验轮转、文件头 GTID、提交边界、列定义及有序的行变更。摘要涵盖事务标识、表定义和前后行镜像。它独立于 Binlog 文件名、偏移和表 ID。待处理区间若出现 DDL、缺失行镜像、未知事件或不同摘要，流程停在原位点。
+- 独立水位版本 3 保存替换库检查点和待采摘要，继续阻断普通启动。发出替换库写入前，先持久化该意图。数据库只接受旧检查点版本及摘要匹配的更新。专用会话通过 InnoDB 显式事务写入本地检查点，要求每次提交刷盘，会话用后弃用。提交后再次核验冻结合集和检查点，然后在同一条 SQLite 记录更新绑定和提交回执。 [MySQL 会话 Binlog 开关](https://dev.mysql.com/doc/refman/8.4/en/set-sql-log-bin.html)
+- 重试遇到旧检查点会继续写入，遇到已写入的精确新检查点会完成独立水位确认，其他状态均阻断。已经登记写入意图的接管继续使用 `--commit` 恢复。接管后引擎在初始化边车前校验实际业务池 UUID，保留旧主围栏。租约授权迁移见 4.30。
+
+### 4.29 MySQL 主备的实例身份与租约围栏
+
+- 同一元数据 schema 内的所有代理共享 `mysql_ha_source`。首次通过实例核验的租约事务将原 MySQL 实例身份写入这个持久标记。升级时若标记尚未建立，沿用已绑定的 Binlog 检查点。主备启动在初始化边车前读取身份，复制到另一 UUID 的标记或确认点会阻断启动。
+- 一次租约事务使用同一个连接核验实例身份、读取服务端时间并申请、续租或释放租约。申请、续租及写围栏统一使用数据库计算的 UTC 毫秒值，避免连接时区差异导致租约到期时间偏移。业务池和租约池使用同一元数据 schema。进程确认异源后撤销本地领导权，仍可按原规则在安全时间内处理无异源证据的暂时网络错误。 [MySQL 日期和时间函数](https://dev.mysql.com/doc/refman/8.4/en/date-and-time-functions.html#function_unix-timestamp)
+- 切换租约池时立即撤销本地授权，重新申请后才向新操作授予任期。操作上下文保存租约任期、连接池和源身份。MySQL 写入在变更前核验实际连接，事务提交时再检查租约行。DDL 单独核验锁定租约的连接和执行 DDL 的连接，已绑定的 Outbox 与同步位点读取也使用同源连接。采集就绪复核探测期间是否更换了租约池。
+- 双池恢复到已绑定源后可重新领取同一份租约，真正交接给其他持有者时递增任期。
+
+### 4.30 MySQL 跨实例租约授权接管
+
+- `--replacement-log` 在原有位点校验之外读取原库的租约源标记和该节点的租约，只接受原租约已释放或到期、替换库具有相同副本、边车专属于该节点的接管。源库和替换库均没有租约元数据时，沿用单活交接路径。已有租约行须先在原库登记源身份。
+- 独立水位版本 4 保存旧源、目标、租约任期、源标记的版本和摘要及目标检查点。替换库在一个 InnoDB 事务安装检查点、写入待发布授权，并清空复制来的持有者、抬高任期。代理读到待发布标记时，拒绝初始化边车或申请租约。
+- 独立水位记录发布意图后，替换库事务复查精确的检查点和已退役的租约，再发布授权。两个目标池须通过实例核验，原库仍保持持久停写。发布后的共享标记可用于恢复本地回执，即使目标代理已经领取更高任期并推进检查点。
+- 目标主备在已发布授权和实例匹配的租约下使用迁移后的 GTID 事件键。源标记约束逻辑节点、最低任期和接管检查点。确认写入通过任期围栏和检查点版本及原载荷摘要完成。两个运行池从本机启动配置取数据库地址，防止恢复的拓扑带回旧租约地址。后续同实例恢复覆盖接管当时的最低检查点，日常进度依赖共享 MySQL 边车。
+
+### 4.31 按邻居独立调度与追平配额
+
+- 后台先采集本地变更，再按轮转顺序为直连、容灾旁路、上级连接和恢复探测分配空闲名额。正在运行的邻居在本次调度中跳过，下一轮按新目标和拓扑判断。一个分支正在等待网络响应或处理积压时，其余空闲分支可以在后续节拍继续同步。
+- 后台与显式 `SyncOnce` 共用 `max_concurrency` 和同一邻居的排他名额。手动调用可取消名额等待，并等待已发出的常规同步完成。半开探测受同一容量限制，在取得名额后才消费探测机会。运行中降低并发上限时，已启动的任务按原流程收尾。
+- `batch_size` 和 `max_batches_per_cycle` 控制单轮规模，字节受限情况继续使用自适应拆包和连续确认。每个逻辑批次及推送分包前复查拓扑。租约围栏与停机排空覆盖实际执行的任务，已确认事件沿用原有持久位点协议。
+
+### 4.32 PostgreSQL 在线快照批量检查缺失主键
+
+- 快照写入先校验会话、配置和行版本。批写路径持有页内键条带锁，并跳过已有同步版本或墓碑的行。`SnapshotBatchAdapter` 为 PostgreSQL 提供整页仅插入写入，其他适配器沿用通用的带条件批写。
+- PostgreSQL 在同一事务内保留 `SHARE ROW EXCLUSIVE` 表锁。检查幂等回执后，按主键定义分块查询 `EXISTS`，每块最多 100 个候选键并限制参数数。主键比较沿用原生类型与复合键编码，查询重新描述参数类型以适配表结构变更。
+- 已存在的目标行跳过快照写入及对应边车记录。缺失行业务数据、行元数据和回执按原有批事务提交。任一写入分块失败时整页回滚，增量确认继续由正常复制驱动。
+
+### 4.33 PostgreSQL 快照按物理主键处理同表冲突
+
+- `storage/postgres_snapshot_insert.go` 在 PostgreSQL 12+ 的页事务内用 `ROW EXCLUSIVE` 固定表结构，同时允许其他事务写入该表。按系统目录确认目标为普通表、同步键完整匹配不可延迟的物理主键，并核验主键类型、排序规则和候选键编码。默认值、用户插入触发器、行级安全策略等超出快速路径条件的表，使用 4.32 的保护锁路径。
+- 将仍待插入的候选行按主键排序并分块执行 `ON CONFLICT ON CONSTRAINT … DO NOTHING RETURNING`。只为数据库实际返回的行写入边车和幂等回执。并发写入命中同一主键时按唯一约束仲裁，不同主键的业务写入可以继续。同页的业务数据、边车和回执仍在同一事务提交。
+- 候选键或表结构未通过核验、插入阶段遇到数据或约束错误时，先回滚该页事务，再用保护锁路径复查。锁保护覆盖无法按物理主键确认的配置。引擎仍按行元数据跳过已有同步版本与删除墓碑。
+
+### 4.34 归属批查、容量恢复与大表对账
+
+- `AuditSnapshot.ResolveOwners` 在同一个一致读事务内按块读取维表映射与边车归属。每块最多 100 个输入，重复键共享查找结果。标量子查询保留数据库对输入键的原生比较、排序规则和缺失值语义。行内容、归属及版本继续从同一视图读取。
+- SQLite 驱动返回的 `database or disk is full (13)` 按可重试的容量故障处理。接收方保留原拉取位点，失败批次回滚，事件留待容量恢复后重试。相关回归使用独立恢复文件与数据库页数上限复现写入失败。
+- 旧版差异桶接口的普通对账超限时按桶编号二分重试。新版节点间采用 4.36 的流式明细协议。混合版本回退至旧接口时沿用其响应限制。
+
+### 4.35 优先推送触发器采集的已提交事件
+
+- 常规 HTTP 推送通过 `NodeEngine.ReadPushBatch` 读取触发器采集已提交的 Outbox 批次，到达当前尾部时调用原采集和读取流程。快速读取前后校验配置版本。待激活配置存在或读取期间配置切换时，沿用原路径。
+- Outbox 扫描复用原有路由、提交顺序保护和游标重置逻辑，HTTP 确认成功后持久推进连续位点。远端拉取入口、Binlog 源校验及水位轮询沿用各自的采集流程。
+
+### 4.36 大表对账的流式明细与磁盘匹配
+
+- 二阶段通过签名的 `POST /api/v1/sync/audit/rows` 分帧传输。单帧使用解压后字节预算。每端在一个一致读视图内扫描原生主键分页，按作用域投影数据，并在同一遍扫描内计算所有桶的摘要。完成帧须通过节点身份、哈希版本、桶摘要数量和已选桶行数检查。缺失完成帧或读取中断时对账失败。
+- 发起节点将源端明细写入临时 SQLite 索引，按主键匹配目标流。匹配使用线上主键编码的字节顺序，兼容两端数据库的排序差异。正常完成或失败时释放读取事务并移除索引文件。每节点最多同时运行两个流式读取和两个比较任务，远端读流最长三分钟。原全量报告随实际差异规模增长，控制台分页路径见 4.37。
+- 二阶段一致读视图发现之前未选中的桶产生差异时，重新读取全部桶一次。暂停复制的显式规则仍支持只读对账。滚动升级遇到旧节点时回退旧接口。缺口重建仍依赖一致读取以及核销前后的实例、配置与确认位点围栏。
+
+### 4.37 高差异率报告的磁盘明细与服务端分页
+
+- 单表和整库对账的 `paged: true` 路径返回准确的 `difference_counts` 与分桶摘要。发现差异时，把双方行哈希与原始 JSON 写入独立的临时 SQLite 文件，完成校验和提交后发布 `detail_id`。整库的差异表共享文件，索引按表、差异类型和线上主键排序。重读全部桶前清除当前表的试读结果。中断、配置变更或空间耗尽时清理未发布文件。
+- 普通页最多 100 行，每行预览预算为 8 KiB。宽行按报告内行 ID 查询完整内容，保留 JSON 数字精度。浏览器只请求当前页并取消过时查询。后台差异巡检和缺口核销所用的摘要比较只统计差异。未传 `paged` 的对账接口保留全量响应，旧节点回退路径仍会加载旧桶响应。修复消费磁盘差异明细，见 4.38。
+- 控制面最多并发生成 2 份和读取 4 份报告明细。单份报告文件限 1 GiB，已发布文件最多保留 16 份且合计限 2 GiB，先回收最早生成的文件。文件保留 15 分钟，可主动释放，正常停机时清理。该额度独立于 4.36 的主键匹配索引。
+
+### 4.38 修复计划分批持久化与续跑
+
+- 新建任务从一致读对账的磁盘明细逐条取差异，执行原有归属、删除证据与 CAS 计划规则，按方向暂存页面。单页最多 100 条，常规编码预算 1 MiB。超过该预算的单条事件独占一页，并继续遵守传输层单事件限制。发起节点在边车 `_sync_config_store` 中用同一事务发布任务清单与所有计划页。任务发布前的中断不会留下可执行的半份计划。
+- 发起节点从持久检查点读取一页。执行前查询目标的事件回执和来源的当前摘要，沿用确定性事件 ID。目标提交后先持久化页结果，再补发所需的来源中继。中继成功后用一个边车事务把页载荷换成精简回执并推进检查点。提交回复丢失时通过目标事件账本识别已应用行。中继后检查点失败时按相同事件 ID 重试中继。配置版本与租约围栏继续生效。
+- 结果统计保留精确总数。完成后用对账摘要复核，存在剩余差异时按页匹配已应用回执和磁盘差异键，算出准确的已验证行数。逐行回执最多预览 100 条并受字节控制，完整剩余差异通过分页对账查看。整库继续按外键顺序分阶段修复，历史缺口继续在既有位点围栏下核销。
+- 老版本的内联计划首次续跑时整份读取一次，再与分页计划在同一事务内完成替换。新版分页清单保留阻断旧协调端误读的格式标记。已完成任务的逐页回执按 4.41 保留并归档。
+
+### 4.39 边车库容量保护和未确认积压
+
+- 告警与常规 GC 共用所有配置邻居的持久确认下界 `min(max(push, peer_pull_ack))`。离线和暂停的拓扑邻居仍参与计算。SQLite、MySQL、PostgreSQL 聚合下界之后实际保留的行数与最早入队时间，只读取聚合值。采样每 30 秒执行，容量与积压查询各限时 2 秒。Prometheus 抓取缓存结果，告警不依赖每小时 GC。
+- SQLite 读取主库路径、页数上限和可复用页，Windows 和 Unix 上通过文件系统接口读取所在卷的可用空间。共置 MySQL/PostgreSQL 可配置所见卷的挂载目录。边车写入遇到数据库满盘或配额错误时保留原位点，容量错误按可重试处理。后续成功的采集、应用或快照批次可清除此写入压力状态。HTTP 收发返回 `503 SIDECAR_CAPACITY`，发送侧在进程内记录已知受压邻居，直到该邻居持久确认已追到 Outbox 尾部。
+- 常规 GC 只回收已确认且过期的 Outbox。开启显式按天强清理时，本地探测失败、已知容量压力或已知邻居受压均暂停该分支。强清理事务开始和提交前复核状态，历史缺口和删除仍同事务提交。即便强清理中途暂停，应用回执与墓碑的清理时间仍受未确认事件保护。
+- 受压时延后新的表级修复执行和分批续跑，已有任务沿用原 `repair_id`。增量仍按原批量和检查点重试。阈值、指标及恢复顺序见 [运维手册](04-operations-manual.md)，故障演练见 [TS-DOC-15](15-staged-production-hardening.md)。
+
+### 4.40 旧备份恢复与 Outbox 续传缺口
+
+- 三种数据库的常规及强制 Outbox 清理在每个分块事务内更新 `_sync_config_store(outbox_pruned_through)`，同时删除选定的行。水位取实际删除的最高序号，并单调记录。空 Outbox、源进程重启及清理中断均可沿用持久证据。
+- 拉取请求低于同一邻居已经持久确认的拉取游标时，源端核对清理水位。升级前的清理没有该证据时，只有确认区间仍完整保留才继续。源端推送回执可以领先于健康目标的拉取游标，因此推送回执与拉取确认分别处理。
+- 无法重放时数据面返回 `409 OUTBOX_REPLAY_GAP`，恢复节点持久登记源节点、源代际、恢复游标和清理边界。同一证据的重试保持同一缺口和修订号。缺口打开时，受影响链路的拉取位点保持在恢复游标，接收方暂停应用来自该源的常规推送，原有对账重建与快照路径继续可用。
+- 重建逐表核对之后闭合缺口。续拉从已核对的边界请求，调用复核源代际并重查清理边界。基线核对绑定缺口修订号，结果区分当前状态恢复和历史完整性。在仅推送且没有持久拉取确认的链路上，旧备份还原需按运维手册先核对基线。
+
+### 4.41 修复配额、临时文件与回执归档
+
+- 发布事务先计入本任务清单、计划页及页回执的字节预算，再检查节点累计占额。整库各表和外键阶段的在存计划共享父任务额度。SQLite、MySQL 和 PostgreSQL 通过同一边车预算锁串行准入。超额回滚本次计划发布事务，在应用该计划的目标业务行之前返回。已入账的计划复用原检查点，配额下调后仍可续跑。升级前的计划按已有载荷计入节点累计额度。
+- 建计划和复核都在节点专用工作目录申请独立临时预算。差异库和匹配索引均受 SQLite 页数限制，落盘计划受剩余字节限制。同节点同目录的本地进程共享预算。系统文件锁保护执行中的工作目录，正常退出时回收，进程崩溃遗留目录在下次申请工作区或 GC 时回收。
+- 完成并通过复核的单表任务按数据库时间登记保留期限。整库分阶段任务的独立页在该阶段完成后登记。续跑中和仍需复核的表级任务保留计划与页回执。GC 每轮最多检查 16 个到期任务，在同一事务中删除页、释放原预留并保存终态摘要。原身份和摘要继续计入节点配额，整库还持久绑定父 ID 与原表集。到期后直接重试原表级 ID 返回 `410 REPAIR_RECEIPT_EXPIRED`，整库和缺口重建的内部恢复路径只读取归档摘要并按原流程复核。
+
+### 4.42 边车库账号登录认证、三角色权限体系与深色液态玻璃控制台
+
+- **边车存储与幂等迁移（`storage/auth_store.go`）**：SQLite、MySQL（兼容 5.6 767B 索引限制）与 PostgreSQL 统一新增 `_sync_users` 与 `_sync_sessions` 两张边车表（自动迁移版本：SQLite/PG Migration 3、MySQL Migration 4，`_sync_*` 前缀天然被业务表发现排除）。启动初始化控制面时在事务内执行 `EnsureDefaultAdmin`：仅当 `_sync_users` 为空时原子创建默认管理员（默认 `admin` / `Admin@123`，支持 YAML `console_admin_username` / `console_admin_password` 覆写），并设置 `must_change_password = 1`，已有用户数据时永不覆盖。密码采用 `golang.org/x/crypto/bcrypt` 加盐哈希（8~72 字节校验），会话令牌采用 32 字节安全随机数经 SHA-256 哈希后持久化至 `_sync_sessions`，支持反代同源与跨域直连部署以及主备共享边车会话。
+- **鉴权中间件与防爆破（`console/auth_api.go`）**：彻底移除静态密钥 `console_token` / `console_readonly_token` 登录（旧配置保留字段解析并打印废弃告警，避免升级崩溃），保留最小权限 `console_metrics_token` 仅放行 `GET/HEAD /metrics`。提供 `GET /api/v1/auth/status`、`POST /api/v1/auth/login`、`POST /api/v1/auth/logout` 与 `POST /api/v1/auth/change-password`；登录采用 dummy bcrypt 缓解用户名枚举计时侧信道，连续失败 5 次自动锁定 15 分钟；`must_change_password=true` 账号仅放行 `/api/v1/auth/*`（访问业务接口返回 `403` + `code: "MUST_CHANGE_PASSWORD"`），改密成功后吊销旧会话并轮转签发新令牌；操作审计日志 `withAuditLog` 记录真实操作用户名与角色。
+- **三角色 RBAC 与用户管理（`console/users_api.go`）**：
+  - `admin`（系统管理员）：集群全量运维 + 独占 `/api/v1/users*` 用户生命周期管理（新增、编辑角色/状态/显示名、重置密码、解除锁定、删除）；后端原子守卫禁止删除或降权/禁用自己及最后一个启用的管理员，禁用/改角色/重置密码/删号立即清空该用户全部活跃会话；
+  - `operator`（运维操作员）：可执行同步/规则/节点/工作台/冲突/对账/死信等集群操作，访问 `/api/v1/users*` 返回 `403`；
+  - `viewer`（只读审计员）：仅允许只读 `GET/HEAD` 与 `/metrics`，禁止全部写操作、`/api/v1/users*` 与对账明细 `/api/v1/reconcile/reports/*`。
+- **深色液态玻璃 UI（`frontend/src/styles/liquid-glass.css`）**：前端全站升级为 Dark Liquid Glass 视觉体系：双栏视差 `LoginPage`（含提交中变形光球遮罩）、首次强制改密 `ChangePasswordPage`、支持折叠与 `LiquidListIndicator` 平滑滑动指示器的毛玻璃侧边栏与底部账号卡、全站统一 `ThemeSelect` 液态玻璃下拉菜单、一体化玻璃表格行与胶囊模态框、`UsersPage` 用户权限管理页，以及其余 7 个核心页面与共享组件的深色对比度适配。
+
+### 4.43 发布期零丢失加固（优雅停机排空、空规则原始采集保护、丢列观测与短复查）
+
+- **独立进程优雅停机排空顺序（`cluster/manager.go`）**：`Manager.Close()` 改为先在锁内快照全部 `NodeAgent` 并释放锁，使用 `sync.WaitGroup` 并行调用 `agent.Stop()`（完整执行 5s HTTP/反向 WS/在途同步事务排空，且仅在本地写路径排空后才释放 `_sync_leader_lease` 租约），全部返回后再调用 `m.cancel()` 与关闭数据库连接，彻底修复此前先 `cancel` 父上下文导致停机排空与 HA 租约释放被瞬间打断的问题。
+- **`trigger_outbox` 空规则暂停保护与孤儿触发器观测（`engine/engine.go`、`engine/batch_engine.go`）**：当 `trigger_outbox` 节点当前无任何已配置规则（`len(ruleByTable) == 0 && len(wildcardRules) == 0`，典型如以 `rules: []` 启动尚未收到集团下发配置的节点）时，`captureLocalChanges` 暂停轮询和删除 `_sync_raw_capture` 并置位 `rawCapturePausedNoRules`，避免误吞停机/重连窗口内由触发器捕获的本地写入，待 `HotReloadConfig` 恢复规则后自动追平；当存在已配置规则时，区分“显式禁用规则（静默消费）”与“无匹配规则的孤儿触发器表（按表累计 `rawCaptureUnmatchedDiscarded` 并打印 30s 限频 WARN）”。
+- **`IGNORE_EXTRA_COLS` 丢列可观测性与 3 秒短周期复查（`storage/adapter.go`、`engine/engine.go`、`engine/batch_engine.go`）**：新增 `storage.FilterColumnsForTargetWithDropped` 返回稳定排序的被过滤列名，`filterTargetSchema` 累加 `schemaExtraColsDropped` 并打印 30s 限频 WARN；`cachedTableCols` 新增 `missingCheckedAt` 与 `defaultMissingColRecheckTTL = 3s`，当存在缺失列被丢弃时每 3 秒自动复查目标表结构（对无缺列的正常路径零额外开销），将目标滞后 `ADD COLUMN` 后的丢列恢复窗口从 30 秒压缩至 ≤3 秒。
+- **启动配置漂移告警、`--check-config` 发布摘要、Ferry `/readyz` 与双平面指标（`engine/engine.go`、`cmd/treesync/main.go`、`server/node_server.go`、`console/console_api.go`、`ferry.yaml`）**：`resolvePersistedConfig` 在同版本启动 YAML 与 DB `cluster_config` 摘要不一致或高版本 `rules: []` 覆盖持久化规则时输出明确 WARN；`treesync serve --check-config` 校验通过后打印节点/采集/配置版本/规则数与发布提示（`enable_leader_lease=false`、`IGNORE_EXTRA_COLS`、`rules=[]`）；`ferry.yaml` 将 `treesync-group` 与 `treesync-node` 探针升级为 `/readyz`；数据面与控制面 `/metrics` 及 `NodeRuntimeStats` 同步暴露 `treesync_schema_extra_cols_dropped_total`、`treesync_raw_capture_paused_no_rules` 与 `treesync_raw_capture_unmatched_discarded_total`。详细审计与生产发布 SOP 见 [TS-DOC-17](17-release-zero-loss-audit-and-hardening.md)。
 
 ## 5. 演进变更同步日志（维护规范）
 
@@ -367,3 +566,37 @@ sequenceDiagram
 | **控制台操作改进** | 2026-12-06 | `console`、`cluster`、`engine`、`frontend` | 规则场景与版本化发布预览、节点接入进度、共享存量初始化预检及异常上下文跳转。 |
 | **发布前配置校验** | 2026-12-06 | `cmd/treesync`、部署配置 | 集团后端由 Ferry 注入控制台管理员令牌。增加 `serve --check-config`，复用启动校验并在连接数据库前退出。 |
 | **容灾旁路提示修正** | 2026-12-07 | `frontend` | 按活跃旁路展示受影响链路和接管节点，区分节点不可达、暂停和主链路中断。 |
+| **拓扑大屏默认选中节点** | 2026-12-07 | `frontend` | 按部署地址或节点 ID 确定默认高亮，支持通过 `config.js` 的 `localNodeId` 指定节点。 |
+| **v1.4.5** | 2026-12-08 | `hlc`、`model`、`engine`、`transport`、`server`、`cluster`、`console`、`cmd`、`frontend` | **安全与可靠性 6 项专项加固（TS-DOC-14）**：① 全面移除控制面 URL `?token=` 鉴权并新增最小权限 `console_metrics_token`（仅允许 `GET/HEAD /metrics`），前端改为 Header 拉取弹窗查看/导出指标；② `ApplySnapshotPage`（批写与逐行双路径）落盘前校验 `SnapshotHLC` 未来漂移，超界返回 `400 SNAPSHOT_CLOCK_DRIFT` 零污染；③ 重构 `Manager.Overview()` 并行探活为切片槽位+单协程归并消除并发 map 写崩溃；④ 为 12 类数据面管理写端点增加短时间窗（默认 `±5m`，`admin_write_max_skew_sec`）与 `X-TreeSync-Request-ID` HMAC 绑定及有界幂等重放/409 冲突拦截（保留 `/push`、`/pull` `±24h` 离线容忍）；⑤ 节点新增/编辑/删除统一返回并持久化逐节点 `publish` 回执，节点页与规则页共享 `ConfigPublishBanner`；⑥ 引入结构化 `PolicyBlockedError` 与 `policy_restricted` 四态模型及观测视角字段，精准区分防火墙策略受限与真实宕机。 |
+| **v1.4.5（DOC-14 复核整改）** | 2026-12-08 | `transport`、`server`、`storage`、`cluster`、`console`、`frontend` | 统一管理写路由与验签方法。使用双签名支持分批升级，以共享边车事务占位保存幂等回执。分离主链路状态与旁路激活条件，拒绝跨角色重复令牌，并对齐二进制版本。 |
+| **v1.4.5（数据路径复审整改）** | 2026-12-08 | `cdc`、`engine`、`storage`、`console`、`frontend` | 保护快照目标行和实时仲裁结果，统一 `LOOKUP` 迁移归属与死信重试校验。Binlog 按历史列定义解码，水位缺列报错。工作台改用服务端主键并校验查询归属和完整行。 |
+| **TS-DOC-15 第一阶段** | 2026-12-08 | `engine`、`storage`、`hlc`、`server`、`transport`、`e2e` | 按采集进度保护确认位点，随事务持久化 HLC 上界，合并人工冲突入队、幂等领取及同源重复项裁决。 |
+| **TS-DOC-15 第二阶段首批** | 2026-12-08 | `cdc`、`engine`、`storage`、`e2e` | 持久位点无效或新起点落库失败时暂停 Binlog 采集。热备在晋升时读取并回填 HLC 上界，新增真库位点和多页一致读专项。 |
+| **TS-DOC-15 在线快照** | 2026-12-08 | `server`、`transport`、`engine`、`model`、`storage`、`reconcile`、`e2e` | 推送和拉取使用固定源端读取视图，保留行版本和现有增量位点，限制会话资源；下级配置滞后时先激活同版配置，再重试原页。 |
+| **TS-DOC-15 Binlog 源实例保护** | 2026-12-08 | `cdc`、`storage`、`engine`、`e2e` | 位点绑定源身份。同源重连保留已入队事务，异源或越界位点停止采集，采集事务、位点落库与恢复核验都核对实际连接。 |
+| **TS-DOC-15 MySQL 直接 Upsert 并发** | 2026-12-08 | `storage`、`e2e` | 新主键插入避免预先锁同一索引间隙。保留并发同主键更新及次级唯一约束检查。 |
+| **TS-DOC-15 Binlog 采集就绪** | 2026-12-08 | `cdc`、`engine`、`server`、`cluster`、`console`、`transport`、`frontend`、`e2e` | 就绪探针区分数据库连通性和采集状态。数据面返回可重试错误并保留确认位点，全树同步列出未完成节点。 |
+| **TS-DOC-15 Binlog 确认事务校验** | 2026-12-09 | `cdc`、`e2e` | 确认位点附带事务原始事件校验。启动和断线重连核验日志内容，拒绝同 UUID 下复用旧坐标的不同事务。 |
+| **TS-DOC-15 独立 Binlog 恢复水位** | 2026-12-09 | `cdc`、`storage`、`engine`、`server`、`cmd`、`e2e` | 可选 SQLite 水位独立于源备份，按待确认、源位点提交、已确认三步推进。识别完整旧备份回退，并在中断后按真实位点对齐状态。 |
+| **TS-DOC-15 MySQL GTID 确认点** | 2026-12-09 | `cdc`、`e2e` | 按物理事件边界收集 GTID。完整事务确认后同时保存位点、事务摘要及 GTID 前缀。使用真实确认点验证替换库续流和缺历史拒绝。 |
+| **TS-DOC-15 MySQL GTID 行事件键** | 2026-12-09 | `cdc`、`engine`、`server`、`e2e` | 持久化启用边界并保留存量事务事件键。验证不同物理日志位置的部分入队事务去重，以及停写后旧源写入拒绝。 |
+| **TS-DOC-15 MySQL 离线换源准备** | 2026-12-09 | `cmd/treesync`、`cdc`、`engine`、`e2e` | 持久化冻结水位及目标身份，阻止普通启动越过准备状态。复验双方连接池、GTID 和边车后可安全取消准备并回到原确认点。 |
+| **TS-DOC-15 MySQL 接管提交** | 2026-12-09 | `cmd/treesync`、`cdc`、`storage`、`engine`、`e2e` | 根据实际日志验证替换库的物理起点和待采行变更，记录有条件的位点迁移并支持中断恢复。 |
+| **TS-DOC-15 MySQL 主备源身份围栏** | 2026-12-09 | `storage`、`server`、`engine`、`e2e` | 将物理实例身份绑定到持久租约和操作上下文，拒绝误连库上的租约、读写和 DDL。 |
+| **TS-DOC-15 MySQL 跨实例租约授权接管** | 2026-12-10 | `cdc`、`storage`、`cmd/treesync`、`e2e` | 在目标事务中安装检查点并抬高租约任期。通过可重试的授权发布恢复目标主备与 GTID 续流。 |
+| **TS-DOC-15 按邻居独立调度** | 2026-12-10 | `server`、`e2e` | 后台按空闲邻居轮转调度，与显式同步共享并发与排他名额。通过断线追平压测对比每轮批次数。 |
+| **TS-DOC-15 PostgreSQL 快照批量检查** | 2026-12-10 | `engine`、`storage`、`e2e` | 将目标缺失主键检查合并为分块查询，保留外部写入隔离与整页原子提交。 |
+| **TS-DOC-15 PostgreSQL 快照同表并发** | 2026-12-10 | `storage`、`e2e` | 合格页面按物理主键插入并用实际返回行过滤边车回执，其他页面按原保护锁检查。 |
+| **TS-DOC-15 归属批查、容量恢复与大表对账** | 2026-12-10 | `storage`、`server`、`e2e` | 一致读归属分块，SQLite 容量故障保留位点，普通对账超限时按差异桶拆分重试。 |
+| **TS-DOC-15 已提交事件优先推送** | 2026-12-10 | `engine`、`server`、`e2e` | 触发器采集链路先推送已提交的 Outbox，再于尾部触发采集，保留配置和持久确认位点校验。 |
+| **TS-DOC-15 大表对账流式明细** | 2026-12-10 | `reconcile`、`transport`、`server`、`e2e` | 一致读流式传输，临时磁盘匹配主键，校验完成帧和行数，滚动升级保留旧接口。 |
+| **DDL 并发应用互斥与重复列幂等修复** | 2026-12-10 | `storage`、`engine` | `applyDDLEvent`、`ApplyRemoteTableSchemaDetailed` 与 `ApplyRemoteAddedColumns` 接入 `schemaDiscoverMu` 与后台表结构扫描串行互斥，消除双通道并发 `ADD_COLUMNS` 引发的 MySQL 1060 竞态及半途误发现广播；新增 `storage.IsDuplicateColumnError` / `IsTableAlreadyExistsError` 二次自省复核幂等放行，防止外部并发加列导致后续列中断漏加。 |
+| **DDL 增/改/删全链路加固（TS-DOC-16）** | 2026-12-10 | `model`、`storage`、`engine`、`server`、`docs` | ① **本地触发器全场景自愈**：`DiscoverAndSyncLocalSchema` 对任意列删改/主键变更均重建本地触发器并刷新 `knownSchemas`（消除 MySQL/SQLite `DROP COLUMN` 后 `Error 1054` 卡死），清理已删表缓存，并通过 O(1) `TriggerCoverageInspector` 自动重装 `DROP TABLE` 后重建或误删丢失的触发器；`NeedsLocalSchemaWatch()` 覆盖全部 `trigger_outbox` 节点；② **同构 MySQL 类型与索引保真**：新增 `SourceDriver`、`SourceAwareSchemaDDLAdapter` 与 `sanitizeMySQLNativeType` 无损保留 `MEDIUMTEXT`/`LONGTEXT`/`UNSIGNED`/`DATETIME(fsp)`/`ON UPDATE`/`ENUM`/`SET`/`BINARY`，补齐 `SUB_PART`/`INDEX_TYPE`/函数索引跳过/`TEXT/BLOB` 前缀防 `1170` 与生成列过滤防 `3105`；③ **安全无损扩宽 `MODIFY_COLUMNS`**：新增 `IsSafeColumnWidening` 与 `SchemaModifyAdapter`（MySQL/PG），支持严格无损扩宽幂等广播且接收端二次校验防乱序缩窄；④ **DLQ 去重与锁治理**：`RetryDLQ` 调用 `applyDDLEventNoQuarantine` 杜绝失败重试克隆重复死信，`DiscoverAndSyncLocalSchema` 改为解锁后触发 `fireOutboxHook`；沉淀 `docs/16-ddl-audit-and-hardening.md`。 |
+| **TS-DOC-15 大量差异报告分页** | 2026-12-11 | `server`、`cluster`、`console`、`frontend`、`e2e` | 流式写入报告差异，准确计数，按表、类型和主键分页，宽行按需读取，限制临时文件的生命周期和容量。 |
+| **Go 构建安全补丁** | 2026-12-11 | `backend`、`deploy`、`scripts` | 模块与镜像同步升级至 Go 1.27.5，更新 `golang.org/x/net` 至 v0.64.0，沿用候选镜像内二进制扫描。 |
+| **TS-DOC-15 修复计划分页与断点续跑** | 2026-12-11 | `server`、`storage`、`console`、`frontend`、`e2e` | 逐页构建与持久化修复计划，保存目标回执后执行中继，原子推进页检查点，复用旧计划事件 ID，限制修复结果内存。 |
+| **TS-DOC-15 边车容量与未确认积压** | 2026-12-11 | `engine`、`storage`、`server`、`transport`、`console`、`e2e` | 独立采样未确认 Outbox 和边车容量，容量故障保留持久确认点，暂停显式强清理和表级修复。 |
+| **TS-DOC-15 旧备份续传围栏** | 2026-12-11 | `engine`、`storage`、`server`、`transport`、`cluster`、`console`、`frontend`、`e2e` | Outbox 删除与清理边界原子提交，识别拉取游标回退后的不可重放区间，持久登记缺口并在核对基线后恢复续传。 |
+| **TS-DOC-15 修复配额与回执归档** | 2026-12-11 | `storage`、`server`、`console`、`e2e` | 事务内限制单任务和节点累计载荷，独立约束临时目录并回收孤儿，终态回执到期归档并保留原 ID 的幂等保护。 |
+| **正式账号登录、三角色 RBAC 与深色液态玻璃 UI** | 2026-12-14 | `storage`、`console`、`server`、`cmd`、`frontend`、`deploy`、`e2e`、`docs` | ① 三库边车新增 `_sync_users` 与 `_sync_sessions`（共 13 张 `_sync_*` 边车表）及自动迁移，默认原子初始化 `admin`/`Admin@123`（支持 YAML `console_admin_username`/`console_admin_password`/`console_session_ttl_hours` 配置）；② 全面移除静态密钥登录（`console_token`/`console_readonly_token` 废弃忽略），改用 bcrypt 密码哈希 + SHA-256 持久化会话令牌 + 首次登录/重置后强制改密 + 5 次失败锁 15 分钟防爆破，保留最小权限 `console_metrics_token` 仅限 `/metrics`；③ 落地 `admin`/`operator`/`viewer` 三角色 RBAC 与管理员独占 `/api/v1/users*` 全生命周期管理（含最后管理员/自保护与会话即时吊销）；④ 前端全站升级为 Dark Liquid Glass 深色液态玻璃风格，新增视差 `LoginPage`、强制改密 `ChangePasswordPage`、`UsersPage`、可折叠弹性胶囊侧边栏与全 7 页深色适配。 |
+| **更新发布零丢数审计与专项加固（TS-DOC-17）** | 2026-12-14 | `model`、`storage`、`engine`、`server`、`cluster`、`console`、`cmd`、`e2e`、`ferry.yaml`、`docs` | ① **修复独立进程停机排空短路（REL-01）**：`cluster.Manager.Close()` 改为先解锁并行调用 `agent.Stop()` 完成 5s HTTP/WS/在途事务排空与 HA 租约释放，再调用 `m.cancel()` 与关库；② **`trigger_outbox` 空规则保护与孤儿触发器观测（REL-02）**：零规则时暂停轮询删除 `_sync_raw_capture` 避免误吞启动窗口写入，有规则时区分显式禁用表与无规则孤儿表并计数告警；③ **`IGNORE_EXTRA_COLS` 丢列观测与 3s 短复查（REL-03）**：新增 `storage.FilterColumnsForTargetWithDropped`、30s 限频 WARN 与 `missingColRecheckTTL=3s`，将目标滞后加列后的恢复窗口由 30s 压至 ≤3s；④ **发布预检、探针与双平面指标（REL-04）**：`resolvePersistedConfig` 增加同版本摘要漂移与空规则覆盖 WARN，`serve --check-config` 打印发布风险摘要，`ferry.yaml` 健康探针全面升级为 `/readyz`，数据面与控制面 `/metrics` 暴露 `treesync_schema_extra_cols_dropped_total`、`treesync_raw_capture_paused_no_rules`、`treesync_raw_capture_unmatched_discarded_total`；新增真 MySQL 8.4/8.0/5.7 矩阵 E2E 用例（`backend/e2e/doc17_release_zero_loss_matrix_test.go`）并纳入 `scripts/run-db-matrix-e2e.ps1` 通过 7 容器 50/50 全量回归；沉淀 `docs/17-release-zero-loss-audit-and-hardening.md`。 |

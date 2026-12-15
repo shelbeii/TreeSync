@@ -106,6 +106,7 @@ cd backend; go test -count=1 ./...
 | [docs/04-operations-manual.md](./docs/04-operations-manual.md) | **精炼版快速使用与生产运维手册**（Markdown 速查版，含整库同步、边车 GC 与主备高可用） |
 | [docs/08-branch-node-onboarding-sop.md](./docs/08-branch-node-onboarding-sop.md) | **新分公司节点手动上线操作手册（SOP）**（分步建库授权、极简配置、热挂载、存量安全对齐与验收排错） |
 | [docs/07-implementation-guide.md](./docs/07-implementation-guide.md) | **项目实现原理与技术细节文档（Markdown 活文档）**（随变更同步更新） |
+| [docs/15-staged-production-hardening.md](./docs/15-staged-production-hardening.md) | 分阶段生产整改、复现证据、候选门禁结果和恢复验收标准 |
 | [docs/01-requirements-analysis.md](./docs/01-requirements-analysis.md) | 阶段一：立项与需求分析说明书（业务模型、约束矩阵、FR/NFR、风险与 WBS） |
 | [docs/02-architecture-design.md](./docs/02-architecture-design.md) | 阶段二：系统架构与详细设计报告（非对称穿透、树路由定理、HLC、冲突算法、库表与 API 规范） |
 | [docs/03-test-plan-and-report.md](./docs/03-test-plan-and-report.md) | 阶段五/六：基础测试计划与浏览器端到端验收记录 |

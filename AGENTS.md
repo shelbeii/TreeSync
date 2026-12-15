@@ -5,6 +5,6 @@
 1. **同步更新实现文档**：
    - 更新 `docs/07-implementation-guide.md` 中受影响的章节（技术栈、模块索引、核心实现原理与细节），并在文末《演进变更同步日志》追加一条变更记录；
    - 同步更新网页版实现文档 `docs/website/implementation.html`，并拷贝至 `frontend/public/docs/implementation.html`。
-2. **同步更新使用文档（当涉及面向用户的配置、命令、API 或部署变更时）**：
-   - 保持精炼、避免冗余，同步更新 `docs/website/index.html` 与 `docs/04-operations-manual.md`；
-   - 同步拷贝 `docs/website/index.html` 至 `frontend/public/docs/index.html`，保证前端静态构建产物内的 `/docs/` 文档站一致。
+2. **同步更新使用与上线文档（当涉及面向用户的配置、命令、API、SQL 权限或部署变更时）**：
+   - 保持精炼、避免冗余，同步更新 `docs/website/index.html`、`docs/04-operations-manual.md`、`docs/website/onboarding.html` 与 `docs/08-branch-node-onboarding-sop.md`；
+   - 同步拷贝 `docs/website/index.html`、`docs/website/onboarding.html` 至 `frontend/public/docs/`，并保持 `deploy/sql/init-sidecar-{mysql,postgres}.sql` 与 `frontend/public/sql/` 一致，保证前端静态构建产物内的 `/docs/` 与 `/sql/` 产物完全一致。
