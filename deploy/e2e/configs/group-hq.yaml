@@ -1,7 +1,6 @@
 node_id: "group-hq"
 listen_addr: "172.29.0.10:18080"
 console_addr: "0.0.0.0:8080"
-console_token: "local-e2e-console-token"
 cluster_secret: "treesync-e2e-hmac-secret-2026"
 enforce_firewall: true
 sync_interval_ms: 500

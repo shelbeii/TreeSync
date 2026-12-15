@@ -67,7 +67,6 @@ services:
     volumes:
       - ./config/group-hq.yaml:/etc/treesync/node.yaml:ro
     environment:
-      TREESYNC_CONSOLE_TOKEN: ${TREESYNC_CONSOLE_TOKEN:?set TREESYNC_CONSOLE_TOKEN}
       TREESYNC_CLUSTER_SECRET: ${TREESYNC_CLUSTER_SECRET:?set TREESYNC_CLUSTER_SECRET}
     command: ["serve", "--config", "/etc/treesync/node.yaml"]
     ports:

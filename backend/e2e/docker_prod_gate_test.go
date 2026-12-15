@@ -207,7 +207,7 @@ func TestE2E15_RealDocker_CascadeCrash_ConfigPersistence_And_BinlogCrashResumpti
 			} `json:"rules"`
 		}
 		req, _ := http.NewRequest(http.MethodGet, consoleBaseURL+"/api/v1/rules", nil)
-		req.Header.Set("Authorization", "Bearer "+e2eConsoleToken)
+		req.Header.Set("Authorization", "Bearer "+getE2ESessionToken(t, nil, consoleBaseURL))
 		resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
 		if err != nil {
 			return false
@@ -416,10 +416,11 @@ func TestE2E16_RealDocker_DualContainerActiveStandbyHA(t *testing.T) {
 	}
 
 	// 2b. Verify standby container's Control Plane REJECTS mutating POST /api/v1/gc/run with HTTP 503 (standby:true)
-	//     while allowing read-only GET /api/v1/cluster/runtime with HTTP 200!
+	//     while allowing read-only GET /api/v1/cluster/runtime with HTTP 200 (reusing a session created on the leader via shared sidecar DB)!
+	haSessionToken := getE2ESessionToken(t, nil, nodes[leaderIdx].consoleURL)
 	gcReq, _ := http.NewRequest(http.MethodPost, nodes[standbyIdx].consoleURL+"/api/v1/gc/run", bytes.NewReader([]byte(`{}`)))
 	gcReq.Header.Set("Content-Type", "application/json")
-	gcReq.Header.Set("Authorization", "Bearer "+e2eConsoleToken)
+	gcReq.Header.Set("Authorization", "Bearer "+haSessionToken)
 	gcResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(gcReq)
 	if err != nil {
 		t.Fatalf("POST /api/v1/gc/run to standby console failed: %v", err)
@@ -430,7 +431,7 @@ func TestE2E16_RealDocker_DualContainerActiveStandbyHA(t *testing.T) {
 		t.Fatalf("HA CONTROL PLANE FENCING FAILURE: standby %s returned HTTP %d body=%s (want 503 with standby:true)", nodes[standbyIdx].container, gcResp.StatusCode, string(gcBody))
 	}
 	rtReq, _ := http.NewRequest(http.MethodGet, nodes[standbyIdx].consoleURL+"/api/v1/cluster/runtime", nil)
-	rtReq.Header.Set("Authorization", "Bearer "+e2eConsoleToken)
+	rtReq.Header.Set("Authorization", "Bearer "+haSessionToken)
 	rtResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(rtReq)
 	if err != nil {
 		t.Fatalf("GET /api/v1/cluster/runtime on standby failed: %v", err)
@@ -516,8 +517,7 @@ func TestE2E17_RealDocker_MTLS_WSS_TokenRBAC_And_DemoGate(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(chdDir, "node.key"), keyPEM, 0600)
 
 	const (
-		adminToken    = "e2e-admin-secret-token-2026"
-		readOnlyToken = "e2e-readonly-token-2026"
+		metricsToken  = "e2e-metrics-secret-token-2026"
 		allowedOrigin = "https://console.example.com"
 	)
 
@@ -560,8 +560,7 @@ rules:
 listen_addr: "0.0.0.0:18080"
 console_addr: "0.0.0.0:8080"
 cluster_secret: "treesync-mtls-e2e-secret"
-console_token: %q
-console_readonly_token: %q
+console_metrics_token: %q
 cors_allowed_origins: [%q]
 enable_demo_endpoints: false
 enforce_firewall: true
@@ -572,7 +571,7 @@ tls:
   key_file: "/etc/treesync/node.key"
   ca_file: "/etc/treesync/ca.crt"
   client_auth: true
-`+secNodesAndRules, adminToken, readOnlyToken, allowedOrigin,
+`+secNodesAndRules, metricsToken, allowedOrigin,
 		"treesync:treesync123@tcp(172.29.0.20:3306)/treesync_sec_group?parseTime=true&charset=utf8mb4", "")
 
 	chdYAML := fmt.Sprintf(`node_id: "sec-child"
@@ -684,12 +683,57 @@ tls:
 		t.Fatalf("expected 401 Unauthorized without token, got HTTP %d", code)
 	}
 
-	// 7. Read-Only Token RBAC: GET -> 200 OK; POST -> 403 Forbidden!
+	// 7. Sidecar Account Login (default admin -> forced change-password -> admin session + viewer account RBAC)
+	adminToken := getE2ESessionToken(t, mtlsClient, secConsole)
+	// Create a viewer user via admin API
+	if code, _, raw := doReq(mtlsClient, http.MethodPost, secConsole+"/api/v1/users", adminToken, "", map[string]any{
+		"username":     "e2e_viewer",
+		"display_name": "E2E 只读审计员",
+		"password":     "Viewer@123!",
+		"role":         "viewer",
+	}); code != 201 {
+		t.Fatalf("create viewer user failed (HTTP %d): %s", code, string(raw))
+	}
+	code, _, viewerLoginRaw := doReq(mtlsClient, http.MethodPost, secConsole+"/api/v1/auth/login", "", "", map[string]string{
+		"username": "e2e_viewer",
+		"password": "Viewer@123!",
+	})
+	if code != 200 {
+		t.Fatalf("viewer login failed (HTTP %d): %s", code, string(viewerLoginRaw))
+	}
+	var viewerLogin struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(viewerLoginRaw, &viewerLogin)
+	code, _, viewerChRaw := doReq(mtlsClient, http.MethodPost, secConsole+"/api/v1/auth/change-password", viewerLogin.Token, "", map[string]string{
+		"current_password": "Viewer@123!",
+		"new_password":     "Viewer#2026!",
+	})
+	if code != 200 {
+		t.Fatalf("viewer change-password failed (HTTP %d): %s", code, string(viewerChRaw))
+	}
+	var viewerCh struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(viewerChRaw, &viewerCh)
+	readOnlyToken := viewerCh.Token
+
+	// Viewer RBAC: GET /overview -> 200; POST /gc/run -> 403; GET /users -> 403!
 	if code, _, _ := doReq(mtlsClient, http.MethodGet, secConsole+"/api/v1/cluster/overview", readOnlyToken, "", nil); code != 200 {
-		t.Fatalf("expected 200 for readonly GET /overview, got HTTP %d", code)
+		t.Fatalf("expected 200 for viewer GET /overview, got HTTP %d", code)
 	}
 	if code, _, _ := doReq(mtlsClient, http.MethodPost, secConsole+"/api/v1/gc/run", readOnlyToken, "", map[string]any{}); code != 403 {
-		t.Fatalf("expected 403 Forbidden for readonly POST /gc/run, got HTTP %d", code)
+		t.Fatalf("expected 403 Forbidden for viewer POST /gc/run, got HTTP %d", code)
+	}
+	if code, _, _ := doReq(mtlsClient, http.MethodGet, secConsole+"/api/v1/users", readOnlyToken, "", nil); code != 403 {
+		t.Fatalf("expected 403 Forbidden for viewer GET /users, got HTTP %d", code)
+	}
+	// Dedicated metrics token: GET /metrics -> 200; GET /api/v1/cluster/overview -> 403!
+	if code, _, _ := doReq(mtlsClient, http.MethodGet, secConsole+"/metrics", metricsToken, "", nil); code != 200 {
+		t.Fatalf("expected 200 for metrics token GET /metrics, got HTTP %d", code)
+	}
+	if code, _, _ := doReq(mtlsClient, http.MethodGet, secConsole+"/api/v1/cluster/overview", metricsToken, "", nil); code != 403 {
+		t.Fatalf("expected 403 Forbidden for metrics token on /api/v1/*, got HTTP %d", code)
 	}
 
 	// 8. Admin Token + CORS Allowlist + Production Demo-Endpoint Gate (enable_demo_endpoints: false -> 403!)
@@ -782,7 +826,6 @@ func TestE2E18_RealDocker_LegacySidecarAutoMigration(t *testing.T) {
 	migYAML := `node_id: "mig-node"
 listen_addr: "0.0.0.0:18080"
 console_addr: "0.0.0.0:8080"
-console_readonly_token: "local-readiness-e2e-token"
 cluster_secret: "treesync-mig-e2e-secret"
 enforce_firewall: false
 sync_interval_ms: 1000
@@ -822,9 +865,13 @@ rules: []
 	if err := migDB.QueryRow(`SELECT COUNT(*) FROM _sync_leader_lease`).Scan(&leaseCnt); err != nil || leaseCnt < 1 {
 		t.Fatalf("expected auto-created _sync_leader_lease with active lease row, got cnt=%d err=%v", leaseCnt, err)
 	}
-	if err := migDB.QueryRow(`SELECT COUNT(*) FROM _sync_schema_migrations WHERE version IN (1, 2, 3)`).Scan(&migCnt); err != nil || migCnt != 3 {
-		t.Fatalf("expected migrations 1, 2, and 3 recorded in _sync_schema_migrations, got cnt=%d err=%v", migCnt, err)
+	if err := migDB.QueryRow(`SELECT COUNT(*) FROM _sync_schema_migrations WHERE version IN (1, 2, 3, 4)`).Scan(&migCnt); err != nil || migCnt != 4 {
+		t.Fatalf("expected migrations 1, 2, 3, and 4 recorded in _sync_schema_migrations, got cnt=%d err=%v", migCnt, err)
 	}
+	waitUntil(t, 8*time.Second, "auto-migrated _sync_users seeded with default admin after leader election", func() bool {
+		var userCnt int
+		return migDB.QueryRow(`SELECT COUNT(*) FROM _sync_users`).Scan(&userCnt) == nil && userCnt >= 1
+	})
 	var delFlag, actFlag int
 	if err := migDB.QueryRow(`SELECT is_deleted FROM _sync_row_meta WHERE pk_value = 'LEGACY-DEL-1'`).Scan(&delFlag); err != nil || delFlag != 1 {
 		t.Fatalf("expected LEGACY-DEL-1 backfilled to is_deleted=1, got flag=%d err=%v", delFlag, err)
@@ -903,9 +950,10 @@ func TestE2E19_RealDocker_ProductionDockerfileNonRootAndHealthcheck(t *testing.T
 			return err == nil && strings.TrimSpace(st) == "healthy"
 		})
 
-		// 3. Verify /healthz, /readyz, and /api/v1/cluster/overview all respond HTTP 200
+		// 3. Verify public /healthz & /readyz respond HTTP 200, unauthenticated /api/v1/cluster/overview returns 401,
+		//    and authenticated admin session (via default admin login + first-login password change) returns HTTP 200!
 		base := fmt.Sprintf("http://127.0.0.1:%d", hostPort)
-		for _, ep := range []string{"/healthz", "/readyz", "/api/v1/cluster/overview"} {
+		for _, ep := range []string{"/healthz", "/readyz"} {
 			resp, err := http.Get(base + ep)
 			if err != nil {
 				t.Fatalf("prod %s GET %s failed: %v", name, ep, err)
@@ -914,6 +962,28 @@ func TestE2E19_RealDocker_ProductionDockerfileNonRootAndHealthcheck(t *testing.T
 			if resp.StatusCode != 200 {
 				t.Fatalf("prod %s GET %s returned HTTP %d", name, ep, resp.StatusCode)
 			}
+		}
+		if resp, err := http.Get(base + "/api/v1/cluster/overview"); err != nil {
+			t.Fatalf("prod %s unauthenticated GET /api/v1/cluster/overview failed: %v", name, err)
+		} else {
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("prod %s expected 401 Unauthorized without session token, got HTTP %d", name, resp.StatusCode)
+			}
+		}
+		prodToken := getE2ESessionToken(t, nil, base)
+		ovReq, err := http.NewRequest(http.MethodGet, base+"/api/v1/cluster/overview", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ovReq.Header.Set("Authorization", "Bearer "+prodToken)
+		ovResp, err := (&http.Client{Timeout: 10 * time.Second}).Do(ovReq)
+		if err != nil {
+			t.Fatalf("prod %s authenticated GET /api/v1/cluster/overview failed: %v", name, err)
+		}
+		_ = ovResp.Body.Close()
+		if ovResp.StatusCode != http.StatusOK {
+			t.Fatalf("prod %s authenticated GET /api/v1/cluster/overview returned HTTP %d", name, ovResp.StatusCode)
 		}
 	}
 

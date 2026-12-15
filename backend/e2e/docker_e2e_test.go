@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,7 +85,105 @@ func mustExec(t *testing.T, db *sql.DB, query string, args ...any) {
 	}
 }
 
-const e2eConsoleToken = "local-e2e-console-token"
+const (
+	e2eDefaultAdminUser    = "admin"
+	e2eDefaultAdminInitPwd = "Admin@123"
+	e2eAdminRotatedPwd     = "Admin#E2E2026!"
+)
+
+var (
+	e2eTokenMu    sync.Mutex
+	e2eTokenCache = map[string]string{}
+)
+
+// getE2ESessionToken logs into a Control Plane using the sidecar admin account,
+// completes the mandatory first-login password change if required, and caches
+// the resulting Bearer session token per baseURL.
+func getE2ESessionToken(t *testing.T, cli *http.Client, baseURL string) string {
+	t.Helper()
+	e2eTokenMu.Lock()
+	if tok := e2eTokenCache[baseURL]; tok != "" {
+		e2eTokenMu.Unlock()
+		return tok
+	}
+	e2eTokenMu.Unlock()
+
+	if cli == nil {
+		cli = &http.Client{Timeout: 10 * time.Second}
+	}
+	tryLogin := func(password string) (int, string, bool, []byte) {
+		body, _ := json.Marshal(map[string]string{
+			"username": e2eDefaultAdminUser,
+			"password": password,
+		})
+		req, err := http.NewRequest(http.MethodPost, baseURL+"/api/v1/auth/login", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s/api/v1/auth/login failed: %v", baseURL, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			return resp.StatusCode, "", false, raw
+		}
+		var out struct {
+			Token string `json:"token"`
+			User  struct {
+				MustChangePassword bool `json:"must_change_password"`
+			} `json:"user"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode login response: %v (%s)", err, string(raw))
+		}
+		return resp.StatusCode, out.Token, out.User.MustChangePassword, raw
+	}
+
+	code, tok, mustChange, raw := tryLogin(e2eAdminRotatedPwd)
+	currentPwd := e2eAdminRotatedPwd
+	if code != http.StatusOK {
+		code, tok, mustChange, raw = tryLogin(e2eDefaultAdminInitPwd)
+		currentPwd = e2eDefaultAdminInitPwd
+	}
+	if code != http.StatusOK || tok == "" {
+		t.Fatalf("E2E admin login to %s failed (HTTP %d): %s", baseURL, code, string(raw))
+	}
+	if mustChange {
+		body, _ := json.Marshal(map[string]string{
+			"current_password": currentPwd,
+			"new_password":     e2eAdminRotatedPwd,
+		})
+		req, err := http.NewRequest(http.MethodPost, baseURL+"/api/v1/auth/change-password", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s/api/v1/auth/change-password failed: %v", baseURL, err)
+		}
+		defer resp.Body.Close()
+		chRaw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("E2E admin change-password failed (HTTP %d): %s", resp.StatusCode, string(chRaw))
+		}
+		var chOut struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(chRaw, &chOut); err == nil && chOut.Token != "" {
+			tok = chOut.Token
+		}
+	}
+
+	e2eTokenMu.Lock()
+	e2eTokenCache[baseURL] = tok
+	e2eTokenMu.Unlock()
+	return tok
+}
 
 func apiJSON(t *testing.T, method, path string, body any, out any) int {
 	t.Helper()
@@ -113,7 +212,7 @@ func apiRaw(t *testing.T, baseURL, method, path string, headers map[string]strin
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if baseURL == consoleBaseURL {
-		req.Header.Set("Authorization", "Bearer "+e2eConsoleToken)
+		req.Header.Set("Authorization", "Bearer "+getE2ESessionToken(t, nil, consoleBaseURL))
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -234,11 +333,17 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 
 func queryCol(db *sql.DB, query string, args ...any) (string, bool) {
 	var v sql.NullString
-	err := db.QueryRow(query, args...).Scan(&v)
-	if err != nil {
-		return "", false
+	for attempt := 0; attempt < 3; attempt++ {
+		err := db.QueryRow(query, args...).Scan(&v)
+		if err == nil {
+			return v.String, true
+		}
+		if err == sql.ErrNoRows {
+			return "", false
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	return v.String, true
+	return "", false
 }
 
 func runDocker(t *testing.T, args ...string) (string, error) {
@@ -1378,7 +1483,9 @@ func TestE2E13_RealMySQL_DynamicFourthLevelNodeContainer(t *testing.T) {
 		"source_node_id": "group-hq",
 		"target_node_id": "sub-station-e1a",
 	}, nil); code != 200 {
-		t.Fatalf("L3 snapshot bootstrap returned HTTP %d", code)
+		var activation json.RawMessage
+		apiJSON(t, http.MethodGet, "/api/v1/topology/config/publish-status", nil, &activation)
+		t.Fatalf("L3 snapshot bootstrap returned HTTP %d; config activation: %s", code, activation)
 	}
 	if _, ok := queryCol(dbL3, "SELECT dict_value FROM sys_dict WHERE dict_key = ?", "E2E_GLOBAL_KEY"); !ok {
 		t.Fatal("L3 MySQL DB did not receive sys_dict via snapshot bootstrap")

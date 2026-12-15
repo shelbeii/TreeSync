@@ -49,7 +49,27 @@ $required = @(
     "TestMatrix_Doc11TypeSafeCoercionAndCrossDBDecimalNarrowing",
     "TestMatrix_Doc11LegacyMySQLPreservesTriggerAndTimestamp",
     "TestMatrix_Doc13TimestampTriggerCrossSession",
-    "TestMatrix_Doc13LeaseTermFencesWrites"
+    "TestMatrix_Doc13LeaseTermFencesWrites",
+    "TestMatrix_Doc15DurableClockAndConflictLedger",
+    "TestMatrix_Doc15OnlineSnapshotReadView",
+    "TestMatrix_Doc15PostgresSnapshotBatchAbsence",
+    "TestMatrix_Doc15PostgresSnapshotPrimaryKeyConcurrency",
+    "TestMatrix_Doc15ControlledCaptureSwitch",
+    "TestMatrix_Doc15BinlogReadinessAndRecovery",
+    "TestMatrix_Doc15BinlogRecoveryWatermark",
+    "TestMatrix_Doc15MySQLGTIDCheckpoint",
+    "TestMatrix_Doc15GTIDEventKeysAcrossSources",
+    "TestMatrix_Doc15OfflineBinlogHandoff",
+    "TestMatrix_Doc15MySQLHALeaseSourceFence",
+    "TestMatrix_Doc15MySQLHALeaseHandoff",
+    "TestMatrix_Doc16_DDL_MySQL84_To_MySQL80_FullHomogeneousCreateAndAddFidelity",
+    "TestMatrix_Doc16_DDL_MySQL84_To_MySQL56_LegacyCompatAndIndex1170Guard",
+    "TestMatrix_Doc16_DDL_SafeWideningModifyColumns_MySQL84_MySQL80_PG17",
+    "TestMatrix_Doc16_DDL_DestructiveLocalHeal_DropCol_RenameCol_DropRecreate_Truncate_MySQL84",
+    "TestMatrix_Doc16_DDL_RetryDLQNoDuplicate_And_MariaDB114_AtomicTriggerRebuild",
+    "TestMatrix_Doc16_DDL_MySQL84_NativeBinlogMode_AlterAddModifyDrop",
+    "TestMatrix_Doc17_ReleaseZeroLoss_RollingRestartAndGuards_MySQL84_MySQL80_MySQL57",
+    "TestMatrix_Doc17_MySQL84_HALeaseGracefulReleaseOnManagerClose"
 )
 Assert-TestContainersAvailable "ts-matrix-"
 $previous = @{}
@@ -67,8 +87,8 @@ try {
         Invoke-RequiredGoTests -LogFile (Join-Path $LogDir "db-matrix.jsonl") -RequiredTests $required -TestArguments @(
             "-tags=dbmatrix", "-count=1", "-timeout", "15m", "./e2e", "-run", "^TestMatrix_"
         )
-        Invoke-RequiredGoTests -LogFile (Join-Path $LogDir "binlog-purge.jsonl") -RequiredTests @("TestDoc10BinlogPurgeRequiresDurableGap") -TestArguments @(
-            "-tags=dbmatrix", "-count=1", "-timeout", "2m", "./internal/cdc", "-run", "^TestDoc10BinlogPurge"
+        Invoke-RequiredGoTests -LogFile (Join-Path $LogDir "binlog-purge.jsonl") -RequiredTests @("TestDoc10BinlogPurgeRequiresDurableGap", "TestDoc15BinlogCheckpointRequiresDurablePosition", "TestDoc15BinlogRejectsUnexpectedSource", "TestDoc15BinlogRejectsReusedCoordinates", "TestDoc15MariaDBBinlogTransactionAnchor") -TestArguments @(
+            "-tags=dbmatrix", "-count=1", "-timeout", "3m", "./internal/cdc", "-run", "^TestDoc(10BinlogPurge|15BinlogCheckpoint|15BinlogRejectsUnexpectedSource|15BinlogRejectsReusedCoordinates|15MariaDBBinlogTransactionAnchor)"
         )
     } finally {
         Pop-Location

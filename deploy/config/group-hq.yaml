@@ -2,7 +2,11 @@
 node_id: "group-hq"
 listen_addr: ":18080"
 console_addr: ":8080"
-console_token: "${TREESYNC_CONSOLE_TOKEN}"
+# 控制面已切换为边车库账号密码登录（默认管理员 admin / Admin@123，首次登录强制修改密码）
+# console_admin_username: "${TREESYNC_ADMIN_USERNAME:-admin}"
+# console_admin_password: "${TREESYNC_ADMIN_PASSWORD:-}"
+# console_session_ttl_hours: 24
+# console_metrics_token: "${TREESYNC_METRICS_TOKEN:-}" # 可选：Prometheus 采集 /metrics 专用令牌
 cluster_secret: "${TREESYNC_CLUSTER_SECRET}"
 enforce_firewall: true
 sync_interval_ms: 1500

@@ -169,6 +169,24 @@ func TestMatrix_Doc11MySQLSecondaryUniquePKBoundWrite(t *testing.T) {
 			assertRow(303, false, "", "")
 			assertRow(304, false, "", "")
 
+			// Concurrent creation of the same PK still succeeds through the PK-bound path.
+			const writers = 6
+			start := make(chan struct{})
+			results := make(chan error, writers)
+			for range writers {
+				go func() {
+					<-start
+					results <- db.DirectUpsertRow(ctx, table, "id", map[string]any{"id": 401, "code": "C04", "name": "Shared PK"})
+				}()
+			}
+			close(start)
+			for range writers {
+				if err := <-results; err != nil {
+					t.Errorf("concurrent upsert of the same PK failed: %v", err)
+				}
+			}
+			assertRow(401, true, "C04", "Shared PK")
+
 			// 5. Updating id=101 itself MUST succeed normally!
 			updEvt := model.SyncEvent{
 				EventID:       "evt-update-101",

@@ -1,9 +1,9 @@
 -- =============================================================================
 -- TreeSync 一键初始化脚本（MySQL 5.7+ / 8.0 / 8.4 / 9.x / MariaDB 10.2+）
--- 用途：单次执行即可完成【建独立边车库 + 建 11 张 _sync_* 表与 32 槽位 + 建同步账号 + 授权】
+-- 用途：单次执行即可完成【建独立边车库 + 建 13 张 _sync_* 表与 32 槽位 + 建同步账号 + 授权】
 -- 使用前请替换下方两处占位符：
 --   1. 将 `your_biz_db` 替换为实际业务数据库名（如 `zhsd_pro`）
---   2. 将 `TreeSync@2026!` 替换为实际强密码（与 node.yaml 环境变量 TREESYNC_MYSQL_PASSWORD 一致）
+--   2. 将 `TreeSync@2026!` 替换为实际强密码（与 node.yaml 环境变量 TREESYNC_DB_PASSWORD 一致）
 -- 说明：脚本全程幂等，支持重复安全执行；不会修改或删除任何现有业务表数据。
 -- =============================================================================
 
@@ -15,7 +15,7 @@ CREATE DATABASE IF NOT EXISTS `treesync_meta`
   COLLATE utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
--- 二、创建 11 张 _sync_* 边车表、6 项有界 GC 联合索引及 32 槽位防环标记
+-- 二、创建 13 张 _sync_* 边车表、索引及 32 槽位防环标记
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_tx_marker` (
   id TINYINT PRIMARY KEY COMMENT '32 槽位条带化主键（1..32，并发分片无热点锁）',
@@ -160,6 +160,34 @@ CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_schema_migrations` (
   applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '执行时间'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 边车元数据库自动迁移记录表';
 
+CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_users` (
+  user_id VARCHAR(64) PRIMARY KEY COMMENT '用户唯一 ID（UUID）',
+  username VARCHAR(64) NOT NULL UNIQUE COMMENT '登录用户名（小写唯一，3~64 位）',
+  display_name VARCHAR(128) NOT NULL DEFAULT '' COMMENT '显示名称',
+  password_hash VARCHAR(255) NOT NULL COMMENT 'bcrypt 密码哈希',
+  role VARCHAR(32) NOT NULL DEFAULT 'viewer' COMMENT '角色（admin 管理员 / operator 运维操作员 / viewer 只读观察员）',
+  enabled TINYINT NOT NULL DEFAULT 1 COMMENT '是否启用（1=启用，0=禁用）',
+  must_change_password TINYINT NOT NULL DEFAULT 0 COMMENT '是否需在下次登录时强制修改密码（1=是，0=否）',
+  failed_login_attempts INT NOT NULL DEFAULT 0 COMMENT '连续登录失败次数',
+  locked_until_ms BIGINT NOT NULL DEFAULT 0 COMMENT '账号临时锁定截止时间戳（UTC 毫秒，0=未锁定）',
+  last_login_at_ms BIGINT NOT NULL DEFAULT 0 COMMENT '最近登录成功时间戳（UTC 毫秒）',
+  created_at_ms BIGINT NOT NULL DEFAULT 0 COMMENT '创建时间戳（UTC 毫秒）',
+  updated_at_ms BIGINT NOT NULL DEFAULT 0 COMMENT '最后更新时间戳（UTC 毫秒）',
+  created_by VARCHAR(64) NOT NULL DEFAULT '' COMMENT '创建者用户名'
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 控制面用户账号与角色权限表';
+
+CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_sessions` (
+  token_hash VARCHAR(64) PRIMARY KEY COMMENT '会话令牌 SHA-256 十六进制哈希',
+  user_id VARCHAR(64) NOT NULL COMMENT '关联用户 ID（_sync_users.user_id）',
+  created_at_ms BIGINT NOT NULL DEFAULT 0 COMMENT '会话签发时间戳（UTC 毫秒）',
+  expires_at_ms BIGINT NOT NULL DEFAULT 0 COMMENT '会话过期时间戳（UTC 毫秒）',
+  last_seen_at_ms BIGINT NOT NULL DEFAULT 0 COMMENT '最近活跃时间戳（UTC 毫秒）',
+  client_ip VARCHAR(128) NOT NULL DEFAULT '' COMMENT '登录客户端 IP',
+  user_agent VARCHAR(255) NOT NULL DEFAULT '' COMMENT '登录客户端 User-Agent',
+  INDEX idx_sync_sessions_user (user_id),
+  INDEX idx_sync_sessions_expires (expires_at_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 控制面服务端持久化登录会话表';
+
 -- -----------------------------------------------------------------------------
 -- 三、创建 TreeSync 专用数据库账号并授予最小必需权限
 --     （如节点以容器连接宿主机 MySQL，可将 '127.0.0.1' 改为 '%'）
@@ -174,7 +202,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, TRIGGER
 -- 独立边车库全部权限
 GRANT ALL PRIVILEGES ON `treesync_meta`.* TO 'treesync'@'127.0.0.1';
 
--- 【可选】如该节点采用零触发器的 mysql_binlog 模式，取消下一行注释（并确保 my.cnf 开启 binlog_format=ROW）：
+-- 【可选】如该节点采用零触发器的 mysql_binlog 模式，取消下一行注释（并确保 my.cnf 开启 binlog_format=ROW 与 binlog_row_image=FULL）：
 -- GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'treesync'@'127.0.0.1';
 
 -- 【推荐】使用 trigger_outbox 模式且 MySQL 开启 Binlog 时防止建触发器报 1419 错误（建议同步写入 my.cnf）：

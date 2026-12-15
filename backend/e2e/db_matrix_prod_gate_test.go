@@ -23,14 +23,14 @@ import (
 )
 
 // TestMatrix_ActiveStandby_AtomicLease_MySQL84_And_PG17 verifies DB-server-UTC atomic LeaseGuard CAS,
-// mutual exclusion, monotonic fencing_term, fast graceful Release handoff, and TTL crash takeover
+// mutual exclusion, monotonic fencing_term, receipt retention across handoff, and TTL crash takeover
 // directly against BOTH real Docker MySQL 8.4 and real Docker PostgreSQL 17!
 func TestMatrix_ActiveStandby_AtomicLease_MySQL84_And_PG17(t *testing.T) {
 	ctx := context.Background()
 	mysqlDSN := envOr("MATRIX_MYSQL84_DSN", "root:rootpass@tcp(127.0.0.1:33284)/treesync_biz")
 	pgDSN := envOr("MATRIX_PG_DSN", "postgres://treesync:rootpass@127.0.0.1:54326/treesync_biz?sslmode=disable")
 
-	verifyAtomicLease := func(label string, db storage.DBAdapter) {
+	verifyAtomicLease := func(t *testing.T, label string, db storage.DBAdapter) {
 		t.Helper()
 		if err := db.InitSystemTables(ctx); err != nil {
 			t.Fatalf("[%s] InitSystemTables: %v", label, err)
@@ -64,6 +64,20 @@ func TestMatrix_ActiveStandby_AtomicLease_MySQL84_And_PG17(t *testing.T) {
 			}
 		}
 
+		receipts := storage.NewAdminRequestStore(db)
+		if receipts == nil {
+			t.Fatalf("[%s] management receipt storage unavailable", label)
+		}
+		key := storage.AdminRequestKeyPrefix + nodeKey
+		pending := []byte(`{"pending":"holder-A"}`)
+		receipt := []byte(`{"status":200}`)
+		if claimed, _, err := receipts.Claim(ctx, key, pending, time.Hour); err != nil || !claimed {
+			t.Fatalf("[%s] management reservation: claimed=%v err=%v", label, claimed, err)
+		}
+		if err := receipts.Finish(ctx, key, pending, receipt, time.Hour); err != nil {
+			t.Fatalf("[%s] persist management receipt: %v", label, err)
+		}
+
 		// 4. Graceful Release on A -> Holder B takes over IMMEDIATELY with monotonic fencing_term=2!
 		if err := gA.Release(ctx); err != nil {
 			t.Fatalf("[%s] holder-A Release: %v", label, err)
@@ -75,6 +89,20 @@ func TestMatrix_ActiveStandby_AtomicLease_MySQL84_And_PG17(t *testing.T) {
 		if err != nil || !okB2 || !gB.IsLeader() || gB.FencingTerm() != 2 {
 			t.Fatalf("[%s] expected holder-B immediate takeover at term=2 after graceful Release, got ok=%v term=%d err=%v",
 				label, okB2, gB.FencingTerm(), err)
+		}
+		receipts = storage.NewAdminRequestStore(db)
+		expiredKey := key + "-expired"
+		if err := db.SaveConfig(ctx, expiredKey, 1, receipt); err != nil {
+			t.Fatalf("[%s] store expired receipt: %v", label, err)
+		}
+		if err := receipts.PruneExpired(ctx); err != nil {
+			t.Fatalf("[%s] prune expired receipts: %v", label, err)
+		}
+		if _, _, found, err := db.LoadConfig(ctx, expiredKey); err != nil || found {
+			t.Fatalf("[%s] expired receipt still stored: found=%v err=%v", label, found, err)
+		}
+		if claimed, got, err := receipts.Claim(ctx, key, []byte(`{"pending":"holder-B"}`), time.Hour); err != nil || claimed || string(got) != string(receipt) {
+			t.Fatalf("[%s] receipt after handoff: claimed=%v got=%s err=%v", label, claimed, got, err)
 		}
 
 		// 5. Simulated SIGKILL on B (stop renewing without Release):
@@ -92,10 +120,14 @@ func TestMatrix_ActiveStandby_AtomicLease_MySQL84_And_PG17(t *testing.T) {
 		t.Logf("[%s AtomicLease] PASS: mutual exclusion + graceful handoff (term 1->2) + DB-UTC TTL crash takeover (term 2->3) verified!", label)
 	}
 
-	myDB := waitAdapter(t, "mysql", mysqlDSN, "", "treesync_meta_ha_my")
-	pgDB := waitAdapter(t, "postgres", pgDSN, "public", "treesync_meta_ha_pg")
-	verifyAtomicLease("MySQL84", myDB)
-	verifyAtomicLease("PG17", pgDB)
+	t.Run("MySQL", func(t *testing.T) {
+		db := waitAdapter(t, "mysql", mysqlDSN, "", "treesync_meta_ha_my")
+		verifyAtomicLease(t, "MySQL", db)
+	})
+	t.Run("PostgreSQL", func(t *testing.T) {
+		db := waitAdapter(t, "postgres", pgDSN, "public", "treesync_meta_ha_pg")
+		verifyAtomicLease(t, "PostgreSQL", db)
+	})
 }
 
 // TestMatrix_LiveConcurrentReadWrite_BinlogMySQL84_To_PG17_WithPoisonRowAndGC exercises true real-time production concurrency:
@@ -314,10 +346,10 @@ func TestMatrix_LiveConcurrentReadWrite_BinlogMySQL84_To_PG17_WithPoisonRowAndGC
 }
 
 // TestMatrix_LegacySidecarMigration_And_DBAScripts_MySQL84_PG17 verifies:
-//   1. Automatic zero-downtime migration from pre-v1.3.7 9-table sidecar schemas (missing _sync_leader_lease,
-//      _sync_schema_migrations, _sync_row_meta.is_deleted, and GC indexes) on BOTH real MySQL 8.4 and real PG 17!
-//   2. Executing the actual shipped DBA init SQL files (`deploy/sql/init-sidecar-mysql.sql` &
-//      `deploy/sql/init-sidecar-postgres.sql`) against real MySQL 8.4 and real PG 17 + idempotent InitSystemTables!
+//  1. Automatic zero-downtime migration from pre-v1.3.7 9-table sidecar schemas (missing _sync_leader_lease,
+//     _sync_schema_migrations, _sync_row_meta.is_deleted, and GC indexes) on BOTH real MySQL 8.4 and real PG 17!
+//  2. Executing the actual shipped DBA init SQL files (`deploy/sql/init-sidecar-mysql.sql` &
+//     `deploy/sql/init-sidecar-postgres.sql`) against real MySQL 8.4 and real PG 17 + idempotent InitSystemTables!
 func TestMatrix_LegacySidecarMigration_And_DBAScripts_MySQL84_PG17(t *testing.T) {
 	ctx := context.Background()
 	mysqlDSN := envOr("MATRIX_MYSQL84_DSN", "root:rootpass@tcp(127.0.0.1:33284)/treesync_biz")
@@ -459,9 +491,11 @@ func splitSQLStatements(script string) []string {
 
 // TestMatrix_ZeroIntrusionOwnership_CrossDB_MySQL84_PG17_And_MySQL56 proves all v1.4.0 & v1.3.8
 // SQL dialects end-to-end across a heterogeneous 3-node tree:
-//   group-pg17 (PostgreSQL 17, dedicated meta_schema)
-//     ├── branch-my84 (MySQL 8.4, dedicated meta_db, AS _ts_new row alias)
-//     └── branch-my56 (MySQL 5.6, legacy 767B Antelope prefix index + VALUES() upsert)
+//
+//	group-pg17 (PostgreSQL 17, dedicated meta_schema)
+//	  ├── branch-my84 (MySQL 8.4, dedicated meta_db, AS _ts_new row alias)
+//	  └── branch-my56 (MySQL 5.6, legacy 767B Antelope prefix index + VALUES() upsert)
+//
 // Verifies: AUTO_ORIGIN sidecar ownership + sibling isolation + Group edit back-propagation +
 // AssignRowOwner cross-DB transfer + Merkle Compare + LOOKUP + BizCodes + AuditQueryAdapter across all 3 dialects!
 func TestMatrix_ZeroIntrusionOwnership_CrossDB_MySQL84_PG17_And_MySQL56(t *testing.T) {

@@ -10,6 +10,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $SourceRepo = Split-Path -Parent $PSScriptRoot
 $runId = (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
 if (-not $ReportDir) { $ReportDir = Join-Path $SourceRepo "backend/bin/release-gate-$runId" }
@@ -52,6 +53,21 @@ $source = [ordered]@{
     archive_sha256 = (Get-FileHash -LiteralPath $sourceArchive -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Invoke-NativeLogged {
+    param(
+        [string]$LogFile,
+        [scriptblock]$Command
+    )
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $Command 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $LogFile | Out-Host
+        return [int]$LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+}
+
 function Invoke-GateStage {
     param([string]$Name, [bool]$Skip, [scriptblock]$Run)
     $start = [DateTimeOffset]::UtcNow
@@ -79,9 +95,10 @@ function Invoke-GateStage {
 
 Invoke-GateStage "linux-vet-race" $SkipRace {
     $raceLog = Join-Path $ReportDir "linux-race.jsonl"
-    docker run --rm --mount "type=bind,source=$RepoRoot,target=/src,readonly" --mount "type=volume,source=treesync-go-mod-cache,target=/go/pkg/mod" -w /src/backend golang:1.27.4 sh -c "go vet ./... && go test -json -race -count=1 -timeout 5m ./..." 2>&1 |
-        Tee-Object -FilePath $raceLog
-    if ($LASTEXITCODE -ne 0) { throw "Linux vet or race tests failed. See $raceLog." }
+    $exit = Invoke-NativeLogged -LogFile $raceLog -Command {
+        docker run --rm --mount "type=bind,source=$RepoRoot,target=/src,readonly" --mount "type=volume,source=treesync-go-mod-cache,target=/go/pkg/mod" -w /src/backend golang:1.27.5 sh -c "go vet ./... && go test -json -race -count=1 -timeout 8m ./... ./e2e/testdata/offline-catchup"
+    }
+    if ($exit -ne 0) { throw "Linux vet or race tests failed. See $raceLog." }
     if (Select-String -LiteralPath $raceLog -Pattern '"Action":"skip".*"Test":' -Quiet) {
         throw "The Linux suite skipped a test. See $raceLog."
     }
@@ -93,10 +110,14 @@ Invoke-GateStage "linux-vet-race" $SkipRace {
 Invoke-GateStage "frontend" $SkipFrontend {
     Push-Location (Join-Path $RepoRoot "frontend")
     try {
-        npm ci --prefer-offline --no-audit --no-fund 2>&1 | Tee-Object -FilePath (Join-Path $ReportDir "frontend-install.log")
-        if ($LASTEXITCODE -ne 0) { throw "Frontend dependency installation failed." }
-        npm run build 2>&1 | Tee-Object -FilePath (Join-Path $ReportDir "frontend-build.log")
-        if ($LASTEXITCODE -ne 0) { throw "Frontend production build failed." }
+        $exit = Invoke-NativeLogged -LogFile (Join-Path $ReportDir "frontend-install.log") -Command {
+            npm ci --prefer-offline --no-audit --no-fund
+        }
+        if ($exit -ne 0) { throw "Frontend dependency installation failed." }
+        $exit = Invoke-NativeLogged -LogFile (Join-Path $ReportDir "frontend-build.log") -Command {
+            npm run build
+        }
+        if ($exit -ne 0) { throw "Frontend production build failed." }
 
         foreach ($file in @(
             "index.html", "config.js", "docs/index.html", "docs/implementation.html",
@@ -120,9 +141,10 @@ Invoke-GateStage "frontend" $SkipFrontend {
 
 Invoke-GateStage "candidate-image-cluster" $SkipCluster {
     $image = "treesync-prod:gate-$runId"
-    docker build -f (Join-Path $RepoRoot "deploy/Dockerfile") -t $image $RepoRoot 2>&1 |
-        Tee-Object -FilePath (Join-Path $ReportDir "candidate-image-build.log")
-    if ($LASTEXITCODE -ne 0) { throw "Production image build failed." }
+    $exit = Invoke-NativeLogged -LogFile (Join-Path $ReportDir "candidate-image-build.log") -Command {
+        docker build -f (Join-Path $RepoRoot "deploy/Dockerfile") -t $image $RepoRoot
+    }
+    if ($exit -ne 0) { throw "Production image build failed." }
     $imageInfo = docker image inspect --format "{{.Id}} {{.Os}}/{{.Architecture}}" $image
     if ($LASTEXITCODE -ne 0 -or -not $imageInfo) { throw "Could not read the candidate image identity." }
     $imageId, $platform = $imageInfo -split " ", 2
@@ -142,9 +164,10 @@ Invoke-GateStage "candidate-vulnerabilities" $SkipCluster {
     try {
         docker cp "${fixture}:/app/treesync" $binary
         if ($LASTEXITCODE -ne 0) { throw "Cannot extract the candidate binary." }
-        docker run --rm --mount "type=bind,source=$binary,target=/treesync,readonly" --mount "type=volume,source=treesync-go-mod-cache,target=/go/pkg/mod" -w /tmp golang:1.27.4 go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -mode=binary /treesync 2>&1 |
-            Tee-Object -FilePath $scanLog
-        if ($LASTEXITCODE -ne 0) { throw "Candidate dependency scan failed. See $scanLog." }
+        $exit = Invoke-NativeLogged -LogFile $scanLog -Command {
+            docker run --rm --mount "type=bind,source=$binary,target=/treesync,readonly" --mount "type=volume,source=treesync-go-mod-cache,target=/go/pkg/mod" -w /tmp golang:1.27.5 go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -mode=binary /treesync
+        }
+        if ($exit -ne 0) { throw "Candidate dependency scan failed. See $scanLog." }
     } finally {
         docker rm $fixture | Out-Null
         if (Test-Path -LiteralPath $binary) { Remove-Item -LiteralPath $binary }

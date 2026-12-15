@@ -1,8 +1,8 @@
 -- =============================================================================
 -- TreeSync 一键初始化脚本（PostgreSQL 10 ~ 17+）
--- 用途：在目标业务库中以超级用户执行一次，即可完成【建同步账号 + 建独立边车 Schema + 建 11 张 _sync_* 表与 32 槽位 + 授权】
+-- 用途：在目标业务库中以超级用户执行一次，即可完成【建同步账号 + 建独立边车 Schema + 建 13 张 _sync_* 表与 32 槽位 + 授权】
 -- 使用前请替换下方两处占位符：
---   1. 将 'TreeSync@2026!' 替换为实际强密码（与 node.yaml 环境变量一致）
+--   1. 将 'TreeSync@2026!' 替换为实际强密码（与 node.yaml 环境变量 TREESYNC_DB_PASSWORD 一致）
 --   2. 如业务表不在 public Schema 下，请将下方 public 替换为实际业务 Schema 名
 -- 说明：脚本全程幂等，支持重复安全执行；不会修改或删除任何现有业务表数据。
 -- =============================================================================
@@ -24,7 +24,7 @@ $$;
 CREATE SCHEMA IF NOT EXISTS "treesync_meta" AUTHORIZATION treesync;
 
 -- -----------------------------------------------------------------------------
--- 三、创建 11 张 _sync_* 边车表、6 项有界 GC 联合索引及 32 槽位防环标记
+-- 三、创建 13 张 _sync_* 边车表、索引及 32 槽位防环标记
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_tx_marker" (
   id SMALLINT PRIMARY KEY,
@@ -181,6 +181,36 @@ CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_schema_migrations" (
 );
 COMMENT ON TABLE "treesync_meta"."_sync_schema_migrations" IS 'TreeSync 边车元数据库自动迁移记录表';
 
+CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_users" (
+  user_id VARCHAR(64) PRIMARY KEY,
+  username VARCHAR(64) NOT NULL UNIQUE,
+  display_name VARCHAR(128) NOT NULL DEFAULT '',
+  password_hash VARCHAR(255) NOT NULL,
+  role VARCHAR(32) NOT NULL DEFAULT 'viewer',
+  enabled SMALLINT NOT NULL DEFAULT 1,
+  must_change_password SMALLINT NOT NULL DEFAULT 0,
+  failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until_ms BIGINT NOT NULL DEFAULT 0,
+  last_login_at_ms BIGINT NOT NULL DEFAULT 0,
+  created_at_ms BIGINT NOT NULL DEFAULT 0,
+  updated_at_ms BIGINT NOT NULL DEFAULT 0,
+  created_by VARCHAR(64) NOT NULL DEFAULT ''
+);
+COMMENT ON TABLE "treesync_meta"."_sync_users" IS 'TreeSync 控制面用户账号与角色权限表';
+
+CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_sessions" (
+  token_hash VARCHAR(64) PRIMARY KEY,
+  user_id VARCHAR(64) NOT NULL,
+  created_at_ms BIGINT NOT NULL DEFAULT 0,
+  expires_at_ms BIGINT NOT NULL DEFAULT 0,
+  last_seen_at_ms BIGINT NOT NULL DEFAULT 0,
+  client_ip VARCHAR(128) NOT NULL DEFAULT '',
+  user_agent VARCHAR(255) NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sync_sessions_user ON "treesync_meta"."_sync_sessions" (user_id);
+CREATE INDEX IF NOT EXISTS idx_sync_sessions_expires ON "treesync_meta"."_sync_sessions" (expires_at_ms);
+COMMENT ON TABLE "treesync_meta"."_sync_sessions" IS 'TreeSync 控制面服务端持久化登录会话表';
+
 -- -----------------------------------------------------------------------------
 -- 四、授予业务 Schema 与边车 Schema 权限（业务 Schema 默认为 public）
 -- -----------------------------------------------------------------------------
@@ -189,6 +219,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON ALL TABLES IN SCHEMA public TO 
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO treesync;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
   GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON TABLES TO treesync;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  GRANT USAGE, SELECT ON SEQUENCES TO treesync;
+-- 注：若业务表由非 postgres 账号创建，请追加 FOR ROLE <app_role>；
+--     若开启 sync_ddl 对存量业务表自动 ADD/MODIFY COLUMN，需将表属主角色授予 treesync。
 
 GRANT ALL PRIVILEGES ON SCHEMA "treesync_meta" TO treesync;
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA "treesync_meta" TO treesync;
@@ -204,3 +238,5 @@ ALTER TABLE "treesync_meta"."_sync_dlq" OWNER TO treesync;
 ALTER TABLE "treesync_meta"."_sync_config_store" OWNER TO treesync;
 ALTER TABLE "treesync_meta"."_sync_leader_lease" OWNER TO treesync;
 ALTER TABLE "treesync_meta"."_sync_schema_migrations" OWNER TO treesync;
+ALTER TABLE "treesync_meta"."_sync_users" OWNER TO treesync;
+ALTER TABLE "treesync_meta"."_sync_sessions" OWNER TO treesync;

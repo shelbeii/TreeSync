@@ -347,6 +347,13 @@ func TestMatrix_Doc10CrossDBGapRecovery(t *testing.T) {
 	if err != nil || len(rows) != 100 {
 		t.Fatalf("expected 100 physically committed rows, got %d %v", len(rows), err)
 	}
+	budget := hq.Client.MaxBodyBytes()
+	hq.Client.SetMaxBodyBytes(7 << 10)
+	preflight, err := hq.CompareRecoveryNodes(ctx, table, cfg.Topology.Nodes["hq"], cfg.Topology.Nodes["branch"])
+	hq.Client.SetMaxBodyBytes(budget)
+	if err != nil || preflight == nil || len(preflight.MissingOnTarget) != 20 || preflight.Consistent {
+		t.Fatalf("bounded recovery comparison should find the remaining rows: %+v %v", preflight, err)
+	}
 	if err := source.DirectUpsertRow(ctx, table, "id", map[string]any{"id": "LATE", "val": "incremental"}); err != nil {
 		t.Fatal(err)
 	}

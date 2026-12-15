@@ -1,6 +1,6 @@
 # Multi-stage ultra-lightweight Docker image for TreeSync Go Backend (~18MB final image)
 # Frontend UI is built and deployed independently (see frontend/dist).
-FROM golang:1.27.4-alpine AS go-builder
+FROM golang:1.27.5-alpine AS go-builder
 WORKDIR /src/backend
 COPY backend/go.mod backend/go.sum ./
 RUN go mod download

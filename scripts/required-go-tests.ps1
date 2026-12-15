@@ -9,19 +9,25 @@ function Invoke-RequiredGoTests {
     $PSNativeCommandUseErrorActionPreference = $false
     $passed = [System.Collections.Generic.HashSet[string]]::new()
     $skipped = [System.Collections.Generic.HashSet[string]]::new()
-    go test -json @TestArguments 2>&1 | Tee-Object -FilePath $LogFile | ForEach-Object {
-        $line = $_.ToString()
-        try {
-            $event = ConvertFrom-Json -InputObject $line -ErrorAction Stop
-        } catch {
-            Write-Host $line
-            return
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        go test -json @TestArguments 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $LogFile | ForEach-Object {
+            $line = $_.ToString()
+            try {
+                $event = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+            } catch {
+                Write-Host $line
+                return
+            }
+            if ($event.Test -and $event.Action -eq "pass") { $null = $passed.Add($event.Test) }
+            if ($event.Test -and $event.Action -eq "skip") { $null = $skipped.Add($event.Test) }
+            if ($event.Output) { Write-Host $event.Output.TrimEnd() }
         }
-        if ($event.Test -and $event.Action -eq "pass") { $null = $passed.Add($event.Test) }
-        if ($event.Test -and $event.Action -eq "skip") { $null = $skipped.Add($event.Test) }
-        if ($event.Output) { Write-Host $event.Output.TrimEnd() }
+        $nativeExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
     }
-    $nativeExit = $LASTEXITCODE
     $missing = foreach ($name in $RequiredTests) {
         if (-not ($passed | Where-Object { $_ -eq $name -or $_.StartsWith($name + "_") })) { $name }
     }

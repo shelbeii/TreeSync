@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -613,6 +614,8 @@ func TestMatrix_Postgres_DedicatedMetaSchemaAndCrossDBSyncWithMySQL84(t *testing
 
 	// Heterogeneous bidirectional sync: PostgreSQL (Group HQ) <-> MySQL 8.4 (Station E1)!
 	runTwoNodePairSync(t, "CrossDB-PG-vs-MySQL84", pgDB, topology.CaptureTriggerOutbox, mysqlDB, topology.CaptureTriggerOutbox)
+	t.Run("PostgresRepairQuotaRetention", func(t *testing.T) { verifyMatrixRepairRetention(t, ctx, pgDB) })
+	t.Run("MySQL84RepairQuotaRetention", func(t *testing.T) { verifyMatrixRepairRetention(t, ctx, mysqlDB) })
 
 	// Verify dedicated meta schema kept PostgreSQL public schema completely clean of _sync_* tables
 	tables, err := pgDB.ListTables(ctx)
@@ -623,6 +626,52 @@ func TestMatrix_Postgres_DedicatedMetaSchemaAndCrossDBSyncWithMySQL84(t *testing
 		if strings.HasPrefix(tbl, "_sync_") {
 			t.Fatalf("PostgreSQL public schema leaked sidecar table %q despite meta_db=treesync_meta_pg", tbl)
 		}
+	}
+}
+
+func verifyMatrixRepairRetention(t *testing.T, ctx context.Context, db storage.DBAdapter) {
+	t.Helper()
+	first := storage.RepairJobKeyPrefix + fmt.Sprintf("%064x", 101)
+	second := storage.RepairJobKeyPrefix + fmt.Sprintf("%064x", 102)
+	group := "repair_whole:matrix"
+	save := func(key, group string) error {
+		return storage.SaveRepairConfigBatch(ctx, db, func(yield func(storage.RepairConfigRecord, error) bool) {
+			for _, recordKey := range []string{key, key + ":000000"} {
+				if !yield(storage.RepairConfigRecord{Key: recordKey, Version: 1, Payload: []byte("{}")}, nil) {
+					return
+				}
+			}
+		}, storage.RepairPlanBudget{Key: key, Group: group, ReservedBytes: 700 << 10, JobLimitBytes: 1 << 20, NodeLimitBytes: 1 << 20})
+	}
+	if err := save(first, group); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(second, group); !errors.Is(err, storage.ErrRepairQuota) || !strings.Contains(err.Error(), "whole repair holds") {
+		t.Fatalf("whole repair exceeded shared job budget: %v", err)
+	}
+	if err := save(second, ""); !errors.Is(err, storage.ErrRepairQuota) || !strings.Contains(err.Error(), "node holds") {
+		t.Fatalf("node limit accepted a second reservation: %v", err)
+	}
+	if err := storage.RetainRepairReceipt(ctx, db, first, 0); err != nil {
+		t.Fatal(err)
+	}
+	due, err := storage.ExpiredRepairReceipts(ctx, db)
+	if err != nil || len(due) != 1 || due[0] != first {
+		t.Fatalf("due repair receipts = %v, err = %v", due, err)
+	}
+	if err := storage.CompactRepairReceipt(ctx, db, storage.RepairConfigRecord{Key: first, Version: 2, Payload: []byte("{\"expired\":true}")}); err != nil {
+		t.Fatal(err)
+	}
+	version, payload, found, err := db.LoadConfig(ctx, first)
+	if err != nil || !found || version != 2 || !strings.Contains(string(payload), "\"expired\"") {
+		t.Fatalf("terminal receipt version=%d payload=%s err=%v", version, payload, err)
+	}
+	_, payload, found, err = db.LoadConfig(ctx, first+":000000")
+	if err != nil || found {
+		t.Fatalf("expired page payload=%s err=%v", payload, err)
+	}
+	if err := save(second, group); err != nil {
+		t.Fatalf("reclaimed quota did not allow another plan: %v", err)
 	}
 }
 
@@ -817,9 +866,17 @@ func TestMatrix_CrossDB_CompositePK_StressAndSafeGC(t *testing.T) {
 	pgDSN := envOr("MATRIX_PG_DSN", "postgres://treesync:rootpass@127.0.0.1:54326/treesync_biz?sslmode=disable")
 	mysql84DSN := envOr("MATRIX_MYSQL84_DSN", "root:rootpass@tcp(127.0.0.1:33284)/treesync_biz")
 
-	pgDB := waitAdapter(t, "postgres", pgDSN, "public", "treesync_meta_pg_cpk")
-	mysqlDB := waitAdapter(t, "mysql", mysql84DSN, "", "treesync_meta_84_cpk")
+	fixtureID := time.Now().UnixNano()
+	pgMeta, mysqlMeta := fmt.Sprintf("treesync_meta_pg_cpk_%d", fixtureID), fmt.Sprintf("treesync_meta_84_cpk_%d", fixtureID)
+	pgDB := waitAdapter(t, "postgres", pgDSN, "public", pgMeta)
+	mysqlDB := waitAdapter(t, "mysql", mysql84DSN, "", mysqlMeta)
 	ctx := context.Background()
+	t.Cleanup(func() {
+		_ = pgDB.ExecDDL(ctx, "DROP TABLE IF EXISTS public.biz_cpk_stress")
+		_ = mysqlDB.ExecDDL(ctx, "DROP TABLE IF EXISTS biz_cpk_stress")
+		_ = pgDB.ExecDDL(ctx, "DROP SCHEMA IF EXISTS "+pgMeta+" CASCADE")
+		_ = mysqlDB.ExecDDL(ctx, "DROP DATABASE IF EXISTS "+mysqlMeta)
+	})
 
 	_ = pgDB.ExecDDL(ctx, `DROP TABLE IF EXISTS public.biz_cpk_stress`)
 	if err := pgDB.ExecDDL(ctx, `CREATE TABLE public.biz_cpk_stress (
@@ -909,10 +966,12 @@ func TestMatrix_CrossDB_CompositePK_StressAndSafeGC(t *testing.T) {
 			errCh <- nil
 		}()
 	}
-	for i := 0; i < 10; i++ {
-		if err := <-errCh; err != nil {
-			t.Fatalf("concurrent mysql write failed: %v", err)
-		}
+	var writeErr error
+	for range 10 {
+		writeErr = errors.Join(writeErr, <-errCh)
+	}
+	if writeErr != nil {
+		t.Fatalf("concurrent mysql write failed: %v", writeErr)
 	}
 
 	// 2. Single adaptive drain cycle syncs all 400 rows MySQL 8.4 -> PostgreSQL 17!
@@ -993,6 +1052,19 @@ func TestMatrix_CrossDB_CompositePK_StressAndSafeGC(t *testing.T) {
 			}
 		}
 
+		statsDB := db.(storage.OutboxStatsAdapter)
+		latestSeq, err := db.MaxOutboxSeq(ctx)
+		if err != nil || latestSeq == 0 {
+			t.Fatalf("%s expected a nonempty outbox before GC: %d %v", label, latestSeq, err)
+		}
+		oldest, err := statsDB.UnconfirmedOutboxStats(ctx, latestSeq-1)
+		if err != nil || oldest.Rows != 1 || !oldest.Oldest.Equal(time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)) {
+			t.Fatalf("%s unexpected populated outbox aggregate: %+v %v", label, oldest, err)
+		}
+		empty, err := statsDB.UnconfirmedOutboxStats(ctx, latestSeq)
+		if err != nil || empty.Rows != 0 || !empty.Oldest.IsZero() {
+			t.Fatalf("%s unexpected empty outbox aggregate: %+v %v", label, empty, err)
+		}
 		gcRep, err := eng.PruneSidecarSafe(ctx, engine.SidecarRetentionConfig{
 			OutboxRetention:    24 * time.Hour,
 			AppliedRetention:   24 * time.Hour,
@@ -1013,6 +1085,16 @@ func TestMatrix_CrossDB_CompositePK_StressAndSafeGC(t *testing.T) {
 		if label == "PG17" && gcRep.AppliedDeleted == 0 {
 			t.Fatalf("%s expected multi-chunk applied_events deletion > 0 for 400 received rows, got %+v", label, gcRep)
 		}
+		rangeDB := db.(storage.OutboxReplayRangeAdapter)
+		if gcRep.OutboxDeleted > 0 {
+			boundary, _, found, err := db.LoadConfig(ctx, storage.OutboxPrunedThroughKey)
+			if err != nil || !found || boundary <= 0 || boundary > latestSeq {
+				t.Fatalf("%s expected durable Outbox boundary: %d %t %v", label, boundary, found, err)
+			}
+			if rows, err := rangeDB.CountOutboxRange(ctx, boundary-1, boundary); err != nil || rows != 0 {
+				t.Fatalf("%s boundary does not identify a deleted row: %d %v", label, rows, err)
+			}
+		}
 		if pendC, _ := db.CountPendingConflicts(ctx); pendC != 1 {
 			t.Fatalf("%s PENDING conflict must survive GC, got %d", label, pendC)
 		}
@@ -1028,8 +1110,8 @@ func TestMatrix_CrossDB_CompositePK_StressAndSafeGC(t *testing.T) {
 		t.Logf("[%s BoundedGC] PASS: outbox=-%d applied=-%d conflicts=-%d dlq=-%d tombstones=-%d backlog=%d",
 			label, gcRep.OutboxDeleted, gcRep.AppliedDeleted, gcRep.ConflictsDeleted, gcRep.DLQDeleted, gcRep.TombstonesDeleted, gcRep.OutboxBacklogRows)
 	}
-	verifyRealDBBoundedGC("PG17", gEng, pgDB, "treesync_meta_pg_cpk")
-	verifyRealDBBoundedGC("MySQL84", sEng, mysqlDB, "treesync_meta_84_cpk")
+	verifyRealDBBoundedGC("PG17", gEng, pgDB, pgMeta)
+	verifyRealDBBoundedGC("MySQL84", sEng, mysqlDB, mysqlMeta)
 
 	t.Logf("[CrossDB-CompositePK-Stress-GC] PASS: %d concurrent composite-PK rows synced MySQL8.4<->PG17 in %v (%.0f rows/sec), selective delete & Merkle 100%% consistent, full 5-table chunked PruneSidecarSafe verified on BOTH PG17 & MySQL84!",
 		totalRows, syncDur, float64(totalRows)/syncDur.Seconds())

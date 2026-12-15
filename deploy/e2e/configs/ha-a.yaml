@@ -2,7 +2,6 @@
 node_id: "ha-node"
 listen_addr: "0.0.0.0:18080"
 console_addr: "0.0.0.0:8080"
-console_token: "local-e2e-console-token"
 cluster_secret: "treesync-ha-e2e-secret"
 enforce_firewall: false
 sync_interval_ms: 400
