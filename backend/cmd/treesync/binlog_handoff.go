@@ -28,10 +28,17 @@ func runBinlogHandoff(args []string) error {
 	replacementLog := flags.String("replacement-log", "", "Stage the acknowledged position in this replacement Binlog file")
 	commit := flags.Bool("commit", false, "Install the staged replacement checkpoint and bind the independent watermark")
 	abort := flags.Bool("abort", false, "Clear the preparation after verifying the original source")
+	timeout := flags.Duration("timeout", 5*time.Minute, "Overall timeout for binlog handoff operations")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *config == "" || flags.NArg() != 0 {
+	if *timeout <= 0 {
+		return fmt.Errorf("--timeout must be positive")
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", flags.Args())
+	}
+	if *config == "" {
 		return fmt.Errorf("--config is required")
 	}
 	if *abort && (*replacementConfig != "" || *replacementUUID != "" || *replacementLog != "" || *commit) ||
@@ -58,21 +65,21 @@ func runBinlogHandoff(args []string) error {
 	}
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithTimeout(sigCtx, time.Minute)
+	ctx, cancel := context.WithTimeout(sigCtx, *timeout)
 	defer cancel()
 	w, err := cdc.OpenBinlogRecoveryWatermark(ctx, original.BinlogRecoveryWatermarkPath, original.NodeID)
 	if err != nil {
 		return err
 	}
 	defer w.Close()
-	oldPools, err := openHandoffPools(originalDB)
-	if err != nil {
-		return fmt.Errorf("open original: %w", err)
-	}
-	defer oldPools.Business.Close()
-	defer oldPools.Probe.Close()
 	var report cdc.BinlogHandoffReport
 	if *abort {
+		oldPools, openErr := openHandoffPools(originalDB)
+		if openErr != nil {
+			return fmt.Errorf("open original: %w", openErr)
+		}
+		defer oldPools.Business.Close()
+		defer oldPools.Probe.Close()
 		report, err = w.AbortMySQLHandoff(ctx, oldPools)
 	} else {
 		newPools, openErr := openHandoffPools(candidateDB)
@@ -81,9 +88,19 @@ func runBinlogHandoff(args []string) error {
 		}
 		defer newPools.Business.Close()
 		defer newPools.Probe.Close()
+		oldPools, oldOpenErr := openHandoffPools(originalDB)
+		if oldOpenErr == nil {
+			defer oldPools.Business.Close()
+			defer oldPools.Probe.Close()
+		} else if !*commit {
+			return fmt.Errorf("open original: %w", oldOpenErr)
+		}
 		switch {
 		case *commit:
 			report, err = w.CommitMySQLHandoff(ctx, oldPools, newPools, *replacementUUID)
+			if err != nil && oldOpenErr != nil {
+				return fmt.Errorf("open original (%w); commit recovery also failed: %w", oldOpenErr, err)
+			}
 		case *replacementLog != "":
 			report, err = w.StageMySQLHandoff(ctx, oldPools, newPools, *replacementUUID, *replacementLog)
 		default:
@@ -101,7 +118,10 @@ func loadHandoffConfig(path string) (*server.NodeFileConfig, topology.DBConfig, 
 	if err != nil {
 		return nil, topology.DBConfig{}, err
 	}
-	node, _ := cluster.Topology.Get(cfg.NodeID)
+	node, ok := lookupLocalLegacyNode(cluster, cfg.NodeID)
+	if !ok || node == nil {
+		return nil, topology.DBConfig{}, fmt.Errorf("node_id %q not found in handoff configuration", cfg.NodeID)
+	}
 	if !strings.EqualFold(strings.TrimSpace(node.DB.Driver), "mysql") || node.DB.CaptureMode != topology.CaptureMySQLBinlog ||
 		cfg.BinlogRecoveryWatermarkPath == "" || cfg.Tuning.EnableLeaderLease {
 		return nil, topology.DBConfig{}, fmt.Errorf("handoff requires single-active MySQL binlog with an independent recovery watermark")

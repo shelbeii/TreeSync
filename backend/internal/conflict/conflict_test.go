@@ -146,3 +146,89 @@ func TestFieldMerge_PostMergeSameOriginEditDoesNotClobberMergedColumn(t *testing
 		t.Fatalf("untouched column on cold metadata must get BaseHLC (%v), got %v", baseTS, resCold.UpdatedColStamps["status"].HLC)
 	}
 }
+
+func TestGraphAuditRegressions_ConflictResolvers(t *testing.T) {
+	tsEarly := hlc.Timestamp{PhysicalMS: 1000, Logical: 1, NodeID: "node-a"}
+	tsLate := hlc.Timestamp{PhysicalMS: 2000, Logical: 1, NodeID: "node-b"}
+
+	// 1. TargetWinsResolver MUST preserve pre-existing unmanaged local target rows (localData != nil && localMeta == nil)
+	tw := Get(rules.ConflictTargetWins)
+	twRes := tw.Resolve(
+		map[string]any{"id": "K1", "val": "existing-local"},
+		nil,
+		IncomingEvent{
+			EventID: "e-tw", Op: "INSERT", HLC: tsLate,
+			OriginNode: "source", OriginPriority: 100,
+			AfterData: map[string]any{"id": "K1", "val": "incoming-remote"},
+		},
+	)
+	if twRes.Action != ActionKeepLocal {
+		t.Fatalf("TARGET_WINS must preserve pre-existing unmanaged local row, got %s", twRes.Action)
+	}
+
+	// 2. FieldMergeResolver tombstone resurrection preserves ColStamps and propagates WinnerPriority
+	fm := Get(rules.ConflictFieldMerge)
+	deadMeta := &RowMeta{
+		TableName: "items", PKValue: "I1", LastHLC: tsEarly, LastOriginNode: "node-a", LastOriginPriority: 50,
+		ColStamps: map[string]ColStamp{
+			DeletedMetaSentinel: {HLC: tsEarly, OriginNode: "node-a"},
+		},
+	}
+	resurrectRes := fm.Resolve(
+		nil,
+		deadMeta,
+		IncomingEvent{
+			EventID: "e-revive", Op: "INSERT", HLC: tsLate,
+			OriginNode: "node-b", OriginPriority: 80,
+			AfterData: map[string]any{"id": "I1", "name": "revived"},
+		},
+	)
+	if resurrectRes.Action != ActionApplyRemote {
+		t.Fatalf("expected newer remote write to resurrect tombstone, got %s", resurrectRes.Action)
+	}
+	if len(resurrectRes.UpdatedColStamps) == 0 || resurrectRes.UpdatedColStamps["name"].OriginNode != "node-b" {
+		t.Fatalf("expected tombstone resurrection to populate ColStamps, got %+v", resurrectRes.UpdatedColStamps)
+	}
+	if _, stillDeleted := resurrectRes.UpdatedColStamps[DeletedMetaSentinel]; stillDeleted {
+		t.Fatalf("resurrection must clear DeletedMetaSentinel")
+	}
+	if resurrectRes.WinnerPriority != 80 {
+		t.Fatalf("expected WinnerPriority=80 on resurrection, got %d", resurrectRes.WinnerPriority)
+	}
+
+	// 3. FieldMergeResolver concurrent merge where remote wins 0 columns MUST return ActionKeepLocal
+	liveMeta := &RowMeta{
+		TableName: "items", PKValue: "I2", LastHLC: tsLate, LastOriginNode: "node-b", LastOriginPriority: 90,
+		ColStamps: map[string]ColStamp{
+			"id":   {HLC: tsLate, OriginNode: "node-b"},
+			"name": {HLC: tsLate, OriginNode: "node-b"},
+		},
+	}
+	loseRes := fm.Resolve(
+		map[string]any{"id": "I2", "name": "newer"},
+		liveMeta,
+		IncomingEvent{
+			EventID: "e-lose", Op: "UPDATE", HLC: tsEarly, BaseHLC: hlc.Timestamp{PhysicalMS: 500, NodeID: "node-a"},
+			OriginNode: "node-a", OriginPriority: 50,
+			AfterData: map[string]any{"id": "I2", "name": "older"}, ChangedCols: []string{"name"},
+		},
+	)
+	if loseRes.Action != ActionKeepLocal {
+		t.Fatalf("expected ActionKeepLocal when remote wins 0 columns in concurrent FieldMerge, got %s", loseRes.Action)
+	}
+
+	// 4. HLCLWWResolver propagates WinnerPriority on apply path
+	lww := Get(rules.ConflictHLCLWW)
+	lwwRes := lww.Resolve(
+		map[string]any{"id": "I3", "v": 1},
+		&RowMeta{LastHLC: tsEarly, LastOriginNode: "node-a", LastOriginPriority: 40},
+		IncomingEvent{
+			EventID: "e-lww", Op: "UPDATE", HLC: tsLate,
+			OriginNode: "node-b", OriginPriority: 95,
+			AfterData: map[string]any{"id": "I3", "v": 2},
+		},
+	)
+	if lwwRes.Action != ActionApplyRemote || lwwRes.WinnerPriority != 95 {
+		t.Fatalf("expected HLCLWW apply with WinnerPriority=95, got action=%s prio=%d", lwwRes.Action, lwwRes.WinnerPriority)
+	}
+}

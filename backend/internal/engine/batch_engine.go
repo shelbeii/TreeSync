@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
+	"maps"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -80,11 +81,21 @@ func (e *NodeEngine) acquireApplyShardSlot(ctx context.Context) (func(), error) 
 }
 
 func shardKeyHash(tableName, pkValue string) uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(tableName))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(pkValue))
-	return h.Sum32()
+	const (
+		offset32 = 2166136261
+		prime32  = 16777619
+	)
+	var h uint32 = offset32
+	for i := 0; i < len(tableName); i++ {
+		h ^= uint32(tableName[i])
+		h *= prime32
+	}
+	h *= prime32 // null separator byte (h ^= 0)
+	for i := 0; i < len(pkValue); i++ {
+		h ^= uint32(pkValue[i])
+		h *= prime32
+	}
+	return h
 }
 
 func buildLocalRowMeta(nodeID string, evt *model.SyncEvent, prevMeta *conflict.RowMeta, afterData map[string]any) *conflict.RowMeta {
@@ -106,9 +117,23 @@ func buildLocalRowMetaForRule(nodeID string, rule *rules.SyncRule, evt *model.Sy
 				for _, col := range evt.ChangedCols {
 					stamps[col] = conflict.ColStamp{HLC: evt.HLC, OriginNode: nodeID, OriginLevel: evt.OriginLevel}
 				}
+				// Pin untouched columns missing from stamps at prior row baseline (or zero HLC on cold rows),
+				// NEVER ratcheting untouched columns to evt.HLC (fixes FIELD_MERGE split-brain on migration/cold rows!).
+				var baseStamp conflict.ColStamp
+				if prevMeta != nil && !prevMeta.LastHLC.IsZero() {
+					baseStamp = conflict.ColStamp{
+						HLC:         prevMeta.LastHLC,
+						OriginNode:  prevMeta.LastOriginNode,
+						OriginLevel: prevMeta.LastOriginLevel,
+					}
+				}
 				for col := range afterData {
 					if _, exists := stamps[col]; !exists {
-						stamps[col] = conflict.ColStamp{HLC: evt.HLC, OriginNode: nodeID, OriginLevel: evt.OriginLevel}
+						if evt.Op == model.OpUpdate {
+							stamps[col] = baseStamp
+						} else {
+							stamps[col] = conflict.ColStamp{HLC: evt.HLC, OriginNode: nodeID, OriginLevel: evt.OriginLevel}
+						}
 					}
 				}
 			} else {
@@ -134,14 +159,15 @@ func buildLocalRowMetaForRule(nodeID string, rule *rules.SyncRule, evt *model.Sy
 		ownerNodeID = prevMeta.OwnerNodeID
 	}
 	return &conflict.RowMeta{
-		TableName:       evt.TableName,
-		PKValue:         evt.PKValue,
-		LastHLC:         evt.HLC,
-		LastOriginNode:  nodeID,
-		LastOriginLevel: evt.OriginLevel,
-		LastEventID:     evt.EventID,
-		ColStamps:       stamps,
-		OwnerNodeID:     ownerNodeID,
+		TableName:          evt.TableName,
+		PKValue:            evt.PKValue,
+		LastHLC:            evt.HLC,
+		LastOriginNode:     nodeID,
+		LastOriginLevel:    evt.OriginLevel,
+		LastOriginPriority: evt.OriginPriority,
+		LastEventID:        evt.EventID,
+		ColStamps:          stamps,
+		OwnerNodeID:        ownerNodeID,
 	}
 }
 
@@ -149,6 +175,7 @@ func buildLocalRowMetaForRule(nodeID string, rule *rules.SyncRule, evt *model.Sy
 // 1x BatchCheckApplied + 1x BatchGetRowMeta per table + 1x atomic CommitLocalCaptureBatchTx (1 fsync!).
 func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB storage.BatchCapableAdapter, cfg *model.ClusterConfig, rawChanges []model.RawChange) (int, error) {
 	myLevel := e.NodeLevel()
+	myPriority := e.NodePriority()
 	isTriggerMode := e.capture.Mode() == topology.CaptureTriggerOutbox
 
 	var (
@@ -185,6 +212,9 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 		}
 		if rc.Op == model.OpUpdate && rc.BeforeData != nil {
 			if oldPK := reconcile.ExtractPKValue(rc.BeforeData, rule.PrimaryKey); oldPK != "" && oldPK != rc.PKValue {
+				if e.hasDeterministicCaptureID(rc) {
+					primaryIDs = append(primaryIDs, e.captureEventID(rc, "pkdel"))
+				}
 				oldKey := rc.TableName + "\x00" + oldPK
 				if !pkSeen[oldKey] {
 					pkSeen[oldKey] = true
@@ -211,6 +241,32 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 		}
 	}
 
+	// Batch-prefetch dimension-table lookup keys BEFORE acquiring applyKeyLocks so slow dimension DB queries
+	// never stall concurrent remote applies on those primary keys!
+	lookupKeysByTable := make(map[string][]string)
+	for _, rc := range rawChanges {
+		rule, ok := e.GetRule(rc.TableName)
+		if !ok || !rule.Enabled || rule.EffectiveOwnerMode() != rules.OwnerModeLookup || rule.OwnerLookup == nil {
+			continue
+		}
+		if k := rule.ExtractOwnerKey(rc.BeforeData); k != "" {
+			lookupKeysByTable[rc.TableName] = append(lookupKeysByTable[rc.TableName], k)
+		}
+		if k := rule.ExtractOwnerKey(rc.AfterData); k != "" {
+			lookupKeysByTable[rc.TableName] = append(lookupKeysByTable[rc.TableName], k)
+		}
+	}
+	prefetchedLookupByTable := make(map[string]map[string]string, len(lookupKeysByTable))
+	for tbl, keys := range lookupKeysByTable {
+		if rule, ok := e.GetRule(tbl); ok && rule.OwnerLookup != nil {
+			luMap, luErr := e.lookupOwnerCodesBatchErr(ctx, rule.OwnerLookup, keys)
+			if luErr != nil {
+				return 0, luErr
+			}
+			prefetchedLookupByTable[tbl] = luMap
+		}
+	}
+
 	// Align lock domain with ApplyBatch (strictly captureMu -> applyKeyLocks) so local capture and
 	// concurrent remote apply on the same (table, pk) NEVER interleave _sync_row_meta reads/writes!
 	// Release applyKeyLocks BEFORE firing outbound WS hooks so slow hooks never prolong row locks.
@@ -233,32 +289,6 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 		}
 		for pk, m := range mMap {
 			metaState[tbl+"\x00"+pk] = m
-		}
-	}
-
-	// Batch-prefetch dimension-table lookup keys (1 SQL query per lookup table for the entire capture batch!).
-	// Propagate transient lookup DB errors instead of silently falling back to an ancestor owner!
-	lookupKeysByTable := make(map[string][]string)
-	for _, rc := range rawChanges {
-		rule, ok := e.GetRule(rc.TableName)
-		if !ok || !rule.Enabled || rule.EffectiveOwnerMode() != rules.OwnerModeLookup || rule.OwnerLookup == nil {
-			continue
-		}
-		if k := rule.ExtractOwnerKey(rc.BeforeData); k != "" {
-			lookupKeysByTable[rc.TableName] = append(lookupKeysByTable[rc.TableName], k)
-		}
-		if k := rule.ExtractOwnerKey(rc.AfterData); k != "" {
-			lookupKeysByTable[rc.TableName] = append(lookupKeysByTable[rc.TableName], k)
-		}
-	}
-	prefetchedLookupByTable := make(map[string]map[string]string, len(lookupKeysByTable))
-	for tbl, keys := range lookupKeysByTable {
-		if rule, ok := e.GetRule(tbl); ok && rule.OwnerLookup != nil {
-			luMap, luErr := e.lookupOwnerCodesBatchErr(ctx, rule.OwnerLookup, keys)
-			if luErr != nil {
-				return 0, luErr
-			}
-			prefetchedLookupByTable[tbl] = luMap
 		}
 	}
 
@@ -308,36 +338,40 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 				}
 				ts := e.Clock().NowAfter(floor)
 				if beforeMatched {
-					delEvt := model.SyncEvent{
-						EventID:       e.captureEventID(rc, "pkdel"),
-						TableName:     rc.TableName,
-						Op:            model.OpDelete,
-						PKColumn:      rule.PrimaryKey,
-						PKValue:       oldPK,
-						OwnerNodeID:   oldOwner,
-						OriginNodeID:  e.nodeID,
-						OriginLevel:   myLevel,
-						Hops:          []string{e.nodeID},
-						HLC:           ts,
-						BaseHLC:       oldBaseHLC,
-						BeforeData:    rule.ProjectColumns(rc.BeforeData),
-						ConfigVersion: cfg.Version,
-						CreatedAt:     time.Now(),
-					}
-					proceed, err := e.runBeforeEmit(ctx, &delEvt)
-					if err != nil {
-						return 0, err
-					}
-					if proceed {
-						delMeta := buildLocalRowMetaForRule(e.nodeID, rule, &delEvt, oldMeta, nil)
-						metaState[oldMetaKey] = delMeta
-						delCopy := delEvt
-						items = append(items, storage.BatchCaptureItem{
-							Event:      &delCopy,
-							RowMeta:    delMeta,
-							MarkOrigin: true,
-						})
-						ts = e.Clock().Now()
+					delID := e.captureEventID(rc, "pkdel")
+					if !(e.hasDeterministicCaptureID(rc) && appliedMap[delID]) {
+						delEvt := model.SyncEvent{
+							EventID:        delID,
+							TableName:      rc.TableName,
+							Op:             model.OpDelete,
+							PKColumn:       rule.PrimaryKey,
+							PKValue:        oldPK,
+							OwnerNodeID:    oldOwner,
+							OriginNodeID:   e.nodeID,
+							OriginLevel:    myLevel,
+							OriginPriority: myPriority,
+							Hops:           []string{e.nodeID},
+							HLC:            ts,
+							BaseHLC:        oldBaseHLC,
+							BeforeData:     rule.ProjectColumns(rc.BeforeData),
+							ConfigVersion:  cfg.Version,
+							CreatedAt:      time.Now(),
+						}
+						proceed, err := e.runBeforeEmit(ctx, &delEvt)
+						if err != nil {
+							return 0, err
+						}
+						if proceed {
+							delMeta := buildLocalRowMetaForRule(e.nodeID, rule, &delEvt, oldMeta, nil)
+							metaState[oldMetaKey] = delMeta
+							delCopy := delEvt
+							items = append(items, storage.BatchCaptureItem{
+								Event:      &delCopy,
+								RowMeta:    delMeta,
+								MarkOrigin: true,
+							})
+							ts = e.Clock().Now()
+						}
 					}
 				}
 				if afterMatched {
@@ -352,6 +386,7 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 						OldOwnerNodeID: oldOwner,
 						OriginNodeID:   e.nodeID,
 						OriginLevel:    myLevel,
+						OriginPriority: myPriority,
 						Hops:           []string{e.nodeID},
 						HLC:            ts,
 						BaseHLC:        baseHLC,
@@ -394,12 +429,13 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 				PKColumn:      rule.PrimaryKey,
 				PKValue:       rc.PKValue,
 				OwnerNodeID:   oldOwner,
-				OriginNodeID:  e.nodeID,
-				OriginLevel:   myLevel,
-				Hops:          []string{e.nodeID},
-				HLC:           ts,
-				BaseHLC:       baseHLC,
-				BeforeData:    rule.ProjectColumns(rc.BeforeData),
+				OriginNodeID:   e.nodeID,
+				OriginLevel:    myLevel,
+				OriginPriority: myPriority,
+				Hops:           []string{e.nodeID},
+				HLC:            ts,
+				BaseHLC:        baseHLC,
+				BeforeData:     rule.ProjectColumns(rc.BeforeData),
 				ConfigVersion: cfg.Version,
 				CreatedAt:     time.Now(),
 			}
@@ -433,21 +469,22 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 			sort.Strings(revokeTargets)
 			if len(revokeTargets) > 0 {
 				evt := model.SyncEvent{
-					EventID:       primaryEventID,
-					TableName:     rc.TableName,
-					Op:            model.OpRevokeDelete,
-					PKColumn:      rule.PrimaryKey,
-					PKValue:       rc.PKValue,
-					OwnerNodeID:   oldOwner,
-					TargetNodes:   revokeTargets,
-					OriginNodeID:  e.nodeID,
-					OriginLevel:   myLevel,
-					Hops:          []string{e.nodeID},
-					HLC:           ts,
-					BaseHLC:       baseHLC,
-					BeforeData:    rule.ProjectColumns(rc.BeforeData),
-					ConfigVersion: cfg.Version,
-					CreatedAt:     time.Now(),
+					EventID:        primaryEventID,
+					TableName:      rc.TableName,
+					Op:             model.OpRevokeDelete,
+					PKColumn:       rule.PrimaryKey,
+					PKValue:        rc.PKValue,
+					OwnerNodeID:    oldOwner,
+					TargetNodes:    revokeTargets,
+					OriginNodeID:   e.nodeID,
+					OriginLevel:    myLevel,
+					OriginPriority: myPriority,
+					Hops:           []string{e.nodeID},
+					HLC:            ts,
+					BaseHLC:        baseHLC,
+					BeforeData:     rule.ProjectColumns(rc.BeforeData),
+					ConfigVersion:  cfg.Version,
+					CreatedAt:      time.Now(),
 				}
 				proceed, err := e.runBeforeEmit(ctx, &evt)
 				if err != nil {
@@ -479,6 +516,7 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 		if rc.Op == model.OpUpdate && beforeMatched && len(changedCols) == 0 {
 			continue
 		}
+		projAfter = e.mergeLiveUntouchedColumns(ctx, rule, rc, meta, projAfter, changedCols)
 
 		// Case 3: Ownership migration -> emit REVOKE_DELETE to old subtree + UPSERT to new subtree (also handles clearing owner to NULL/empty)
 		if rc.Op == model.OpUpdate && rule.ScopeType == rules.ScopeSubtreeRouted && oldOwner != "" && oldOwner != newOwner {
@@ -502,6 +540,7 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 					TargetNodes:    revokeTargets,
 					OriginNodeID:   e.nodeID,
 					OriginLevel:    myLevel,
+					OriginPriority: myPriority,
 					Hops:           []string{e.nodeID},
 					HLC:            ts,
 					BaseHLC:        baseHLC,
@@ -526,7 +565,7 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 		}
 
 		op := rc.Op
-		if rc.Op == model.OpUpdate && !beforeMatched {
+		if rc.Op == model.OpUpdate && len(rule.RowFilters) > 0 && !beforeMatched {
 			op = model.OpInsert
 			changedCols = allKeys(projAfter)
 		}
@@ -541,6 +580,7 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 			OldOwnerNodeID: oldOwner,
 			OriginNodeID:   e.nodeID,
 			OriginLevel:    myLevel,
+			OriginPriority: myPriority,
 			Hops:           []string{e.nodeID},
 			HLC:            ts,
 			BaseHLC:        baseHLC,
@@ -586,13 +626,17 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 			return cErr
 		}
 		var originMarked int64
+		ringBatch := make([]model.SyncEvent, 0, len(items))
 		for _, it := range items {
 			if it.MarkOrigin {
 				originMarked++
 			}
 			if it.Event != nil && it.Event.SeqID > 0 {
-				e.outboxRing.Push(*it.Event)
+				ringBatch = append(ringBatch, *it.Event)
 			}
+		}
+		if len(ringBatch) > 0 {
+			e.outboxRing.Push(ringBatch...)
 		}
 		if originMarked > 0 {
 			e.appliedCountDelta.Add(originMarked)
@@ -623,6 +667,7 @@ func (e *NodeEngine) captureLocalChangesBatch(ctx context.Context, batchDB stora
 }
 
 type preparedBatchItem struct {
+	rawEvent           model.SyncEvent
 	item               storage.BatchApplyItem
 	autoConflict       *model.ConflictRecord
 	closePendingRepair bool
@@ -668,7 +713,7 @@ func (e *NodeEngine) applyBatchFast(ctx context.Context, batchDB storage.BatchCa
 			dlqPayload := evt
 			dlqPayload.ReceivedFrom = fromNodeID
 			dlqRec := model.DLQRecord{
-				DLQID:      uuid.NewString(),
+				DLQID:      e.dlqRecordID(evt.EventID),
 				EventID:    evt.EventID,
 				TableName:  evt.TableName,
 				PKValue:    evt.PKValue,
@@ -755,54 +800,71 @@ func (e *NodeEngine) applyDMLSegment(ctx context.Context, batchDB storage.BatchC
 	}
 
 	hasInternalFK := false
+	var selfRefTables map[string]bool
 	var fkDeps map[string][]string
-	if len(tables) > 1 {
+	if len(tables) >= 1 {
 		fkDeps = e.GetFKDepsCached(ctx)
 		for _, child := range tables {
 			for _, parent := range fkDeps[child] {
-				if parent != child && tableSet[parent] {
+				if parent == child {
+					if selfRefTables == nil {
+						selfRefTables = make(map[string]bool)
+					}
+					selfRefTables[child] = true
+				} else if tableSet[parent] {
 					hasInternalFK = true
-					break
 				}
 			}
-			if hasInternalFK {
-				break
-			}
 		}
 	}
 
-	if !hasInternalFK {
-		return e.applyDMLParallelShards(ctx, batchDB, cfg, fromNodeID, events, resp)
-	}
-
-	// Check if any (table, pk) has both delete and non-delete in the exact same batch;
-	// if so, preserve arrival order sequentially to avoid reordering a delete+reinsert of the same PK.
-	pkOps := make(map[string]uint8, len(events))
-	samePKMixed := false
-	for _, evt := range events {
-		k := evt.TableName + "\x00" + evt.PKValue
-		if evt.Op == model.OpDelete || evt.Op == model.OpRevokeDelete {
-			pkOps[k] |= 2
-		} else {
-			pkOps[k] |= 1
-		}
-		if pkOps[k] == 3 {
-			samePKMixed = true
-			break
-		}
-	}
-	if samePKMixed {
+	runOrderedSingleShard := func(seg []model.SyncEvent) error {
 		releaseSlot, semErr := e.acquireApplyShardSlot(ctx)
 		if semErr != nil {
 			return semErr
 		}
-		sResp, err := e.applyShard(ctx, batchDB, cfg, fromNodeID, events)
+		sResp, err := e.applyShardOrdered(ctx, batchDB, cfg, fromNodeID, seg, true)
 		releaseSlot()
 		mergePushResponse(resp, sResp)
 		return err
 	}
 
-	fkLevels := storage.ComputeFKLevels(tables, fkDeps)
+	// Check if ANY table has both delete and non-delete in the exact same batch BEFORE parallel sharding;
+	// if so, preserve arrival order sequentially to avoid reordering a delete+reinsert of the same PK,
+	// a PK update split (DELETE oldPK + INSERT newPK), or a secondary UNIQUE key delete+insert!
+	tableOps := make(map[string]uint8, len(tables))
+	sameTableMixed := false
+	for _, evt := range events {
+		if evt.Op == model.OpDelete || evt.Op == model.OpRevokeDelete {
+			tableOps[evt.TableName] |= 2
+		} else {
+			tableOps[evt.TableName] |= 1
+		}
+		if tableOps[evt.TableName] == 3 {
+			sameTableMixed = true
+			break
+		}
+	}
+	if sameTableMixed {
+		return runOrderedSingleShard(events)
+	}
+
+	if !hasInternalFK {
+		if len(selfRefTables) > 0 {
+			// Self-referencing FK tables MUST execute in arrival order with PreserveOrder=true so
+			// parent inserts precede child inserts and child deletes precede parent deletes without
+			// PK-ascending coalescing triggering MySQL 1451/1452 or PG RESTRICT 23503!
+			return runOrderedSingleShard(events)
+		}
+		return e.applyDMLParallelShards(ctx, batchDB, cfg, fromNodeID, events, resp)
+	}
+
+	fkLevels, hasFKCycle := storage.ComputeFKLevelsChecked(tables, fkDeps)
+	// Multi-table FK cycles (e.g. departments.manager_id <-> employees.dept_id) cannot be safely
+	// reordered by static level without breaking intra-batch causal updates; replay sequentially in arrival order.
+	if hasFKCycle {
+		return runOrderedSingleShard(events)
+	}
 	maxLevel := 0
 	for _, lvl := range fkLevels {
 		if lvl > maxLevel {
@@ -811,8 +873,12 @@ func (e *NodeEngine) applyDMLSegment(ctx context.Context, batchDB storage.BatchC
 	}
 	upsertsByLevel := make([][]model.SyncEvent, maxLevel+1)
 	deletesByLevel := make([][]model.SyncEvent, maxLevel+1)
+	levelHasSelfRef := make([]bool, maxLevel+1)
 	for _, evt := range events {
 		lvl := fkLevels[evt.TableName]
+		if selfRefTables[evt.TableName] {
+			levelHasSelfRef[lvl] = true
+		}
 		if evt.Op == model.OpDelete || evt.Op == model.OpRevokeDelete {
 			deletesByLevel[lvl] = append(deletesByLevel[lvl], evt)
 		} else {
@@ -825,6 +891,12 @@ func (e *NodeEngine) applyDMLSegment(ctx context.Context, batchDB storage.BatchC
 		if len(upsertsByLevel[lvl]) == 0 {
 			continue
 		}
+		if levelHasSelfRef[lvl] {
+			if err := runOrderedSingleShard(upsertsByLevel[lvl]); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := e.applyDMLParallelShards(ctx, batchDB, cfg, fromNodeID, upsertsByLevel[lvl], resp); err != nil {
 			return err
 		}
@@ -832,6 +904,12 @@ func (e *NodeEngine) applyDMLSegment(ctx context.Context, batchDB storage.BatchC
 	// 2. Children before parents for DELETE/REVOKE_DELETE
 	for lvl := maxLevel; lvl >= 0; lvl-- {
 		if len(deletesByLevel[lvl]) == 0 {
+			continue
+		}
+		if levelHasSelfRef[lvl] {
+			if err := runOrderedSingleShard(deletesByLevel[lvl]); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := e.applyDMLParallelShards(ctx, batchDB, cfg, fromNodeID, deletesByLevel[lvl], resp); err != nil {
@@ -996,6 +1074,10 @@ func (e *NodeEngine) runPostCommitActions(ctx context.Context, post *postCommitA
 }
 
 func (e *NodeEngine) applyShard(ctx context.Context, batchDB storage.BatchCapableAdapter, cfg *model.ClusterConfig, fromNodeID string, events []model.SyncEvent) (*model.PushResponse, error) {
+	return e.applyShardOrdered(ctx, batchDB, cfg, fromNodeID, events, false)
+}
+
+func (e *NodeEngine) applyShardOrdered(ctx context.Context, batchDB storage.BatchCapableAdapter, cfg *model.ClusterConfig, fromNodeID string, events []model.SyncEvent, preserveOrder bool) (*model.PushResponse, error) {
 	resp := &model.PushResponse{NodeID: e.nodeID}
 
 	// 1. Bulk prefetch RowMeta under striped per-(table, pk) locks to eliminate concurrent ApplyBatch TOCTOU races!
@@ -1010,7 +1092,7 @@ func (e *NodeEngine) applyShard(ctx context.Context, batchDB storage.BatchCapabl
 	}
 	post := &postCommitActions{}
 	unlockKeys := e.lockApplyKeys(lockKeyList)
-	err := e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events, resp, post)
+	err := e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events, resp, post, preserveOrder)
 	unlockKeys()
 
 	// Execute all post-commit hooks / WS relay pushes / audit writes OUTSIDE applyKeyLocks!
@@ -1023,7 +1105,7 @@ func (e *NodeEngine) applyShard(ctx context.Context, batchDB storage.BatchCapabl
 
 // applyShardLocked executes row-meta prefetch, conflict evaluation, and bulk atomic commit
 // assuming the caller ALREADY holds applyKeyLocks for all (table, pk) pairs in events.
-func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.BatchCapableAdapter, cfg *model.ClusterConfig, fromNodeID string, events []model.SyncEvent, resp *model.PushResponse, post *postCommitActions) error {
+func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.BatchCapableAdapter, cfg *model.ClusterConfig, fromNodeID string, events []model.SyncEvent, resp *model.PushResponse, post *postCommitActions, preserveOrder bool) error {
 	// A failed target condition cannot leave speculative state for a later event on the key.
 	if len(events) > 1 {
 		start := 0
@@ -1032,22 +1114,47 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 				continue
 			}
 			if i > start {
-				if err := e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[start:i], resp, post); err != nil {
+				if err := e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[start:i], resp, post, preserveOrder); err != nil {
 					return err
 				}
 			}
-			if err := e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[i:i+1], resp, post); err != nil {
+			if err := e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[i:i+1], resp, post, preserveOrder); err != nil {
 				return err
 			}
 			start = i + 1
 		}
 		if start > 0 {
 			if start < len(events) {
-				return e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[start:], resp, post)
+				return e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[start:], resp, post, preserveOrder)
 			}
 			return nil
 		}
 	}
+
+	// Re-check _sync_applied_events INSIDE applyKeyLocks so concurrent WS+HTTP / Diamond delivery of the
+	// same EventID can NEVER pass BatchCheckApplied before locking, evaluate stale conflicts, or corrupt rowState!
+	shardIDs := make([]string, len(events))
+	for i, evt := range events {
+		shardIDs[i] = evt.EventID
+	}
+	lockedApplied, err := batchDB.BatchCheckApplied(ctx, shardIDs)
+	if err != nil {
+		return err
+	}
+	filteredEvents := make([]model.SyncEvent, 0, len(events))
+	seenLocked := make(map[string]bool, len(events))
+	for _, evt := range events {
+		if lockedApplied[evt.EventID] || seenLocked[evt.EventID] {
+			resp.SkippedIdemp++
+			continue
+		}
+		seenLocked[evt.EventID] = true
+		filteredEvents = append(filteredEvents, evt)
+	}
+	if len(filteredEvents) == 0 {
+		return nil
+	}
+	events = filteredEvents
 
 	pksByTable := make(map[string][]string)
 	pkSeen := make(map[string]bool, len(events))
@@ -1074,8 +1181,33 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 	rowState := make(map[string]map[string]any)
 	rowLoaded := make(map[string]bool)
 
-	// Bulk-prefetch existing business rows in 1 WHERE pk IN (...) query per table for FIELD_MERGE & concurrent conflicts,
+	// Deduplicate rule resolution across the shard by (table, sourceTable, pkCol) so a 500-event
+	// Graph batch allocates at most 1 *SyncRule per table instead of 500!
+	type ruleLookupKey struct {
+		table       string
+		sourceTable string
+		pkCol       string
+	}
+	shardRuleCache := make(map[ruleLookupKey]*rules.SyncRule, 4)
+	resolveShardRule := func(evt model.SyncEvent) (*rules.SyncRule, bool) {
+		rk := ruleLookupKey{table: evt.TableName, sourceTable: evt.SourceTable, pkCol: evt.PKColumn}
+		if cached, found := shardRuleCache[rk]; found {
+			return cached, cached != nil
+		}
+		r, ok := e.resolveApplyRule(ctx, cfg, evt)
+		if !ok {
+			shardRuleCache[rk] = nil
+			return nil, false
+		}
+		shardRuleCache[rk] = r
+		return r, true
+	}
+
+	// Bulk-prefetch existing business rows in 1 WHERE pk IN (...) query per table for FIELD_MERGE,
+	// TARGET_WINS, MANUAL_REVIEW, concurrent conflicts, and OpDelete/TARGET_WINS OpRevokeDelete,
 	// eliminating up to 500 N+1 GetRowByPK round-trips per batch!
+	resolvedRules := make([]*rules.SyncRule, len(events))
+	resolvedRuleDone := make([]bool, len(events))
 	if rowLookupDB, ok := e.db.(storage.BatchRowLookupAdapter); ok && len(events) > 1 {
 		type tblPKGroup struct {
 			table string
@@ -1084,12 +1216,19 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 		}
 		var groups map[string]*tblPKGroup
 		seenNeed := make(map[string]bool)
-		for _, evt := range events {
-			if evt.Op == model.OpDelete || evt.Op == model.OpRevokeDelete || evt.Op == model.OpRepairUpsert || evt.OriginNodeID == e.nodeID {
+		for i, evt := range events {
+			if evt.Op == model.OpRepairUpsert || evt.OriginNodeID == e.nodeID {
 				continue
 			}
-			rule, ok := e.GetRule(evt.TableName)
+			rule, ok := resolveShardRule(evt)
+			resolvedRuleDone[i] = true
+			if ok {
+				resolvedRules[i] = rule
+			}
 			if !ok || !rule.Enabled {
+				continue
+			}
+			if evt.Op == model.OpRevokeDelete && rule.ConflictStrategy != rules.ConflictTargetWins {
 				continue
 			}
 			mk := evt.TableName + "\x00" + evt.PKValue
@@ -1102,8 +1241,11 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 				BaseHLC:    evt.BaseHLC,
 				OriginNode: evt.OriginNodeID,
 			}
-			if !conflict.DetectConcurrent(localMeta, incoming) &&
-				!(rule.ConflictStrategy == rules.ConflictFieldMerge && localMeta != nil && !localMeta.LastHLC.IsZero()) {
+			if evt.Op != model.OpRevokeDelete &&
+				!conflict.DetectConcurrent(localMeta, incoming) &&
+				rule.ConflictStrategy != rules.ConflictTargetWins &&
+				rule.ConflictStrategy != rules.ConflictManualReview &&
+				!(rule.ConflictStrategy == rules.ConflictFieldMerge && (evt.Op == model.OpUpdate || (localMeta != nil && !localMeta.LastHLC.IsZero()))) {
 				continue
 			}
 			seenNeed[mk] = true
@@ -1144,9 +1286,29 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 	}
 
 	prepared := make([]preparedBatchItem, 0, len(events))
+	quarantinedKeys := make(map[string]bool)
 	var casColTypes map[string]map[string]storage.LogicalType
 
 	makeRelay := func(rule *rules.SyncRule, evt model.SyncEvent) *model.SyncEvent {
+		if cfg.IsGraphMode() {
+			inEdgeID := incomingEdgeFromContext(ctx)
+			if inEdgeID == "" {
+				inEdgeID = evt.EdgeID
+			}
+			if !e.needsRelayForGraph(cfg, inEdgeID, fromNodeID, evt) {
+				return nil
+			}
+			relayed := evt
+			relayed.SeqID = 0
+			relayed.ReceivedFrom = fromNodeID
+			relayed.SourceEdgeID = inEdgeID
+			relayed.EdgeID = ""
+			relayed.Hops = append(append([]string(nil), evt.Hops...), e.nodeID)
+			relayed.ExpectedTargetHash = ""
+			relayed.ExpectedAbsent = false
+			relayed.ExpectedHashVersion = 0
+			return &relayed
+		}
 		if !e.needsRelayEvent(cfg.Topology, fromNodeID, rule, evt) {
 			return nil
 		}
@@ -1166,10 +1328,18 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 		if storage.IsTransientDBError(cause) {
 			return fmt.Errorf("transient DB error applying %s (%s/%s): %w", evt.EventID, evt.TableName, evt.PKValue, cause)
 		}
+		// Flush preceding healthy items BEFORE persisting DLQ so causal ordering and lease fencing
+		// are never inverted if an earlier uncommitted item fails transiently or hits ErrLeaseFenced!
+		if len(prepared) > 0 {
+			if fErr := e.commitPreparedWithBinarySplit(ctx, batchDB, cfg, fromNodeID, prepared, resp, quarantinedKeys, post); fErr != nil {
+				return fErr
+			}
+			prepared = prepared[:0]
+		}
 		dlqPayload := evt
 		dlqPayload.ReceivedFrom = fromNodeID
 		dlqRec := model.DLQRecord{
-			DLQID:      uuid.NewString(),
+			DLQID:      e.dlqRecordID(evt.EventID),
 			EventID:    evt.EventID,
 			TableName:  evt.TableName,
 			PKValue:    evt.PKValue,
@@ -1189,11 +1359,19 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 		return nil
 	}
 
-	for _, rawEvt := range events {
+	for idx, rawEvt := range events {
 		evt := rawEvt
-		rule, ok := e.GetRule(evt.TableName)
+		var rule *rules.SyncRule
+		var ok bool
+		if resolvedRuleDone[idx] {
+			rule = resolvedRules[idx]
+			ok = rule != nil
+		} else {
+			rule, ok = resolveShardRule(evt)
+		}
 		if !ok || !rule.Enabled {
 			prepared = append(prepared, preparedBatchItem{
+				rawEvent: rawEvt,
 				item: storage.BatchApplyItem{
 					Event:       evt,
 					Action:      "RULE_DISABLED",
@@ -1203,22 +1381,30 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 			resp.SkippedIdemp++
 			continue
 		}
-		effEvt, allowed, oldRevokeTargets := e.reEvaluateEventUnderActiveRule(ctx, cfg, rule, evt)
-		if !allowed {
-			prepared = append(prepared, preparedBatchItem{
-				item: storage.BatchApplyItem{
-					Event:       evt,
-					Action:      "SCOPE_FILTERED",
-					ApplyStatus: "SCOPE_FILTERED",
-				},
-			})
-			resp.SkippedIdemp++
-			continue
-		}
-		evt = effEvt
-		if len(oldRevokeTargets) > 0 && containsString(oldRevokeTargets, e.nodeID) {
-			evt = buildCrossVersionScopeRevoke(cfg.Version, e.nodeID, evt, oldRevokeTargets)
-			evt.EventID = effEvt.EventID
+		var crossVersionRelaySource *model.SyncEvent
+		if !cfg.IsGraphMode() {
+			effEvt, allowed, oldRevokeTargets := e.reEvaluateEventUnderActiveRule(ctx, cfg, rule, evt)
+			if !allowed {
+				prepared = append(prepared, preparedBatchItem{
+					rawEvent: rawEvt,
+					item: storage.BatchApplyItem{
+						Event:       evt,
+						Action:      "SCOPE_FILTERED",
+						ApplyStatus: "SCOPE_FILTERED",
+					},
+				})
+				resp.SkippedIdemp++
+				continue
+			}
+			evt = effEvt
+			if len(oldRevokeTargets) > 0 && containsString(oldRevokeTargets, e.nodeID) {
+				// Preserve the original effEvt for upstream/sibling relay to the NEW owner subtree
+				// while applying local REVOKE_DELETE on this node (prevents dropping valid rows on intermediate nodes!).
+				origCopy := effEvt
+				crossVersionRelaySource = &origCopy
+				evt = buildCrossVersionScopeRevoke(cfg.Version, e.nodeID, effEvt, oldRevokeTargets)
+				evt.EventID = effEvt.EventID
+			}
 		}
 
 		// Run pluggable BeforeApply interceptors (field masking, redaction, audit, filtering).
@@ -1227,10 +1413,14 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 			if err := quarantineSingle(evt, intErr); err != nil {
 				return err
 			}
+			if len(quarantinedKeys) > 0 && idx+1 < len(events) {
+				return e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[idx+1:], resp, post, preserveOrder)
+			}
 			continue
 		}
 		if !proceed {
 			prepared = append(prepared, preparedBatchItem{
+				rawEvent: rawEvt,
 				item: storage.BatchApplyItem{
 					Event:       evt,
 					Action:      "INTERCEPTED",
@@ -1241,13 +1431,20 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 			continue
 		}
 
-		shouldApplyHere := rules.NodeInEventScope(cfg.Topology, rule, e.nodeID, evt.Op, evt.OwnerNodeID, evt.OriginNodeID, evt.TargetNodes)
+		shouldApplyHere := true
+		if !cfg.IsGraphMode() {
+			shouldApplyHere = rules.NodeInEventScope(cfg.Topology, rule, e.nodeID, evt.Op, evt.OwnerNodeID, evt.OriginNodeID, evt.TargetNodes)
+		}
 		relayEvt := makeRelay(rule, evt)
+		if crossVersionRelaySource != nil {
+			relayEvt = makeRelay(rule, *crossVersionRelaySource)
+		}
 
 		if evt.OriginNodeID == e.nodeID {
 			// Origin-side repair relay seed: skip business DML so excluded columns stay untouched,
 			// record ORIGIN idempotency, and atomically enqueue relayEvt for other branches in targetScope.
 			prepared = append(prepared, preparedBatchItem{
+				rawEvent: rawEvt,
 				item: storage.BatchApplyItem{
 					Event:       evt,
 					Action:      "ORIGIN",
@@ -1260,6 +1457,7 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 
 		if !shouldApplyHere {
 			prepared = append(prepared, preparedBatchItem{
+				rawEvent: rawEvt,
 				item: storage.BatchApplyItem{
 					Event:       evt,
 					Action:      "RELAY_ONLY",
@@ -1279,6 +1477,9 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 				if qErr := quarantineSingle(evt, err); qErr != nil {
 					return qErr
 				}
+				if len(quarantinedKeys) > 0 && idx+1 < len(events) {
+					return e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[idx+1:], resp, post, preserveOrder)
+				}
 				continue
 			}
 		}
@@ -1287,6 +1488,7 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 		localMeta := metaState[metaKey]
 		if !canApplyScopeRevoke(evt, localMeta) {
 			prepared = append(prepared, preparedBatchItem{
+				rawEvent: rawEvt,
 				item: storage.BatchApplyItem{
 					Event:       evt,
 					Action:      "SCOPE_FILTERED",
@@ -1299,8 +1501,8 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 		}
 
 		// REPAIR_UPSERT & REVOKE_DELETE bypass manual conflict queues for deterministic convergence,
-		// while enforcing optional CAS guards (protecting concurrent direct business writes after compare)
-		// AND HLC monotonicity so a stale delayed REVOKE_DELETE never deletes a newer write!
+		// while enforcing optional CAS guards (protecting concurrent direct business writes after compare),
+		// TARGET_WINS local-edit protection, AND HLC monotonicity so a stale delayed REVOKE_DELETE never deletes a newer write!
 		if evt.Op == model.OpRepairUpsert || evt.Op == model.OpRevokeDelete {
 			var checkTarget func(map[string]any) bool
 			if hasRepairCondition(evt) {
@@ -1313,6 +1515,9 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 					if rErr != nil {
 						if qErr := quarantineSingle(evt, rErr); qErr != nil {
 							return qErr
+						}
+						if len(quarantinedKeys) > 0 && idx+1 < len(events) {
+							return e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[idx+1:], resp, post, preserveOrder)
 						}
 						continue
 					}
@@ -1338,17 +1543,84 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 					continue
 				}
 			}
+			// Under TARGET_WINS, protect locally modified/owned target rows from unguarded OpRevokeDelete (e.g. filter exit).
+			if evt.Op == model.OpRevokeDelete && checkTarget == nil && rule.ConflictStrategy == rules.ConflictTargetWins {
+				var liveRow map[string]any
+				if rowLoaded[metaKey] {
+					liveRow = rowState[metaKey]
+				} else {
+					var rErr error
+					liveRow, rErr = e.db.GetRowByPK(ctx, evt.TableName, evt.PKColumn, evt.PKValue)
+					if rErr != nil {
+						if storage.IsTransientDBError(rErr) {
+							return rErr
+						}
+						if qErr := quarantineSingle(evt, rErr); qErr != nil {
+							return qErr
+						}
+						if len(quarantinedKeys) > 0 && idx+1 < len(events) {
+							return e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[idx+1:], resp, post, preserveOrder)
+						}
+						continue
+					}
+					rowState[metaKey] = liveRow
+					rowLoaded[metaKey] = true
+				}
+				if liveRow != nil {
+					res := conflict.Get(rules.ConflictTargetWins).Resolve(liveRow, localMeta, conflict.IncomingEvent{
+						EventID:        evt.EventID,
+						Op:             model.OpDelete,
+						HLC:            evt.HLC,
+						BaseHLC:        evt.BaseHLC,
+						OriginNode:     evt.OriginNodeID,
+						OriginLevel:    evt.OriginLevel,
+						OriginPriority: evt.OriginPriority,
+						BeforeData:     evt.BeforeData,
+					})
+					if res.Action == conflict.ActionKeepLocal {
+						prepared = append(prepared, preparedBatchItem{
+							rawEvent: rawEvt,
+							item: storage.BatchApplyItem{
+								Event:       evt,
+								Action:      string(conflict.ActionKeepLocal),
+								ApplyStatus: string(conflict.ActionKeepLocal),
+								NewMeta:     localMeta,
+								RelayEvent:  nil,
+							},
+						})
+						continue
+					}
+				}
+			}
+			// ONLY force-bump HLC when a live CAS condition (`checkTarget != nil`) was verified.
+			// For authoritative REVOKE_DELETE (SOURCE_WINS / higher priority / higher level) with checkTarget == nil,
+			// allow bypassing the local HLC rejection gate while PRESERVING the original source evt.HLC!
+			// Never overwrite evt.HLC with the receiver's faster local clock while keeping OriginNodeID == source,
+			// or subsequent same-origin source writes (at source wall-clock < receiver clock) would be dropped as stale!
+			authoritativeRevoke := evt.Op == model.OpRevokeDelete && checkTarget == nil &&
+				localMeta != nil && !localMeta.LastHLC.IsZero() && !evt.HLC.IsZero() && hlc.Compare(evt.HLC, localMeta.LastHLC) < 0 &&
+				evt.OriginNodeID != localMeta.LastOriginNode &&
+				(rule.ConflictStrategy == rules.ConflictSourceWins ||
+					(rule.ConflictStrategy == rules.ConflictNodePriorityWins && evt.OriginPriority > localMeta.LastOriginPriority) ||
+					(rule.ConflictStrategy == rules.ConflictHigherLevelWins && evt.OriginLevel < localMeta.LastOriginLevel) ||
+					(rule.ConflictStrategy == rules.ConflictLowerLevelWins && evt.OriginLevel > localMeta.LastOriginLevel))
+			casBumpedHLC := false
 			if checkTarget != nil && localMeta != nil && hlc.Compare(evt.HLC, localMeta.LastHLC) < 0 {
 				// Capture at the target can assign an HLC after the repair plan was created.
-				// The condition will still be checked against the live row in the write transaction.
+				// For CAS repairs, the condition will still be checked against the live row in the write transaction.
 				e.Clock().Update(localMeta.LastHLC)
 				evt.HLC = e.Clock().Now()
+				casBumpedHLC = true
 				if relayEvt != nil {
 					relayEvt.HLC = evt.HLC
 				}
 			}
-			if localMeta != nil && !localMeta.LastHLC.IsZero() && !evt.HLC.IsZero() && hlc.Compare(evt.HLC, localMeta.LastHLC) < 0 {
+			if !authoritativeRevoke && localMeta != nil && !localMeta.LastHLC.IsZero() && !evt.HLC.IsZero() && hlc.Compare(evt.HLC, localMeta.LastHLC) < 0 {
+				if cfg.IsGraphMode() {
+					relayEvt = nil
+				}
 				prepared = append(prepared, preparedBatchItem{
+					rawEvent: rawEvt,
 					item: storage.BatchApplyItem{
 						Event:       evt,
 						Action:      string(conflict.ActionKeepLocal),
@@ -1369,15 +1641,27 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 				}
 				stamps[conflict.DeletedMetaSentinel] = conflict.ColStamp{HLC: evt.HLC, OriginNode: evt.OriginNodeID, OriginLevel: evt.OriginLevel}
 			}
+			metaOrigin := evt.OriginNodeID
+			metaLevel := evt.OriginLevel
+			metaPriority := evt.OriginPriority
+			if casBumpedHLC {
+				// When re-stamping evt.HLC from this receiver's faster local clock, record receiver
+				// as LastOriginNode so subsequent legitimate writes from evt.OriginNodeID evaluate
+				// as concurrent rather than same-origin stale on unidirectional edges!
+				metaOrigin = e.nodeID
+				metaLevel = e.NodeLevel()
+				metaPriority = e.NodePriority()
+			}
 			newMeta := &conflict.RowMeta{
-				TableName:       evt.TableName,
-				PKValue:         evt.PKValue,
-				LastHLC:         evt.HLC,
-				LastOriginNode:  evt.OriginNodeID,
-				LastOriginLevel: evt.OriginLevel,
-				LastEventID:     evt.EventID,
-				ColStamps:       stamps,
-				OwnerNodeID:     e.resolveAppliedOwner(rule, cfg.Topology, evt, localMeta, conflict.ActionApplyRemote, evt.OriginNodeID),
+				TableName:          evt.TableName,
+				PKValue:            evt.PKValue,
+				LastHLC:            evt.HLC,
+				LastOriginNode:     metaOrigin,
+				LastOriginLevel:    metaLevel,
+				LastOriginPriority: metaPriority,
+				LastEventID:        evt.EventID,
+				ColStamps:          stamps,
+				OwnerNodeID:        e.resolveAppliedOwner(rule, cfg.Topology, evt, localMeta, conflict.ActionApplyRemote, evt.OriginNodeID),
 			}
 			metaState[metaKey] = newMeta
 			if evt.Op == model.OpRevokeDelete {
@@ -1388,14 +1672,16 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 				rowLoaded[metaKey] = true
 			}
 			prepared = append(prepared, preparedBatchItem{
+				rawEvent: rawEvt,
 				item: storage.BatchApplyItem{
-					Event:       evt,
-					Action:      string(conflict.ActionApplyRemote),
-					ApplyStatus: string(conflict.ActionApplyRemote),
-					FinalData:   preparedAfter,
-					NewMeta:     newMeta,
-					RelayEvent:  relayEvt,
-					CheckTarget: checkTarget,
+					Event:         evt,
+					Action:        string(conflict.ActionApplyRemote),
+					ApplyStatus:   string(conflict.ActionApplyRemote),
+					FinalData:     preparedAfter,
+					NewMeta:       newMeta,
+					RelayEvent:    relayEvt,
+					CheckTarget:   checkTarget,
+					PreserveOrder: preserveOrder,
 				},
 				closePendingRepair: true,
 			})
@@ -1403,22 +1689,29 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 		}
 
 		incoming := conflict.IncomingEvent{
-			EventID:     evt.EventID,
-			Op:          evt.Op,
-			HLC:         evt.HLC,
-			BaseHLC:     evt.BaseHLC,
-			OriginNode:  evt.OriginNodeID,
-			OriginLevel: evt.OriginLevel,
-			AfterData:   preparedAfter,
-			ChangedCols: evt.ChangedCols,
+			EventID:        evt.EventID,
+			Op:             evt.Op,
+			HLC:            evt.HLC,
+			BaseHLC:        evt.BaseHLC,
+			OriginNode:     evt.OriginNodeID,
+			OriginLevel:    evt.OriginLevel,
+			OriginPriority: evt.OriginPriority,
+			BeforeData:     evt.BeforeData,
+			AfterData:      preparedAfter,
+			ChangedCols:    evt.ChangedCols,
 		}
 
 		// Lazy GetRowByPK:
-		// - For row-level strategies (HLC_LWW / HIGHER_LEVEL / LOWER_LEVEL / MANUAL): only load on concurrent conflict (0 reads on fast path!)
-		// - For FIELD_MERGE on an existing row: always load local row so per-column CRDT merge never reverts untouched columns!
+		// - For row-level strategies (HLC_LWW / HIGHER_LEVEL / LOWER_LEVEL): only load on concurrent conflict (0 reads on fast path!)
+		// - For FIELD_MERGE on UPDATE (including brownfield rows without _sync_row_meta!) or existing tracked rows:
+		//   always load local row so per-column CRDT merge never reverts untouched columns!
+		// - For TARGET_WINS & MANUAL_REVIEW: always load local row so unmanaged brownfield rows & pure-sink local edits are protected!
 		needLocalRow := conflict.DetectConcurrent(localMeta, incoming) ||
-			(rule.ConflictStrategy == rules.ConflictFieldMerge && localMeta != nil && !localMeta.LastHLC.IsZero() &&
-				evt.Op != model.OpDelete && evt.Op != model.OpRevokeDelete)
+			rule.ConflictStrategy == rules.ConflictTargetWins ||
+			rule.ConflictStrategy == rules.ConflictManualReview ||
+			(rule.ConflictStrategy == rules.ConflictFieldMerge &&
+				evt.Op != model.OpDelete && evt.Op != model.OpRevokeDelete &&
+				(evt.Op == model.OpUpdate || (localMeta != nil && !localMeta.LastHLC.IsZero())))
 		var localRow map[string]any
 		if needLocalRow {
 			if rowLoaded[metaKey] {
@@ -1433,6 +1726,9 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 					if qErr := quarantineSingle(evt, fmt.Errorf("read local row %s/%s: %w", evt.TableName, evt.PKValue, rErr)); qErr != nil {
 						return qErr
 					}
+					if len(quarantinedKeys) > 0 && idx+1 < len(events) {
+						return e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[idx+1:], resp, post, preserveOrder)
+					}
 					continue
 				}
 				rowState[metaKey] = localRow
@@ -1446,11 +1742,15 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 		if res.Action == conflict.ActionQueueManual {
 			// Flush preceding healthy batch items first so ordering stays clean, then persist conflict + mark applied+relay.
 			if len(prepared) > 0 {
-				quarantinedKeys := make(map[string]bool)
 				if err := e.commitPreparedWithBinarySplit(ctx, batchDB, cfg, fromNodeID, prepared, resp, quarantinedKeys, post); err != nil {
 					return err
 				}
 				prepared = prepared[:0]
+				// If flushing quarantined ANY poison event, re-enter applyShardLocked for the entire remaining
+				// suffix events[idx:] so metaState/rowState are cleanly reloaded from live DB state (never nil!).
+				if len(quarantinedKeys) > 0 {
+					return e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, events[idx:], resp, post, preserveOrder)
+				}
 			}
 			localHLC := ""
 			localNode := e.nodeID
@@ -1478,11 +1778,11 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 				Summary:     res.Summary,
 				CreatedAt:   time.Now(),
 			}
+			// Do NOT relay an unapplied MANUAL_REVIEW event downstream before operator resolution!
 			manualItem := []preparedBatchItem{{
 				item: storage.BatchApplyItem{
 					Event:           evt,
 					PendingConflict: &rec,
-					RelayEvent:      relayEvt,
 				},
 			}}
 			if err := e.commitPreparedWithBinarySplit(ctx, batchDB, cfg, fromNodeID, manualItem, resp, nil, post); err != nil {
@@ -1492,14 +1792,15 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 		}
 
 		newMeta := &conflict.RowMeta{
-			TableName:       evt.TableName,
-			PKValue:         evt.PKValue,
-			LastHLC:         res.WinnerHLC,
-			LastOriginNode:  res.WinnerOrigin,
-			LastOriginLevel: res.WinnerLevel,
-			LastEventID:     evt.EventID,
-			ColStamps:       res.UpdatedColStamps,
-			OwnerNodeID:     e.resolveAppliedOwner(rule, cfg.Topology, evt, localMeta, res.Action, res.WinnerOrigin),
+			TableName:          evt.TableName,
+			PKValue:            evt.PKValue,
+			LastHLC:            res.WinnerHLC,
+			LastOriginNode:     res.WinnerOrigin,
+			LastOriginLevel:    res.WinnerLevel,
+			LastOriginPriority: res.WinnerPriority,
+			LastEventID:        evt.EventID,
+			ColStamps:          res.UpdatedColStamps,
+			OwnerNodeID:        e.resolveAppliedOwner(rule, cfg.Topology, evt, localMeta, res.Action, res.WinnerOrigin),
 		}
 		metaState[metaKey] = newMeta
 		if res.Action == conflict.ActionApplyRemote || res.Action == conflict.ActionApplyMerged {
@@ -1545,21 +1846,35 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 			}
 		}
 
+		// Suppress relay when Graph mode rejects an event as ActionKeepLocal (prevents losing events from
+		// corrupting downstream SOURCE_WINS / heterogeneous-strategy edges!) or when TARGET_WINS keeps local state.
+		if res.Action == conflict.ActionKeepLocal && (cfg.IsGraphMode() || rule.ConflictStrategy == rules.ConflictTargetWins) {
+			relayEvt = nil
+		} else if res.Action == conflict.ActionApplyMerged && res.FinalData != nil && crossVersionRelaySource == nil {
+			// When FIELD_MERGE merges incoming touched columns onto local state, propagate the merged
+			// AfterData onward (preserving ChangedCols & HLC) so downstream row-level edges (SOURCE_WINS /
+			// HLC_LWW) do not overwrite preserved local columns with stale pre-merge values from evt.AfterData!
+			mergedEvt := evt
+			mergedEvt.AfterData = maps.Clone(res.FinalData)
+			relayEvt = makeRelay(rule, mergedEvt)
+		}
+
 		prepared = append(prepared, preparedBatchItem{
+			rawEvent: rawEvt,
 			item: storage.BatchApplyItem{
-				Event:       evt,
-				Action:      string(res.Action),
-				ApplyStatus: string(res.Action),
-				FinalData:   res.FinalData,
-				NewMeta:     newMeta,
-				RelayEvent:  relayEvt,
+				Event:         evt,
+				Action:        string(res.Action),
+				ApplyStatus:   string(res.Action),
+				FinalData:     res.FinalData,
+				NewMeta:       newMeta,
+				RelayEvent:    relayEvt,
+				PreserveOrder: preserveOrder,
 			},
 			autoConflict: autoRec,
 		})
 	}
 
 	if len(prepared) > 0 {
-		quarantinedKeys := make(map[string]bool)
 		if err := e.commitPreparedWithBinarySplit(ctx, batchDB, cfg, fromNodeID, prepared, resp, quarantinedKeys, post); err != nil {
 			return err
 		}
@@ -1568,12 +1883,12 @@ func (e *NodeEngine) applyShardLocked(ctx context.Context, batchDB storage.Batch
 }
 
 func (e *NodeEngine) filterTargetSchema(ctx context.Context, rule *rules.SyncRule, tableName string, data map[string]any) (map[string]any, error) {
-	targetCols, err := e.getTableColumnsCached(ctx, tableName, false)
+	targetCols, colSet, err := e.getTableColumnsAndSetCached(ctx, tableName, false)
 	if err != nil {
 		return nil, fmt.Errorf("inspect target table %s: %w", tableName, err)
 	}
 	if len(targetCols) == 0 {
-		targetCols, err = e.getTableColumnsCached(ctx, tableName, true)
+		targetCols, colSet, err = e.getTableColumnsAndSetCached(ctx, tableName, true)
 		if err != nil {
 			return nil, fmt.Errorf("inspect target table %s: %w", tableName, err)
 		}
@@ -1581,22 +1896,34 @@ func (e *NodeEngine) filterTargetSchema(ctx context.Context, rule *rules.SyncRul
 			return nil, fmt.Errorf("target table %s does not exist on node %s", tableName, e.nodeID)
 		}
 	}
-	filtered, dropped, err := storage.FilterColumnsForTargetWithDropped(data, targetCols, rule.SchemaMismatchPolicy)
-	if err != nil || e.hasUncheckedExtraColumn(tableName, data, filtered) {
-		if freshCols, fErr := e.getTableColumnsCached(ctx, tableName, true); fErr == nil && len(freshCols) > 0 {
-			filtered, dropped, err = storage.FilterColumnsForTargetWithDropped(data, freshCols, rule.SchemaMismatchPolicy)
-			if err == nil {
-				e.recordCheckedMissingColumns(tableName, data, filtered)
+	filtered, dropped, err := storage.FilterColumnsForTargetSetWithDropped(data, colSet, rule.SchemaMismatchPolicy)
+	if (err != nil || len(dropped) > 0) && e.hasUncheckedMissingList(tableName, dropped) {
+		if freshCols, freshSet, fErr := e.getTableColumnsAndSetCached(ctx, tableName, true); fErr == nil && len(freshCols) > 0 {
+			filtered, dropped, err = storage.FilterColumnsForTargetSetWithDropped(data, freshSet, rule.SchemaMismatchPolicy)
+			if len(dropped) > 0 {
+				e.recordCheckedMissingList(tableName, dropped)
 			}
 		}
-		if err != nil {
-			return nil, err
-		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	if len(dropped) > 0 && rule.SchemaMismatchPolicy != rules.SchemaSendToDLQ {
 		e.recordExtraColsDropped(tableName, dropped)
 	}
 	return filtered, nil
+}
+
+func isUnknownColumnSQLError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unknown column") ||
+		strings.Contains(msg, "error 1054") ||
+		strings.Contains(msg, "sqlstate 42703") ||
+		strings.Contains(msg, "has no column named") ||
+		strings.Contains(msg, "no such column")
 }
 
 // commitPreparedWithBinarySplit commits a slice of preparedBatchItems in ONE atomic Batch-TX.
@@ -1626,7 +1953,11 @@ func (e *NodeEngine) commitPreparedWithBinarySplit(ctx context.Context, batchDB 
 			for i := range items {
 				key := items[i].item.Event.TableName + "\x00" + items[i].item.Event.PKValue
 				if quarantinedKeys[key] {
-					if err := e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, []model.SyncEvent{items[i].item.Event}, resp, post); err != nil {
+					origEvt := items[i].rawEvent
+					if origEvt.EventID == "" {
+						origEvt = items[i].item.Event
+					}
+					if err := e.applyShardLocked(ctx, batchDB, cfg, fromNodeID, []model.SyncEvent{origEvt}, resp, post, items[i].item.PreserveOrder); err != nil {
 						return err
 					}
 				} else {
@@ -1659,10 +1990,14 @@ func (e *NodeEngine) commitPreparedWithBinarySplit(ctx context.Context, batchDB 
 			if aErr != nil {
 				return aErr
 			}
+			ringBatch := make([]model.SyncEvent, 0, len(items))
 			for i := range items {
 				if re := items[i].item.RelayEvent; re != nil && re.SeqID > 0 {
-					e.outboxRing.Push(*re)
+					ringBatch = append(ringBatch, *re)
 				}
+			}
+			if len(ringBatch) > 0 {
+				e.outboxRing.Push(ringBatch...)
 			}
 			return nil
 		})
@@ -1712,11 +2047,11 @@ func (e *NodeEngine) commitPreparedWithBinarySplit(ctx context.Context, batchDB 
 					e.InvalidateOwnerLookupRow(tbl, items[i].item.Event.PKValue, items[i].item.Event.BeforeData, items[i].item.FinalData)
 				}
 			}
-			if items[i].item.RelayEvent != nil {
+			if re := items[i].item.RelayEvent; re != nil && re.SeqID > 0 {
 				if post != nil {
-					post.relays = append(post.relays, *items[i].item.RelayEvent)
+					post.relays = append(post.relays, *re)
 				} else {
-					e.fireOutboxHook(*items[i].item.RelayEvent)
+					e.fireOutboxHook(*re)
 				}
 			}
 			if items[i].autoConflict != nil && bRes.Applied > 0 {
@@ -1749,6 +2084,41 @@ func (e *NodeEngine) commitPreparedWithBinarySplit(ctx context.Context, batchDB 
 		return fmt.Errorf("transient DB error committing batch of %d events: %w", len(items), err)
 	}
 
+	// Target DROP COLUMN schema-evolution self-heal: if ApplyRemoteBatchTx failed with an unknown-column
+	// SQL error (stale 30s colCache), invalidate colCache for the batch's tables and re-filter once before
+	// splitting/DLQ so healthy rows under IGNORE_EXTRA_COLS never get quarantined for 30 seconds!
+	if isUnknownColumnSQLError(err) {
+		refreshed := false
+		seenTbl := make(map[string]bool, 2)
+		for i := range items {
+			tbl := items[i].item.Event.TableName
+			if tbl == "" || seenTbl[tbl] {
+				continue
+			}
+			seenTbl[tbl] = true
+			e.invalidateTableColumnsCache(tbl)
+		}
+		retried := make([]preparedBatchItem, len(items))
+		copy(retried, items)
+		for i := range retried {
+			if len(retried[i].item.FinalData) == 0 {
+				continue
+			}
+			rule, ok := e.resolveApplyRule(ctx, cfg, retried[i].item.Event)
+			if !ok || rule == nil {
+				continue
+			}
+			filtered, fErr := e.filterTargetSchema(ctx, rule, retried[i].item.Event.TableName, retried[i].item.FinalData)
+			if fErr == nil && len(filtered) != len(retried[i].item.FinalData) {
+				retried[i].item.FinalData = filtered
+				refreshed = true
+			}
+		}
+		if refreshed {
+			return e.commitPreparedWithBinarySplit(ctx, batchDB, cfg, fromNodeID, retried, resp, quarantinedKeys, post)
+		}
+	}
+
 	// Deterministic error on batch > 1: binary-split in O(log N) to preserve bulk speed for healthy rows!
 	if len(items) > 1 {
 		mid := len(items) / 2
@@ -1763,7 +2133,7 @@ func (e *NodeEngine) commitPreparedWithBinarySplit(ctx context.Context, batchDB 
 	dlqPayload := evt
 	dlqPayload.ReceivedFrom = fromNodeID
 	dlqRec := model.DLQRecord{
-		DLQID:      uuid.NewString(),
+		DLQID:      e.dlqRecordID(evt.EventID),
 		EventID:    evt.EventID,
 		TableName:  evt.TableName,
 		PKValue:    evt.PKValue,
@@ -1836,6 +2206,7 @@ func (e *NodeEngine) applySnapshotPageBatch(ctx context.Context, batchDB storage
 	if !snapTS.IsZero() {
 		e.Clock().Update(snapTS)
 	}
+	cfgNow := e.Config()
 	items := make([]storage.BatchApplyItem, 0, len(page.Rows))
 	for i, row := range page.Rows {
 		pkVal := pks[i]
@@ -1856,6 +2227,11 @@ func (e *NodeEngine) applySnapshotPageBatch(ctx context.Context, batchDB storage
 			rowOwner = fallbackOwners[pkVal]
 		}
 		version := snapshotRowVersion(page, pkVal, originNodeID, originLevel, snapTS)
+		if version.OriginPriority == 0 && cfgNow != nil && cfgNow.IsGraphMode() && cfgNow.Graph != nil {
+			if srcNode, ok := cfgNow.Graph.GetNode(version.OriginNode); ok && srcNode != nil {
+				version.OriginPriority = srcNode.Priority
+			}
+		}
 		evt := model.SyncEvent{
 			EventID:        snapshotEventID(page, pkVal),
 			TableName:      page.TableName,
@@ -1865,20 +2241,22 @@ func (e *NodeEngine) applySnapshotPageBatch(ctx context.Context, batchDB storage
 			OwnerNodeID:    rowOwner,
 			OriginNodeID:   originNodeID,
 			OriginLevel:    originLevel,
+			OriginPriority: version.OriginPriority,
 			HLC:            version.HLC,
 			AfterData:      filtered,
 			ExpectedAbsent: true,
 			CreatedAt:      time.Now(),
 		}
 		meta := &conflict.RowMeta{
-			TableName:       page.TableName,
-			PKValue:         pkVal,
-			LastHLC:         version.HLC,
-			LastOriginNode:  version.OriginNode,
-			LastOriginLevel: version.OriginLevel,
-			LastEventID:     evt.EventID,
-			ColStamps:       snapshotColumnStamps(rule, filtered, version),
-			OwnerNodeID:     rowOwner,
+			TableName:          page.TableName,
+			PKValue:            pkVal,
+			LastHLC:            version.HLC,
+			LastOriginNode:     version.OriginNode,
+			LastOriginLevel:    version.OriginLevel,
+			LastOriginPriority: version.OriginPriority,
+			LastEventID:        evt.EventID,
+			ColStamps:          snapshotColumnStamps(rule, filtered, version),
+			OwnerNodeID:        rowOwner,
 		}
 		items = append(items, storage.BatchApplyItem{
 			Event:       evt,

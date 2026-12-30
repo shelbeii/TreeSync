@@ -40,6 +40,10 @@ func TestPostgresSystemTableDDLsAndDedicatedMetaSchema(t *testing.T) {
 		"_sync_conflicts",
 		"_sync_dlq",
 		"_sync_config_store",
+		"_sync_users",
+		"_sync_sessions",
+		"_sync_leader_lease",
+		"_sync_schema_migrations",
 	}
 
 	// 1. Co-located in public schema (empty metaSchema)

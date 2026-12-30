@@ -55,15 +55,30 @@ func normalizeRuleDraft(rule *rules.SyncRule) error {
 	return nil
 }
 
-func stageRuleDraft(existing []*rules.SyncRule, rule *rules.SyncRule) ([]*rules.SyncRule, string) {
+func stageRuleDraft(existing []*rules.SyncRule, rule *rules.SyncRule) ([]*rules.SyncRule, string, error) {
 	next := append([]*rules.SyncRule(nil), existing...)
+	idIdx := -1
+	tableIdx := -1
 	for i, current := range existing {
-		if current.ID == rule.ID || current.TableName == rule.TableName {
-			next[i] = rule.DeepCopy()
-			return next, current.ID
+		if rule.ID != "" && current.ID == rule.ID {
+			idIdx = i
+		}
+		if rule.TableName != "" && current.TableName == rule.TableName {
+			tableIdx = i
 		}
 	}
-	return append(next, rule.DeepCopy()), ""
+	if idIdx >= 0 {
+		if tableIdx >= 0 && tableIdx != idIdx {
+			return nil, "", fmt.Errorf("table %q is already managed by another rule (%s)", rule.TableName, existing[tableIdx].ID)
+		}
+		next[idIdx] = rule.DeepCopy()
+		return next, existing[idIdx].ID, nil
+	}
+	if tableIdx >= 0 {
+		next[tableIdx] = rule.DeepCopy()
+		return next, existing[tableIdx].ID, nil
+	}
+	return append(next, rule.DeepCopy()), "", nil
 }
 
 // PreviewRule reads the control node's catalog without installing triggers or publishing configuration.
@@ -79,7 +94,10 @@ func (m *Manager) PreviewRule(ctx context.Context, draft *rules.SyncRule) (*Rule
 	if root == nil || cfg.Topology == nil {
 		return nil, fmt.Errorf("root agent or topology unavailable")
 	}
-	next, replaced := stageRuleDraft(cfg.Rules, draft)
+	next, replaced, err := stageRuleDraft(cfg.Rules, draft)
+	if err != nil {
+		return nil, err
+	}
 	tables, skipped, err := root.Engine.PreviewLocalRuleImpact(ctx, cfg.Rules, next, draft, replaced)
 	if err != nil {
 		return nil, err

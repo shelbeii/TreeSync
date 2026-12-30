@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/reconcile"
@@ -51,7 +52,7 @@ func (a *NodeAgent) readAuditStream(ctx context.Context, req transport.AuditRows
 			return err
 		}
 		if !a.IsOnline() || a.Engine.Config() != cfg || a.Engine.PersistedConfigVersion() > cfg.Version ||
-			a.LeaseGuard() != lease || (lease != nil && lease.FencingTerm() != term) {
+			a.LeaseGuard() != lease || (lease != nil && (!lease.IsLeader() || lease.FencingTerm() != term)) {
 			return fmt.Errorf("audit read view changed during scan")
 		}
 		return nil
@@ -85,7 +86,7 @@ func (a *NodeAgent) readAuditStream(ctx context.Context, req transport.AuditRows
 
 func (a *NodeAgent) handleAuditRows(w http.ResponseWriter, r *http.Request) {
 	body, ok := a.readVerifiedBody(w, r)
-	if !ok || !a.authorizeInbound(w, r, "", false) {
+	if !ok || !a.authorizeInbound(w, r, "", true) {
 		return
 	}
 	if !a.supportsAuditStream() {
@@ -118,7 +119,6 @@ func (a *NodeAgent) handleAuditRows(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 		w.Header().Set("Content-Encoding", "gzip")
 		gz, _ = gzip.NewWriterLevel(w, gzip.BestSpeed)
-		defer gz.Close()
 		output = gz
 	}
 	// Start the response even when the first selected row is late in the scan.
@@ -126,6 +126,11 @@ func (a *NodeAgent) handleAuditRows(w http.ResponseWriter, r *http.Request) {
 	response := http.NewResponseController(w)
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = response.SetWriteDeadline(deadline)
+		defer func() { _ = response.SetWriteDeadline(time.Time{}) }()
+	}
+	if gz != nil {
+		// Registered AFTER SetWriteDeadline cleanup so LIFO closes/flushes gzip while the write deadline is still active!
+		defer gz.Close()
 	}
 	_ = response.Flush()
 	writer := bufio.NewWriterSize(output, 64<<10)

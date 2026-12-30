@@ -53,7 +53,7 @@ func (a *NodeAgent) compareAuditStreams(ctx context.Context, cfg *model.ClusterC
 func (a *NodeAgent) compareAuditStreamAttempt(ctx context.Context, cfg *model.ClusterConfig,
 	local, source, target *topology.Node, req transport.AuditRowsRequest, output auditReportOutput,
 ) (*model.AuditReport, error) {
-	db, cleanup, err := openAuditSpool(ctx)
+	db, cleanup, err := a.openAuditSpool(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -68,8 +68,13 @@ func (a *NodeAgent) compareAuditStreamAttempt(ctx context.Context, cfg *model.Cl
 		return nil, err
 	}
 	defer insert.Close()
+	keepPayload := !output.compact || output.details != nil
 	src, err := a.consumeAuditStream(ctx, cfg, local, source, req, func(row transport.AuditStreamRow) error {
-		_, err := insert.ExecContext(ctx, row.PK, row.Hash, []byte(row.Data))
+		payload := []byte{}
+		if keepPayload {
+			payload = []byte(row.Data)
+		}
+		_, err := insert.ExecContext(ctx, row.PK, row.Hash, payload)
 		return err
 	})
 	if err != nil {
@@ -252,10 +257,9 @@ func decodeAuditRow(data []byte) (map[string]any, error) {
 	return row, nil
 }
 
-func openAuditSpool(ctx context.Context) (*sql.DB, func(), error) {
+func (a *NodeAgent) openAuditSpool(ctx context.Context) (*sql.DB, func(), error) {
 	var dir string
 	schema := "CREATE TABLE rows_by_pk (pk TEXT PRIMARY KEY COLLATE BINARY, hash TEXT NOT NULL, payload BLOB NOT NULL)"
-	tableOptions := " WITHOUT ROWID"
 	queries := []string{
 		"PRAGMA page_size=4096",
 		"PRAGMA journal_mode=OFF",
@@ -265,9 +269,12 @@ func openAuditSpool(ctx context.Context) (*sql.DB, func(), error) {
 	if work := repairWorkspace(ctx); work != nil {
 		dir = work.dir
 		queries = append(queries, fmt.Sprintf("PRAGMA max_page_count=%d", work.bytes/2/4096))
-		// Rowid table leaves keep wider JSON values inline. The WITHOUT ROWID
-		// layout spills values near 1 KiB to separate 4 KiB overflow pages.
-		tableOptions = ""
+	} else {
+		// Scope interactive compare spools into RepairTempDir when configured so small container /tmp tmpfs
+		// is never exhausted during large table comparisons.
+		dir = a.InteractiveAuditTempDir()
+		// Bound interactive/non-repair spool size to 512 MiB (131072 × 4 KiB) to prevent /tmp exhaustion.
+		queries = append(queries, "PRAGMA max_page_count=131072")
 	}
 	db, path, err := createAuditTempDB(dir, "treesync-audit-*.sqlite")
 	if err != nil {
@@ -278,8 +285,8 @@ func openAuditSpool(ctx context.Context) (*sql.DB, func(), error) {
 		_ = os.Remove(path)
 	}
 	// The spool is disposable. Keep a small page cache and use a single
-	// private file without a disk journal or WAL.
-	for _, sql := range append(queries, schema+tableOptions) {
+	// private file without a disk journal or WAL (rowid table avoids 4 KiB overflow thrashing on >1 KiB rows).
+	for _, sql := range append(queries, schema) {
 		if _, err := db.ExecContext(ctx, sql); err != nil {
 			cleanup()
 			return nil, nil, err

@@ -34,6 +34,12 @@ var (
 		},
 	}
 	gzipReaderPool = sync.Pool{}
+	readChunkPool  = sync.Pool{
+		New: func() any {
+			b := make([]byte, 64*1024)
+			return &b
+		},
+	}
 )
 
 const (
@@ -95,7 +101,9 @@ func AdminWriteMethods(path string) []string {
 		"/api/v1/sync/dlq/dismiss",
 		"/api/v1/sync/trigger",
 		"/api/v1/sync/ownership/assign",
-		"/api/v1/sync/config/apply":
+		"/api/v1/sync/config/apply",
+		"/api/v1/sync/edge/repair",
+		"/api/v1/sync/edge/checkpoint":
 		return []string{http.MethodPost}
 	case "/api/v1/sync/table/rows":
 		return []string{http.MethodPost, http.MethodDelete}
@@ -149,13 +157,33 @@ func PreCheckAuthHeaders(req *http.Request, secret string) error {
 	return PreCheckAuthHeadersWithMaxSkew(req, secret, DefaultMaxSkew)
 }
 
+func isHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 // PreCheckAuthHeadersWithMaxSkew validates auth headers and enforces a custom clock-skew window.
 func PreCheckAuthHeadersWithMaxSkew(req *http.Request, secret string, maxSkew time.Duration) error {
 	if secret == "" {
 		return nil
 	}
-	if req.Header.Get(HeaderNodeID) == "" || req.Header.Get(HeaderTimestamp) == "" || req.Header.Get(HeaderSignature) == "" {
+	sig := strings.TrimSpace(req.Header.Get(HeaderSignature))
+	if req.Header.Get(HeaderNodeID) == "" || req.Header.Get(HeaderTimestamp) == "" || sig == "" {
 		return fmt.Errorf("missing TreeSync auth headers")
+	}
+	if !isHex64(sig) {
+		return fmt.Errorf("invalid %s header format", HeaderSignature)
+	}
+	if reqSig := strings.TrimSpace(req.Header.Get(HeaderRequestSignature)); reqSig != "" && !isHex64(reqSig) {
+		return fmt.Errorf("invalid %s header format", HeaderRequestSignature)
 	}
 	if reqID := strings.TrimSpace(req.Header.Get(HeaderRequestID)); len(reqID) > MaxRequestIDLen {
 		return fmt.Errorf("invalid %s header: exceeds max length %d", HeaderRequestID, MaxRequestIDLen)
@@ -328,6 +356,10 @@ func GzipCompress(data []byte) ([]byte, error) {
 	gw.Reset(io.Discard)
 	gzipWriterPool.Put(gw)
 
+	// When buf exceeds the 1MB pool cap, defer does not return it to gzipBufPool, so avoid doubling peak heap.
+	if buf.Cap() > 1024*1024 {
+		return buf.Bytes(), nil
+	}
 	out := make([]byte, buf.Len())
 	copy(out, buf.Bytes())
 	return out, nil
@@ -348,20 +380,31 @@ func ReadMaybeGzip(r io.Reader, contentEncoding string) ([]byte, error) {
 	return ReadMaybeGzipLimited(r, contentEncoding, DefaultMaxBodyBytes)
 }
 
+// Valid 20-byte empty gzip stream used to detach underlying reader references before pooling gzip.Reader.
+var emptyGzipBytes = []byte{
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+	0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+}
+
 // ReadMaybeGzipLimited reads a possibly gzip-encoded stream up to maxBytes (+1 sentinel to detect overflow)
 // using pooled gzip readers to reduce high-concurrency allocations.
 func ReadMaybeGzipLimited(r io.Reader, contentEncoding string, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBodyBytes
 	}
-	var src io.Reader = r
-	if contentEncoding == "gzip" {
-		limRaw := io.LimitReader(r, maxBytes+1)
-		var gr *gzip.Reader
+	var (
+		src    io.Reader = r
+		limRaw *io.LimitedReader
+		gr     *gzip.Reader
+	)
+	if strings.EqualFold(strings.TrimSpace(contentEncoding), "gzip") {
+		// Allow modest gzip header/framing slack over maxBytes for incompressible payloads near the limit.
+		rawLimit := maxBytes + 64*1024 + 1
+		limRaw = &io.LimitedReader{R: r, N: rawLimit}
 		if pooled := gzipReaderPool.Get(); pooled != nil {
 			gr = pooled.(*gzip.Reader)
 			if err := gr.Reset(limRaw); err != nil {
-				gzipReaderPool.Put(gr)
+				// Do not return an error-tainted reader to the pool.
 				return nil, err
 			}
 		} else {
@@ -371,28 +414,103 @@ func ReadMaybeGzipLimited(r io.Reader, contentEncoding string, maxBytes int64) (
 				return nil, err
 			}
 		}
-		defer func() {
-			_ = gr.Close()
-			gzipReaderPool.Put(gr)
-		}()
 		src = gr
 	}
+	// Read in bounded 64 KiB chunks and cap slice capacity strictly at maxBytes+1 so a payload near
+	// maxBytes never triggers bytes.Buffer 2x doubling (e.g. 32 MiB -> 64 MiB temporary spike).
 	limited := io.LimitReader(src, maxBytes+1)
-	buf := gzipBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	defer func() {
+	var out []byte
+	var copyErr error
+	const chunkSize = 64 * 1024
+	if maxBytes <= 1024*1024 {
+		buf := gzipBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		_, copyErr = io.Copy(buf, limited)
+		if copyErr == nil && int64(buf.Len()) <= maxBytes {
+			out = make([]byte, buf.Len())
+			copy(out, buf.Bytes())
+		}
+		exceeded := int64(buf.Len()) > maxBytes
 		if buf.Cap() <= 1024*1024 {
 			buf.Reset()
 			gzipBufPool.Put(buf)
 		}
-	}()
-	if _, err := io.Copy(buf, limited); err != nil {
-		return nil, err
+		if gr != nil {
+			closeErr := gr.Close()
+			if copyErr == nil && closeErr == nil && !exceeded {
+				_ = gr.Reset(bytes.NewReader(emptyGzipBytes))
+				gzipReaderPool.Put(gr)
+			} else if copyErr == nil && closeErr != nil && !exceeded {
+				copyErr = closeErr
+			}
+		}
+		if copyErr != nil {
+			if limRaw != nil && limRaw.N == 0 && (errors.Is(copyErr, io.ErrUnexpectedEOF) || errors.Is(copyErr, io.EOF)) {
+				return nil, &PayloadTooLargeError{MaxBytes: maxBytes}
+			}
+			return nil, copyErr
+		}
+		if exceeded {
+			return nil, &PayloadTooLargeError{MaxBytes: maxBytes}
+		}
+		return out, nil
 	}
-	if int64(buf.Len()) > maxBytes {
+
+	tmpPtr := readChunkPool.Get().(*[]byte)
+	tmp := *tmpPtr
+	defer readChunkPool.Put(tmpPtr)
+	for {
+		n, rErr := limited.Read(tmp)
+		if n > 0 {
+			if int64(len(out))+int64(n) > maxBytes {
+				out = nil
+				copyErr = &PayloadTooLargeError{MaxBytes: maxBytes}
+				break
+			}
+			// Grow cleanly without doubling past maxBytes
+			need := len(out) + n
+			if need > cap(out) {
+				nextCap := cap(out) * 2
+				if nextCap < 8192 {
+					nextCap = 8192
+				}
+				if nextCap < need {
+					nextCap = need
+				}
+				if int64(nextCap) > maxBytes {
+					nextCap = int(maxBytes)
+				}
+				grown := make([]byte, len(out), nextCap)
+				copy(grown, out)
+				out = grown
+			}
+			out = append(out, tmp[:n]...)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			copyErr = rErr
+			break
+		}
+	}
+	if gr != nil {
+		closeErr := gr.Close()
+		if copyErr == nil && closeErr == nil && int64(len(out)) <= maxBytes {
+			_ = gr.Reset(bytes.NewReader(emptyGzipBytes))
+			gzipReaderPool.Put(gr)
+		} else if copyErr == nil && closeErr != nil && int64(len(out)) <= maxBytes {
+			copyErr = closeErr
+		}
+	}
+	if copyErr != nil {
+		if limRaw != nil && limRaw.N == 0 && (errors.Is(copyErr, io.ErrUnexpectedEOF) || errors.Is(copyErr, io.EOF)) {
+			return nil, &PayloadTooLargeError{MaxBytes: maxBytes}
+		}
+		return nil, copyErr
+	}
+	if int64(len(out)) > maxBytes {
 		return nil, &PayloadTooLargeError{MaxBytes: maxBytes}
 	}
-	out := make([]byte, buf.Len())
-	copy(out, buf.Bytes())
 	return out, nil
 }

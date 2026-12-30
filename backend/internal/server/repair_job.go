@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/treesync/treesync/internal/conflict"
+	"github.com/treesync/treesync/internal/hlc"
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/reconcile"
 	"github.com/treesync/treesync/internal/rules"
@@ -127,6 +129,10 @@ func (a *NodeAgent) executeRepairJob(ctx context.Context, table string, source, 
 				return report, summary, err
 			}
 			if err := a.checkRepairConfig(ctx, cfg); err != nil {
+				// Mark superseded plan for expiry cleanup so config version bumps never permanently leak RepairNodeMaxMB!
+				retainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				_ = a.retainRepairReceipt(retainCtx, key)
+				cancel()
 				return report, job.Summary, err
 			}
 			pageKey := repairPageKey(key, repairDirection(dir), job.Next[dir])
@@ -158,6 +164,10 @@ func (a *NodeAgent) executeRepairJob(ctx context.Context, table string, source, 
 				}
 			}
 			if err := a.checkRepairConfig(ctx, cfg); err != nil {
+				// Mark superseded plan for expiry cleanup so config version bumps never permanently leak RepairNodeMaxMB!
+				retainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				_ = a.retainRepairReceipt(retainCtx, key)
+				cancel()
 				return report, job.Summary, err
 			}
 			if err := a.finishRepairRelay(ctx, cfg, rule, local, pair[0], pair[1], page.Operations); err != nil {
@@ -167,6 +177,10 @@ func (a *NodeAgent) executeRepairJob(ctx context.Context, table string, source, 
 			outcomes := completeRepairPage(&next.Summary, pair[1].ID, page.Operations)
 			next.Next[dir]++
 			if err := a.checkRepairConfig(ctx, cfg); err != nil {
+				// Mark superseded plan for expiry cleanup so config version bumps never permanently leak RepairNodeMaxMB!
+				retainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				_ = a.retainRepairReceipt(retainCtx, key)
+				cancel()
 				return report, job.Summary, err
 			}
 			if err := saveRepairCheckpoint(ctx, a.Engine.DB(), key, pageKey, &next, outcomes); err != nil {
@@ -374,6 +388,20 @@ func (a *NodeAgent) finishRepairRelay(ctx context.Context, cfg *model.ClusterCon
 	seeds := filterOriginRelaySeeds(cfg.Topology, rule, source, target, committed)
 	if len(seeds) == 0 {
 		return nil
+	}
+	// If target CAS-bumped HLC above seed.HLC (because target previously held a newer localMeta.LastHLC),
+	// propagate the bumped HLC onto the CAS-stripped origin relay seeds so downstream neighbors do not
+	// drop the relayed repair as stale ActionKeepLocal!
+	pks := make([]string, len(seeds))
+	for i := range seeds {
+		pks[i] = seeds[i].PKValue
+	}
+	if targetMetas, mErr := a.repairNodeMetas(ctx, cfg, local, target, rule.TableName, pks); mErr == nil && len(targetMetas) > 0 {
+		for i := range seeds {
+			if tm := targetMetas[seeds[i].PKValue]; tm != nil && hlc.Compare(tm.LastHLC, seeds[i].HLC) > 0 {
+				seeds[i].HLC = tm.LastHLC
+			}
+		}
 	}
 	_, err := a.deliverRepairEvents(ctx, cfg, local, source, target.ID, seeds)
 	return err

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -11,6 +12,23 @@ import (
 	"github.com/treesync/treesync/internal/conflict"
 	"github.com/treesync/treesync/internal/model"
 )
+
+// LookupRowField retrieves a column value from row using exact key lookup first and
+// case-insensitive fallback second (for MySQL/SQLite case-insensitive PK column matching).
+func LookupRowField(row map[string]any, col string) (any, bool) {
+	if row == nil {
+		return nil, false
+	}
+	if v, ok := row[col]; ok {
+		return v, true
+	}
+	for k, v := range row {
+		if strings.EqualFold(k, col) {
+			return v, true
+		}
+	}
+	return nil, false
+}
 
 // dedupAndSortRowsByPK deduplicates rows sharing the same PK (preserving the LAST row in causal order)
 // and sorts the resulting rows in ascending PK order matching database B-Tree index order.
@@ -23,11 +41,23 @@ func dedupAndSortRowsByPK(rows []map[string]any, pkCols []string) []map[string]a
 	var b strings.Builder
 	for i, row := range rows {
 		b.Reset()
+		missing := false
 		for j, c := range pkCols {
 			if j > 0 {
 				b.WriteByte(0)
 			}
-			b.WriteString(formatPKAny(row[c]))
+			v, ok := LookupRowField(row, c)
+			if !ok {
+				missing = true
+				break
+			}
+			b.WriteString(formatPKAny(v))
+		}
+		if missing {
+			// Never coalesce rows with missing PK fields under "" (preserve distinct rows so
+			// downstream validation surfaces the error instead of silently dropping N-1 rows).
+			latestIdx["\x01missing:"+strconv.Itoa(i)] = i
+			continue
 		}
 		latestIdx[b.String()] = i
 	}
@@ -53,7 +83,9 @@ func sortRowsByPK(rows []map[string]any, pkCols []string) []map[string]any {
 func sortRowsByPKInPlace(rows []map[string]any, pkCols []string) {
 	sort.Slice(rows, func(i, j int) bool {
 		for _, c := range pkCols {
-			if cmp := comparePKAny(rows[i][c], rows[j][c]); cmp != 0 {
+			vi, _ := LookupRowField(rows[i], c)
+			vj, _ := LookupRowField(rows[j], c)
+			if cmp := comparePKAny(vi, vj); cmp != 0 {
 				return cmp < 0
 			}
 		}
@@ -162,6 +194,7 @@ type BatchApplyItem struct {
 	FinalData              map[string]any
 	NewMeta                *conflict.RowMeta
 	CheckTarget            func(map[string]any) bool
+	PreserveOrder          bool             // true on self-referencing FK / mixed-op tables to disable PK-ascending coalescing/reordering
 	RelayEvent             *model.SyncEvent // non-nil when this node must relay the event onward (SAME TX -> zero relay loss window!)
 	PendingConflict        *model.ConflictRecord
 	ResolveConflictID      string
@@ -259,9 +292,43 @@ func approxEventBytes(evt *model.SyncEvent) int {
 		approxRowBytes(evt.BeforeData) + approxRowBytes(evt.AfterData)
 }
 
+func isPureDecimalPK(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+	}
+	dotIdx := -1
+	digitsBefore, digitsAfter := 0, 0
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			if dotIdx >= 0 {
+				return false
+			}
+			dotIdx = i
+		} else if c >= '0' && c <= '9' {
+			if dotIdx < 0 {
+				digitsBefore++
+			} else {
+				digitsAfter++
+			}
+		} else {
+			return false
+		}
+	}
+	return dotIdx >= 0 && digitsBefore > 0 && digitsAfter > 0
+}
+
 func normalizeBatchPKLookupKey(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if strings.Contains(s, ".") {
+	trimmed := strings.TrimSpace(s)
+	if raw, ok := decodeBinaryWireValue(trimmed); ok {
+		return "bin:" + hex.EncodeToString(raw)
+	}
+	s = strings.ToLower(trimmed)
+	if isPureDecimalPK(s) {
 		trimmed := strings.TrimRight(strings.TrimRight(s, "0"), ".")
 		if trimmed != "" {
 			return trimmed
@@ -270,22 +337,36 @@ func normalizeBatchPKLookupKey(s string) string {
 	return s
 }
 
+func normalizeBatchFetchedPKKey(v any) string {
+	if b, ok := v.([]byte); ok {
+		return "bin:" + hex.EncodeToString(b)
+	}
+	return normalizeBatchPKLookupKey(formatPKAny(v))
+}
+
 func mapBatchFetchedRows(chunk []string, col string, rows []map[string]any, result map[string]map[string]any) {
 	reqExact := make(map[string]struct{}, len(chunk))
 	reqNorm := make(map[string]string, len(chunk))
+	reqNormAmbiguous := make(map[string]bool)
 	for _, pk := range chunk {
 		reqExact[pk] = struct{}{}
 		nk := normalizeBatchPKLookupKey(pk)
-		if _, exists := reqNorm[nk]; !exists {
+		if prev, exists := reqNorm[nk]; exists && prev != pk {
+			reqNormAmbiguous[nk] = true
+		} else {
 			reqNorm[nk] = pk
 		}
 	}
 	for _, row := range rows {
-		rawKey := formatPKAny(row[col])
+		pkVal, _ := LookupRowField(row, col)
+		rawKey := formatPKAny(pkVal)
 		result[rawKey] = row
 		if _, exact := reqExact[rawKey]; !exact {
-			if origPK, ok := reqNorm[normalizeBatchPKLookupKey(rawKey)]; ok {
-				result[origPK] = row
+			nk := normalizeBatchFetchedPKKey(pkVal)
+			if !reqNormAmbiguous[nk] {
+				if origPK, ok := reqNorm[nk]; ok {
+					result[origPK] = row
+				}
 			}
 		}
 	}

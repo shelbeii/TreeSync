@@ -32,32 +32,45 @@ func readRepairStatuses(ctx context.Context, db *sql.DB, ledger, table string, i
 	if len(ids) == 0 {
 		return result, nil
 	}
-	args := make([]any, 1, len(ids)+1)
-	args[0] = table
-	binds := make([]string, len(ids))
 	predicate := "?"
 	if postgres {
 		predicate = "$1"
 	}
-	for i, id := range ids {
-		binds[i] = "?"
-		if postgres {
-			binds[i] = "$" + strconv.Itoa(i+2)
+	const chunkSize = 400
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
 		}
-		args = append(args, id)
-	}
-	query := fmt.Sprintf("SELECT event_id,status FROM %s WHERE table_name=%s AND event_id IN (%s)", ledger, predicate, strings.Join(binds, ","))
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, status string
-		if err := rows.Scan(&id, &status); err != nil {
+		chunk := ids[start:end]
+		args := make([]any, 1, len(chunk)+1)
+		args[0] = table
+		binds := make([]string, len(chunk))
+		for i, id := range chunk {
+			binds[i] = "?"
+			if postgres {
+				binds[i] = "$" + strconv.Itoa(i+2)
+			}
+			args = append(args, id)
+		}
+		query := fmt.Sprintf("SELECT event_id,status FROM %s WHERE table_name=%s AND event_id IN (%s)", ledger, predicate, strings.Join(binds, ","))
+		rows, err := db.QueryContext(ctx, query, args...)
+		if err != nil {
 			return nil, err
 		}
-		result[id] = status
+		for rows.Next() {
+			var id, status string
+			if err := rows.Scan(&id, &status); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			result[id] = status
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 	}
-	return result, rows.Err()
+	return result, nil
 }

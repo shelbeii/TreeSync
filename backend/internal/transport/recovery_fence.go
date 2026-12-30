@@ -11,6 +11,7 @@ const RecoveryFencePath = "/api/v1/sync/recovery/fence"
 
 type RecoveryFenceRequest struct {
 	PeerID string `json:"peer_id"`
+	EdgeID string `json:"edge_id,omitempty"`
 }
 
 type RecoveryFence struct {

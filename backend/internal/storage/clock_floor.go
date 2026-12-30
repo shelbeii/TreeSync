@@ -5,18 +5,25 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/treesync/treesync/internal/conflict"
 	"github.com/treesync/treesync/internal/hlc"
 )
 
-const clockFloorKey = "hlc_commit_floor"
+const (
+	clockFloorKey     = "hlc_commit_floor"
+	clockFloorStripes = 32
+)
+
+var clockFloorStripeSeq atomic.Uint32
 
 // ErrSyncStateCommit means a replication bookkeeping failure must be retried.
 var ErrSyncStateCommit = errors.New("commit replication state")
 
 // The floor participates in the same transaction as the row version and outbox.
-// SQL takes the maximum so an older shard that commits last cannot lower it.
+// On MySQL and PostgreSQL, writes are striped across 32 slots to eliminate single-row
+// hot lock contention across parallel apply shards while preserving exact monotonicity.
 func persistClockFloor(ctx context.Context, tx *sql.Tx, table, dialect string, floor hlc.Timestamp) error {
 	if floor.PhysicalMS <= 0 {
 		return nil
@@ -25,8 +32,13 @@ func persistClockFloor(ctx context.Context, tx *sql.Tx, table, dialect string, f
 	// the logical component and uses the local node ID.
 	floor.NodeID = ""
 	value := floor.String()
+	key := clockFloorKey
+	if dialect == "mysql" || dialect == "postgres" {
+		slot := clockFloorStripeSeq.Add(1) % clockFloorStripes
+		key = fmt.Sprintf("%s:%d", clockFloorKey, slot)
+	}
 	var query string
-	args := []any{clockFloorKey, value}
+	args := []any{key, value}
 	switch dialect {
 	case "mysql":
 		query = fmt.Sprintf(`INSERT INTO %s (config_key, version, payload_json) VALUES (?, 1, ?)
@@ -52,15 +64,20 @@ type clockFloorSession interface {
 	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
 }
 
-type loadClockConfig func(context.Context, string) (int64, []byte, bool, error)
-
-func loadClockFloor(ctx context.Context, load loadClockConfig, db clockFloorSession, rowMeta, outbox, config, dialect, lease string) (hlc.Timestamp, error) {
-	_, raw, found, err := load(ctx, clockFloorKey)
-	if err != nil {
+func loadClockFloor(ctx context.Context, db clockFloorSession, rowMeta, outbox, config, dialect, lease string) (hlc.Timestamp, error) {
+	// Read MAX(payload_json) across both legacy unstriped 'hlc_commit_floor' and striped 'hlc_commit_floor:0..31'.
+	var persisted string
+	var floorQuery string
+	if dialect == "postgres" {
+		floorQuery = "SELECT COALESCE(MAX(payload_json), '') FROM " + config + " WHERE config_key = $1 OR config_key LIKE $2 ESCAPE '!'"
+	} else {
+		floorQuery = "SELECT COALESCE(MAX(payload_json), '') FROM " + config + " WHERE config_key = ? OR config_key LIKE ? ESCAPE '!'"
+	}
+	if err := db.QueryRowContext(ctx, floorQuery, clockFloorKey, escapeLikeBang(clockFloorKey)+":%").Scan(&persisted); err != nil {
 		return hlc.Timestamp{}, err
 	}
-	if found {
-		return hlc.Parse(string(raw))
+	if persisted != "" {
+		return hlc.Parse(persisted)
 	}
 	// Backfill from the versions an older binary could persist before the floor existed.
 	var value string
@@ -114,18 +131,17 @@ func (a *MySQLAdapter) LoadClockFloor(ctx context.Context) (hlc.Timestamp, error
 		}
 		session = conn
 	}
-	load := func(ctx context.Context, key string) (int64, []byte, bool, error) {
-		return a.loadConfig(ctx, session, key)
-	}
-	return loadClockFloor(ctx, load, session, a.sysTable("_sync_row_meta"), a.sysTable("_sync_outbox"), a.sysTable("_sync_config_store"), "mysql", a.sysTable("_sync_leader_lease"))
+	return loadClockFloor(ctx, session, a.sysTable("_sync_row_meta"), a.sysTable("_sync_outbox"), a.sysTable("_sync_config_store"), "mysql", a.sysTable("_sync_leader_lease"))
 }
 
 func (a *PostgresAdapter) LoadClockFloor(ctx context.Context) (hlc.Timestamp, error) {
-	return loadClockFloor(ctx, a.LoadConfig, a.db, a.sysTable("_sync_row_meta"), a.sysTable("_sync_outbox"), a.sysTable("_sync_config_store"), "postgres", "")
+	return loadClockFloor(ctx, a.db, a.sysTable("_sync_row_meta"), a.sysTable("_sync_outbox"), a.sysTable("_sync_config_store"), "postgres", "")
 }
 
 func (a *SQLiteAdapter) LoadClockFloor(ctx context.Context) (hlc.Timestamp, error) {
-	return loadClockFloor(ctx, a.LoadConfig, a.db, "_sync_row_meta", "_sync_outbox", "_sync_config_store", "sqlite", "")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return loadClockFloor(ctx, a.db, "_sync_row_meta", "_sync_outbox", "_sync_config_store", "sqlite", "")
 }
 
 func latestClock(a, b hlc.Timestamp) hlc.Timestamp {

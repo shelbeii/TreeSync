@@ -65,8 +65,8 @@ func RecordHistoryGap(ctx context.Context, db DBAdapter, rec model.HistoryGapRec
 	if rec.Kind == model.GapKindOutboxReplay {
 		for _, gap := range gaps {
 			if gap.Status == model.GapStatusOpen && gap.Kind == rec.Kind && gap.NodeID == rec.NodeID &&
-				gap.PeerID == rec.PeerID && gap.SourceEpoch == rec.SourceEpoch && gap.ExpectedPos == rec.ExpectedPos &&
-				gap.RemovedThroughSeq >= rec.RemovedThroughSeq {
+				gap.PeerID == rec.PeerID && gap.EdgeID == rec.EdgeID && gap.SourceEpoch == rec.SourceEpoch &&
+				gap.ExpectedPos == rec.ExpectedPos && gap.RemovedThroughSeq >= rec.RemovedThroughSeq {
 				return nil
 			}
 		}
@@ -91,7 +91,8 @@ func mergeHistoryGap(gaps []model.HistoryGapRecord, rec model.HistoryGapRecord) 
 	for i := range gaps {
 		g := &gaps[i]
 		if g.Status != model.GapStatusOpen || g.Kind != rec.Kind || g.NodeID != rec.NodeID ||
-			g.PeerID != rec.PeerID || g.SourceEpoch != rec.SourceEpoch || g.ExpectedPos != rec.ExpectedPos {
+			g.PeerID != rec.PeerID || g.EdgeID != rec.EdgeID || g.SourceEpoch != rec.SourceEpoch ||
+			g.ExpectedPos != rec.ExpectedPos {
 			continue
 		}
 		g.Revision++

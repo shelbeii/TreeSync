@@ -2,6 +2,7 @@ package hlc
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +27,17 @@ func (t Timestamp) String() string {
 	if t.IsZero() {
 		return ""
 	}
-	return fmt.Sprintf("%016d:%06d:%s", t.PhysicalMS, t.Logical, t.NodeID)
+	phys := t.PhysicalMS
+	if phys < 0 {
+		phys = 0
+	} else if phys > MaxPhysicalMS {
+		phys = MaxPhysicalMS
+	}
+	logical := t.Logical
+	if logical > MaxLogical {
+		logical = MaxLogical
+	}
+	return fmt.Sprintf("%016d:%06d:%s", phys, logical, t.NodeID)
 }
 
 // Parse parses a canonical HLC string back into a Timestamp.
@@ -42,9 +53,18 @@ func Parse(s string) (Timestamp, error) {
 	if err != nil {
 		return Timestamp{}, fmt.Errorf("invalid HLC physical component: %w", err)
 	}
+	if phys < 0 {
+		return Timestamp{}, fmt.Errorf("invalid HLC negative physical component: %d", phys)
+	}
+	if phys > MaxPhysicalMS {
+		return Timestamp{}, fmt.Errorf("invalid HLC physical component %d exceeds max %d", phys, MaxPhysicalMS)
+	}
 	logical, err := strconv.ParseUint(parts[1], 10, 32)
 	if err != nil {
 		return Timestamp{}, fmt.Errorf("invalid HLC logical component: %w", err)
+	}
+	if logical > uint64(MaxLogical) {
+		return Timestamp{}, fmt.Errorf("invalid HLC logical component %d exceeds max %d", logical, MaxLogical)
 	}
 	return Timestamp{
 		PhysicalMS: phys,
@@ -82,7 +102,8 @@ func Compare(a, b Timestamp) int {
 // preventing catastrophic RTC/CMOS jumps (e.g., year 2099) from poisoning the entire cluster.
 const (
 	DefaultMaxDriftMS int64  = 24 * 60 * 60 * 1000
-	MaxLogical        uint32 = 999_999 // Preserves 6-digit %06d lexicographical ordering and prevents uint32 wrap
+	MaxPhysicalMS     int64  = 9_999_999_999_999_999 // Preserves 16-digit %016d lexicographical ordering & prevents int64 overflow
+	MaxLogical        uint32 = 999_999               // Preserves 6-digit %06d lexicographical ordering and prevents uint32 wrap
 )
 
 // Clock is a thread-safe Hybrid Logical Clock bound to a single node.
@@ -116,7 +137,7 @@ func NewClockWithTimeFunc(nodeID string, nowFunc func() int64) *Clock {
 }
 
 // SetMaxDrift configures the maximum allowed future physical clock offset accepted from remote events.
-// Pass <= 0 to restore DefaultMaxDriftMS.
+// Pass <= 0 to restore DefaultMaxDriftMS. Positive sub-millisecond durations clamp up to 1ms so the guard stays enabled.
 func (c *Clock) SetMaxDrift(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -124,7 +145,11 @@ func (c *Clock) SetMaxDrift(d time.Duration) {
 		c.maxDriftMS = DefaultMaxDriftMS
 		return
 	}
-	c.maxDriftMS = d.Milliseconds()
+	ms := d.Milliseconds()
+	if ms <= 0 {
+		ms = 1
+	}
+	c.maxDriftMS = ms
 }
 
 func (c *Clock) safeNowMS() int64 {
@@ -132,13 +157,21 @@ func (c *Clock) safeNowMS() int64 {
 	if pt < 0 {
 		return 0
 	}
+	if pt > MaxPhysicalMS {
+		return MaxPhysicalMS
+	}
 	return pt
 }
 
 func (c *Clock) bumpLogicalLocked() {
 	if c.last.Logical >= MaxLogical {
-		c.last.PhysicalMS++
-		c.last.Logical = 0
+		if c.last.PhysicalMS < MaxPhysicalMS {
+			c.last.PhysicalMS++
+			c.last.Logical = 0
+		} else {
+			c.last.PhysicalMS = MaxPhysicalMS
+			c.last.Logical = MaxLogical
+		}
 		return
 	}
 	c.last.Logical++
@@ -153,6 +186,14 @@ func (c *Clock) Restore(floor Timestamp) {
 }
 
 func (c *Clock) restoreLocked(floor Timestamp) {
+	if floor.PhysicalMS < 0 {
+		floor.PhysicalMS = 0
+	} else if floor.PhysicalMS > MaxPhysicalMS {
+		floor.PhysicalMS = MaxPhysicalMS
+	}
+	if floor.Logical > MaxLogical {
+		floor.Logical = MaxLogical
+	}
 	floor.NodeID = c.nodeID
 	if Compare(floor, c.last) > 0 {
 		c.last = floor
@@ -190,14 +231,25 @@ func (c *Clock) Update(remote Timestamp) Timestamp {
 
 	pt := c.safeNowMS()
 	remPhys := remote.PhysicalMS
+	remLogical := remote.Logical
 	if remPhys < 0 {
 		remPhys = 0
+		remLogical = 0
+	} else if remPhys > MaxPhysicalMS {
+		remPhys = MaxPhysicalMS
+	}
+	if remLogical > MaxLogical {
+		remLogical = MaxLogical
 	}
 	// Anti-poisoning guard: clamp runaway remote clocks (e.g., broken CMOS set to year 2099)
 	// so a single misconfigured edge station cannot permanently freeze cluster HLCs.
-	if c.maxDriftMS > 0 && remPhys > pt+c.maxDriftMS {
-		remPhys = pt + c.maxDriftMS
-		remote.Logical = 0
+	if c.maxDriftMS > 0 && remPhys > pt && (remPhys-pt) > c.maxDriftMS {
+		if pt > MaxPhysicalMS-c.maxDriftMS {
+			remPhys = MaxPhysicalMS
+		} else {
+			remPhys = pt + c.maxDriftMS
+		}
+		remLogical = 0
 	}
 
 	maxPhys := pt
@@ -210,15 +262,15 @@ func (c *Clock) Update(remote Timestamp) Timestamp {
 
 	switch {
 	case maxPhys == c.last.PhysicalMS && maxPhys == remPhys:
-		if remote.Logical > c.last.Logical {
-			c.last.Logical = remote.Logical
+		if remLogical > c.last.Logical {
+			c.last.Logical = remLogical
 		}
 		c.bumpLogicalLocked()
 	case maxPhys == c.last.PhysicalMS:
 		c.bumpLogicalLocked()
 	case maxPhys == remPhys:
 		c.last.PhysicalMS = maxPhys
-		c.last.Logical = remote.Logical
+		c.last.Logical = remLogical
 		c.bumpLogicalLocked()
 	default:
 		c.last.PhysicalMS = maxPhys
@@ -226,6 +278,36 @@ func (c *Clock) Update(remote Timestamp) Timestamp {
 	}
 	c.last.NodeID = c.nodeID
 	return c.last
+}
+
+// NextTimestamp returns the smallest strictly greater Timestamp after base with NodeID set to nodeID,
+// rolling over Logical >= MaxLogical into PhysicalMS+1 (clamped to [0, MaxPhysicalMS]) so %016d:%06d ordering is preserved.
+func NextTimestamp(base Timestamp, nodeID string) Timestamp {
+	phys := base.PhysicalMS
+	if phys < 0 {
+		phys = 0
+	} else if phys > MaxPhysicalMS {
+		phys = MaxPhysicalMS
+	}
+	if base.Logical >= MaxLogical {
+		if phys < MaxPhysicalMS {
+			return Timestamp{
+				PhysicalMS: phys + 1,
+				Logical:    0,
+				NodeID:     nodeID,
+			}
+		}
+		return Timestamp{
+			PhysicalMS: MaxPhysicalMS,
+			Logical:    MaxLogical,
+			NodeID:     nodeID,
+		}
+	}
+	return Timestamp{
+		PhysicalMS: phys,
+		Logical:    base.Logical + 1,
+		NodeID:     nodeID,
+	}
 }
 
 // CheckFutureDrift atomically inspects whether remote's physical timestamp exceeds
@@ -237,9 +319,25 @@ func (c *Clock) CheckFutureDrift(remote Timestamp) (bool, time.Duration, time.Du
 		return false, 0, time.Duration(c.maxDriftMS) * time.Millisecond
 	}
 	nowMS := c.safeNowMS()
-	drift := time.Duration(remote.PhysicalMS-nowMS) * time.Millisecond
+	var diffMS int64
+	if remote.PhysicalMS < 0 && nowMS > math.MaxInt64+remote.PhysicalMS {
+		diffMS = math.MinInt64
+	} else {
+		diffMS = remote.PhysicalMS - nowMS
+	}
+	const maxDurationMS = math.MaxInt64 / int64(time.Millisecond)
+	var drift time.Duration
+	switch {
+	case diffMS >= maxDurationMS:
+		drift = time.Duration(math.MaxInt64)
+	case diffMS <= -maxDurationMS:
+		drift = time.Duration(math.MinInt64)
+	default:
+		drift = time.Duration(diffMS) * time.Millisecond
+	}
 	maxDrift := time.Duration(c.maxDriftMS) * time.Millisecond
-	return remote.PhysicalMS > nowMS+c.maxDriftMS, drift, maxDrift
+	exceeds := remote.PhysicalMS > nowMS && (remote.PhysicalMS-nowMS) > c.maxDriftMS
+	return exceeds, drift, maxDrift
 }
 
 // ExceedsMaxDrift reports whether remote's physical timestamp exceeds local physical time + maxDriftMS.

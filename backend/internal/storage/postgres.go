@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +21,9 @@ import (
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/rules"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"golang.org/x/sync/singleflight"
 )
 
 // PostgresServerInfo captures runtime-detected PostgreSQL server version and SQL syntax capabilities.
@@ -80,6 +84,7 @@ type PostgresAdapter struct {
 	serverInfo   PostgresServerInfo
 	colTypeMu    sync.RWMutex
 	colTypeCache map[string]pgColTypeCacheEntry
+	colTypeSF    singleflight.Group
 	pkTypeCache  sync.Map // tableName -> map[string]LogicalType
 	markerSlot   atomic.Uint32
 }
@@ -146,13 +151,12 @@ func NewPostgresAdapterWithAdapterOptions(opts AdapterOptions) (*PostgresAdapter
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(maxLife)
-	if err := db.Ping(); err != nil {
+	probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := db.PingContext(probeCtx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
-
-	probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 
 	if bizSchema == "" {
 		var cur sql.NullString
@@ -195,10 +199,19 @@ func (a *PostgresAdapter) getColumnTypeMapCached(ctx context.Context, tableName 
 		}
 	}
 
-	typeMap := make(map[string]string, len(neededCols))
-	if colInfos, err := a.GetTableColumnTypes(ctx, tableName); err == nil {
+	v, err, _ := a.colTypeSF.Do(tableName, func() (any, error) {
+		qCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		colInfos, qErr := a.GetTableColumnTypes(qCtx, tableName)
+		if qErr != nil {
+			return nil, qErr
+		}
+		typeMap := make(map[string]string, len(colInfos))
 		for _, ci := range colInfos {
 			typeMap[ci.Name] = ci.DataType
+			if strings.EqualFold(ci.IdentityGeneration, "ALWAYS") {
+				typeMap[pgAlwaysIdentityKeyPrefix+ci.Name] = "ALWAYS"
+			}
 		}
 		a.colTypeMu.Lock()
 		if a.colTypeCache == nil {
@@ -206,8 +219,29 @@ func (a *PostgresAdapter) getColumnTypeMapCached(ctx context.Context, tableName 
 		}
 		a.colTypeCache[tableName] = pgColTypeCacheEntry{types: typeMap, fetchedAt: time.Now()}
 		a.colTypeMu.Unlock()
+		return typeMap, nil
+	})
+	if err != nil || v == nil {
+		return make(map[string]string, len(neededCols))
 	}
-	return typeMap
+	return v.(map[string]string)
+}
+
+func (a *PostgresAdapter) InvalidateTableMetaCache(tableName string) {
+	if tableName == "" {
+		a.colTypeMu.Lock()
+		a.colTypeCache = make(map[string]pgColTypeCacheEntry)
+		a.colTypeMu.Unlock()
+		a.pkTypeCache.Range(func(k, _ any) bool {
+			a.pkTypeCache.Delete(k)
+			return true
+		})
+		return
+	}
+	a.colTypeMu.Lock()
+	delete(a.colTypeCache, tableName)
+	a.colTypeMu.Unlock()
+	a.pkTypeCache.Delete(tableName)
 }
 
 func (a *PostgresAdapter) DriverName() string { return "postgres" }
@@ -300,7 +334,9 @@ func BuildPostgresSystemTableDDLs(metaSchema string) ([]string, error) {
 			target_nodes_json TEXT NOT NULL DEFAULT '',
 			origin_node_id VARCHAR(128) NOT NULL,
 			origin_level INTEGER NOT NULL DEFAULT 0,
+			origin_priority INTEGER NOT NULL DEFAULT 0,
 			received_from VARCHAR(128) NOT NULL DEFAULT '',
+			source_edge_id VARCHAR(128) NOT NULL DEFAULT '',
 			hops_json TEXT NOT NULL DEFAULT '[]',
 			hlc_ts BIGINT NOT NULL,
 			hlc_logical BIGINT NOT NULL,
@@ -314,6 +350,8 @@ func BuildPostgresSystemTableDDLs(metaSchema string) ([]string, error) {
 		)`, q("_sync_outbox")),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_outbox_table ON %s (table_name)`, q("_sync_outbox")),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_outbox_created ON %s (created_at)`, q("_sync_outbox")),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_outbox_created_seq ON %s (created_at, seq_id)`, q("_sync_outbox")),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_outbox_op_seq ON %s (op, seq_id DESC)`, q("_sync_outbox")),
 		fmt.Sprintf(`COMMENT ON TABLE %s IS 'TreeSync 数据同步流水与发件箱账本表（持久化本节点产生及中继的事件，支撑断网续传与链路审计）'`, q("_sync_outbox")),
 
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
@@ -334,14 +372,18 @@ func BuildPostgresSystemTableDDLs(metaSchema string) ([]string, error) {
 			last_hlc VARCHAR(191) NOT NULL,
 			last_origin_node VARCHAR(128) NOT NULL,
 			last_origin_level INTEGER NOT NULL DEFAULT 0,
+			last_origin_priority INTEGER NOT NULL DEFAULT 0,
 			last_event_id VARCHAR(128) NOT NULL,
 			col_stamps_json TEXT NOT NULL DEFAULT '{}',
+			is_deleted SMALLINT NOT NULL DEFAULT 0,
 			owner_node_id VARCHAR(128) NOT NULL DEFAULT '',
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			PRIMARY KEY (table_name, pk_value)
 		)`, q("_sync_row_meta")),
-		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_row_meta_updated ON %s (updated_at)`, q("_sync_row_meta")),
+		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS is_deleted SMALLINT NOT NULL DEFAULT 0`, q("_sync_row_meta")),
 		fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS owner_node_id VARCHAR(128) NOT NULL DEFAULT ''`, q("_sync_row_meta")),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_row_meta_updated ON %s (updated_at)`, q("_sync_row_meta")),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_row_meta_deleted_updated ON %s (is_deleted, updated_at)`, q("_sync_row_meta")),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_row_meta_owner ON %s (table_name, owner_node_id)`, q("_sync_row_meta")),
 		fmt.Sprintf(`COMMENT ON TABLE %s IS 'TreeSync 业务行与列级版本元数据表（记录每行每列最新 HLC，用于冲突检测与字段级合并）'`, q("_sync_row_meta")),
 
@@ -360,6 +402,7 @@ func BuildPostgresSystemTableDDLs(metaSchema string) ([]string, error) {
 			table_name VARCHAR(128) NOT NULL,
 			pk_column VARCHAR(128) NOT NULL,
 			pk_value VARCHAR(255) NOT NULL,
+			remote_op VARCHAR(32) NOT NULL DEFAULT '',
 			owner_node_id VARCHAR(128) NOT NULL DEFAULT '',
 			strategy VARCHAR(64) NOT NULL,
 			status VARCHAR(32) NOT NULL,
@@ -377,6 +420,7 @@ func BuildPostgresSystemTableDDLs(metaSchema string) ([]string, error) {
 			resolved_at TIMESTAMPTZ NULL
 		)`, q("_sync_conflicts")),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status_time ON %s (status, resolved_at, created_at)`, q("_sync_conflicts")),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status_created ON %s (status, created_at DESC, conflict_id DESC)`, q("_sync_conflicts")),
 		fmt.Sprintf(`COMMENT ON TABLE %s IS 'TreeSync 数据并发冲突与人工仲裁队列表（记录自动合并审计与待人工 Diff 裁决的高敏冲突）'`, q("_sync_conflicts")),
 
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
@@ -430,6 +474,22 @@ func BuildPostgresSystemTableDDLs(metaSchema string) ([]string, error) {
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_sessions_user ON %s (user_id)`, q("_sync_sessions")),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_sessions_expires ON %s (expires_at_ms)`, q("_sync_sessions")),
 		fmt.Sprintf(`COMMENT ON TABLE %s IS 'TreeSync 控制面服务端持久化登录会话表'`, q("_sync_sessions")),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+			lease_key VARCHAR(128) PRIMARY KEY,
+			holder_id VARCHAR(128) NOT NULL DEFAULT '',
+			fencing_term BIGINT NOT NULL DEFAULT 0,
+			expires_at_ms BIGINT NOT NULL DEFAULT 0,
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`, q("_sync_leader_lease")),
+		fmt.Sprintf(`COMMENT ON TABLE %s IS 'TreeSync 双机主备 HA 原子租约表（基于数据库服务器 UTC 时钟防脑裂）'`, q("_sync_leader_lease")),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+			version INTEGER PRIMARY KEY,
+			name VARCHAR(128) NOT NULL,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`, q("_sync_schema_migrations")),
+		fmt.Sprintf(`COMMENT ON TABLE %s IS 'TreeSync 边车元数据库自动迁移记录表'`, q("_sync_schema_migrations")),
 	)
 
 	return stmts, nil
@@ -437,13 +497,35 @@ func BuildPostgresSystemTableDDLs(metaSchema string) ([]string, error) {
 
 func (a *PostgresAdapter) InitSystemTables(ctx context.Context) error {
 	targetSchema := a.effectiveMetaSchema()
+	// Serialize concurrent HA cold-start DDL & migrations via session-scoped pg_advisory_lock on a pinned *sql.Conn
+	// so two HA replicas booting simultaneously never collide on pg_type_typname_nsp_index!
+	conn, err := a.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire postgres init connection: %w", err)
+	}
+	defer conn.Close()
+	lockID := int64(fnv64aString("treesync:pg:init:" + targetSchema))
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, lockID); err != nil {
+		// If ctx canceled right as PostgreSQL granted the session advisory lock, discard the pooled conn.
+		_ = conn.Raw(func(_ any) error { return driver.ErrBadConn })
+		return fmt.Errorf("acquire postgres init advisory lock: %w", err)
+	}
+	defer func() {
+		relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if _, unlockErr := conn.ExecContext(relCtx, `SELECT pg_advisory_unlock($1)`, lockID); unlockErr != nil {
+			// Discard the pooled connection if advisory unlock failed so the session lock is closed at the DB.
+			_ = conn.Raw(func(_ any) error { return driver.ErrBadConn })
+		}
+	}()
+
 	if a.metaSchema != "" {
 		// Check existence first so accounts without CREATE SCHEMA privilege work if DBA pre-created it.
 		var existing string
-		err := a.db.QueryRowContext(ctx,
+		err := conn.QueryRowContext(ctx,
 			`SELECT schema_name FROM information_schema.schemata WHERE schema_name = $1`, a.metaSchema).Scan(&existing)
 		if errors.Is(err, sql.ErrNoRows) {
-			if _, createErr := a.db.ExecContext(ctx, fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS "%s"`, a.metaSchema)); createErr != nil {
+			if _, createErr := conn.ExecContext(ctx, fmt.Sprintf(`CREATE SCHEMA IF NOT EXISTS "%s"`, a.metaSchema)); createErr != nil {
 				return fmt.Errorf("create dedicated postgres meta schema %q: %w", a.metaSchema, createErr)
 			}
 		} else if err != nil {
@@ -459,17 +541,26 @@ func (a *PostgresAdapter) InitSystemTables(ctx context.Context) error {
 		if strings.HasPrefix(stmt, "CREATE SCHEMA") {
 			continue
 		}
-		if _, err := a.db.ExecContext(ctx, stmt); err != nil {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("init postgres system table: %w", err)
 		}
 	}
-	if err := a.runPostgresMigrations(ctx); err != nil {
+	if err := a.runPostgresMigrations(ctx, conn); err != nil {
 		return fmt.Errorf("run postgres sidecar migrations: %w", err)
 	}
 	return nil
 }
 
-func (a *PostgresAdapter) runPostgresMigrations(ctx context.Context) error {
+func fnv64aString(s string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func (a *PostgresAdapter) runPostgresMigrations(ctx context.Context, conn *sql.Conn) error {
 	initStmts := []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 			version INTEGER PRIMARY KEY,
@@ -485,37 +576,60 @@ func (a *PostgresAdapter) runPostgresMigrations(ctx context.Context) error {
 		)`, a.sysTable("_sync_leader_lease")),
 	}
 	for _, s := range initStmts {
-		if _, err := a.db.ExecContext(ctx, s); err != nil {
+		if _, err := conn.ExecContext(ctx, s); err != nil {
 			return err
 		}
 	}
 
-	var applied int
-	if err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE version = 1`, a.sysTable("_sync_schema_migrations"))).Scan(&applied); err == nil && applied == 0 {
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS is_deleted SMALLINT NOT NULL DEFAULT 0`, a.sysTable("_sync_row_meta"))); err != nil {
+	hasMig := func(ver int) (bool, error) {
+		var applied int
+		if err := conn.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE version = $1`, a.sysTable("_sync_schema_migrations")), ver).Scan(&applied); err != nil {
+			return false, fmt.Errorf("check postgres migration %d: %w", ver, err)
+		}
+		return applied > 0, nil
+	}
+	markMig := func(ver int, name string) error {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, name) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`, a.sysTable("_sync_schema_migrations")), ver, name); err != nil {
+			return fmt.Errorf("record postgres migration %d (%s): %w", ver, name, err)
+		}
+		return nil
+	}
+
+	if ok, err := hasMig(1); err != nil {
+		return err
+	} else if !ok {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS is_deleted SMALLINT NOT NULL DEFAULT 0`, a.sysTable("_sync_row_meta"))); err != nil {
 			return fmt.Errorf("add is_deleted on postgres _sync_row_meta: %w", err)
 		}
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_row_meta_deleted_updated ON %s (is_deleted, updated_at)`, a.sysTable("_sync_row_meta"))); err != nil {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_row_meta_deleted_updated ON %s (is_deleted, updated_at)`, a.sysTable("_sync_row_meta"))); err != nil {
 			return fmt.Errorf("create idx_sync_row_meta_deleted_updated: %w", err)
 		}
 		tombPattern := `%"` + conflict.DeletedMetaSentinel + `"%`
-		_, _ = a.db.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET is_deleted = 1 WHERE col_stamps_json LIKE $1`, a.sysTable("_sync_row_meta")), tombPattern)
-		_, _ = a.db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, name) VALUES (1, 'row_meta_is_deleted_index') ON CONFLICT (version) DO NOTHING`, a.sysTable("_sync_schema_migrations")))
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET is_deleted = 1 WHERE col_stamps_json LIKE $1`, a.sysTable("_sync_row_meta")), tombPattern); err != nil {
+			return fmt.Errorf("backfill is_deleted on postgres _sync_row_meta: %w", err)
+		}
+		if err := markMig(1, "row_meta_is_deleted_index"); err != nil {
+			return err
+		}
 	}
 	// Migration 2: Add indexed owner_node_id column on _sync_row_meta for zero-intrusion TreeSync-managed row ownership.
-	applied = 0
-	if err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE version = 2`, a.sysTable("_sync_schema_migrations"))).Scan(&applied); err == nil && applied == 0 {
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS owner_node_id VARCHAR(128) NOT NULL DEFAULT ''`, a.sysTable("_sync_row_meta"))); err != nil {
+	if ok, err := hasMig(2); err != nil {
+		return err
+	} else if !ok {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS owner_node_id VARCHAR(128) NOT NULL DEFAULT ''`, a.sysTable("_sync_row_meta"))); err != nil {
 			return fmt.Errorf("add owner_node_id on postgres _sync_row_meta: %w", err)
 		}
-		if _, err := a.db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_row_meta_owner ON %s (table_name, owner_node_id)`, a.sysTable("_sync_row_meta"))); err != nil {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_row_meta_owner ON %s (table_name, owner_node_id)`, a.sysTable("_sync_row_meta"))); err != nil {
 			return fmt.Errorf("create idx_sync_row_meta_owner: %w", err)
 		}
-		_, _ = a.db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, name) VALUES (2, 'row_meta_owner_node_id') ON CONFLICT (version) DO NOTHING`, a.sysTable("_sync_schema_migrations")))
+		if err := markMig(2, "row_meta_owner_node_id"); err != nil {
+			return err
+		}
 	}
 	// Migration 3: Ensure _sync_users and _sync_sessions tables exist on upgraded PostgreSQL nodes.
-	applied = 0
-	if err := a.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE version = 3`, a.sysTable("_sync_schema_migrations"))).Scan(&applied); err == nil && applied == 0 {
+	if ok, err := hasMig(3); err != nil {
+		return err
+	} else if !ok {
 		for _, ddl := range []string{
 			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 				user_id VARCHAR(64) PRIMARY KEY,
@@ -544,18 +658,94 @@ func (a *PostgresAdapter) runPostgresMigrations(ctx context.Context) error {
 			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_sessions_user ON %s (user_id)`, a.sysTable("_sync_sessions")),
 			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_sessions_expires ON %s (expires_at_ms)`, a.sysTable("_sync_sessions")),
 		} {
-			if _, err := a.db.ExecContext(ctx, ddl); err != nil {
+			if _, err := conn.ExecContext(ctx, ddl); err != nil {
 				return fmt.Errorf("create postgres auth sidecar table: %w", err)
 			}
 		}
-		_, _ = a.db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s(version, name) VALUES (3, 'console_users_and_sessions') ON CONFLICT (version) DO NOTHING`, a.sysTable("_sync_schema_migrations")))
+		if err := markMig(3, "console_users_and_sessions"); err != nil {
+			return err
+		}
+	}
+	// Migration 4: Add graph-mode metadata columns (source_edge_id, origin_priority, last_origin_priority).
+	if ok, err := hasMig(4); err != nil {
+		return err
+	} else if !ok {
+		for _, ddl := range []string{
+			fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS source_edge_id VARCHAR(128) NOT NULL DEFAULT ''`, a.sysTable("_sync_outbox")),
+			fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS origin_priority INTEGER NOT NULL DEFAULT 0`, a.sysTable("_sync_outbox")),
+			fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS last_origin_priority INTEGER NOT NULL DEFAULT 0`, a.sysTable("_sync_row_meta")),
+		} {
+			if _, err := conn.ExecContext(ctx, ddl); err != nil {
+				return fmt.Errorf("apply postgres graph migration: %w", err)
+			}
+		}
+		if err := markMig(4, "graph_edge_and_priority_columns"); err != nil {
+			return err
+		}
+	}
+	// Migration 5: Persist _sync_conflicts.remote_op and add composite audit/GC indexes.
+	if ok, err := hasMig(5); err != nil {
+		return err
+	} else if !ok {
+		for _, ddl := range []string{
+			fmt.Sprintf(`ALTER TABLE %s ADD COLUMN IF NOT EXISTS remote_op VARCHAR(32) NOT NULL DEFAULT ''`, a.sysTable("_sync_conflicts")),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status_created ON %s (status, created_at DESC, conflict_id DESC)`, a.sysTable("_sync_conflicts")),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_outbox_created_seq ON %s (created_at, seq_id)`, a.sysTable("_sync_outbox")),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_sync_outbox_op_seq ON %s (op, seq_id DESC)`, a.sysTable("_sync_outbox")),
+		} {
+			if _, err := conn.ExecContext(ctx, ddl); err != nil {
+				return fmt.Errorf("apply postgres v5 migration: %w", err)
+			}
+		}
+		if err := markMig(5, "conflicts_remote_op_and_audit_indexes"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (a *PostgresAdapter) ExecDDL(ctx context.Context, ddl string) error {
-	_, err := execLeaderWrite(ctx, a.db, a.sysTable("_sync_leader_lease"), "postgres", ddl)
+func setPGBoundedDDLTimeouts(ctx context.Context, exec sqlExecer) error {
+	lockMs := 5000
+	if dl, ok := ctx.Deadline(); ok {
+		remMs := int(time.Until(dl).Milliseconds())
+		if remMs < 500 {
+			remMs = 500
+		}
+		if remMs < lockMs {
+			lockMs = remMs
+		}
+		stmtMs := remMs
+		if stmtMs > 60000 {
+			stmtMs = 60000
+		}
+		if _, err := exec.ExecContext(ctx, fmt.Sprintf("SET LOCAL statement_timeout = '%dms'", stmtMs)); err != nil {
+			return err
+		}
+	}
+	_, err := exec.ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", lockMs))
 	return err
+}
+
+func (a *PostgresAdapter) ExecDDL(ctx context.Context, ddl string) error {
+	if err := checkLeaderFencePreflight(ctx, a.db, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
+		return err
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := setPGBoundedDDLTimeouts(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return err
+	}
+	if err := commitLeaderWrite(ctx, tx, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
+		return err
+	}
+	a.InvalidateTableMetaCache("")
+	return nil
 }
 
 func (a *PostgresAdapter) ListTables(ctx context.Context) ([]string, error) {
@@ -590,14 +780,23 @@ func (a *PostgresAdapter) GetTableColumns(ctx context.Context, tableName string)
 	return cols, nil
 }
 
+// supportsGeneratedColumns reports whether PostgreSQL supports information_schema.columns.is_generated (PG 12+).
+func (a *PostgresAdapter) supportsGeneratedColumns() bool {
+	return a.serverInfo.Major == 0 || a.serverInfo.Major >= 12
+}
+
 // GetTableColumnTypes returns ordered column names and normalized PostgreSQL data types.
 func (a *PostgresAdapter) GetTableColumnTypes(ctx context.Context, tableName string) ([]ColumnInfo, error) {
 	if err := ValidateIdentifier(tableName); err != nil {
 		return nil, err
 	}
+	genGuard := ""
+	if a.supportsGeneratedColumns() {
+		genGuard = " AND COALESCE(is_generated, 'NEVER') = 'NEVER'"
+	}
 	rows, err := a.db.QueryContext(ctx, `
-		SELECT column_name, data_type FROM information_schema.columns
-		WHERE table_schema = $1 AND table_name = $2
+		SELECT column_name, data_type, COALESCE(identity_generation, '') FROM information_schema.columns
+		WHERE table_schema = $1 AND table_name = $2`+genGuard+`
 		ORDER BY ordinal_position`, a.bizSchema, tableName)
 	if err != nil {
 		return nil, err
@@ -606,7 +805,7 @@ func (a *PostgresAdapter) GetTableColumnTypes(ctx context.Context, tableName str
 	var cols []ColumnInfo
 	for rows.Next() {
 		var ci ColumnInfo
-		if err := rows.Scan(&ci.Name, &ci.DataType); err != nil {
+		if err := rows.Scan(&ci.Name, &ci.DataType, &ci.IdentityGeneration); err != nil {
 			return nil, err
 		}
 		cols = append(cols, ci)
@@ -660,16 +859,36 @@ END;`,
 		captureTable, tableName, oldPKExpr)
 }
 
+func pgTriggerName(tableName string) string {
+	name := fmt.Sprintf("_sync_trg_%s_aiud", tableName)
+	if len(name) <= 63 {
+		return name
+	}
+	sum := sha256.Sum256([]byte(tableName))
+	return fmt.Sprintf("_sync_trg_%s_%x_aiud", tableName[:39], sum[:4])
+}
+
+func pgTriggerFuncName(tableName string) string {
+	name := fmt.Sprintf("_sync_fn_%s", tableName)
+	if len(name) <= 63 {
+		return name
+	}
+	sum := sha256.Sum256([]byte(tableName))
+	return fmt.Sprintf("_sync_fn_%s_%x", tableName[:45], sum[:4])
+}
+
 // BuildPostgresTriggerDDLs generates PostgreSQL loop-guarded PL/pgSQL trigger function and
 // AFTER INSERT OR UPDATE OR DELETE trigger targeting _sync_raw_capture (supports single & composite PK).
+// Uses SECURITY DEFINER + locked search_path so unprivileged business app roles can write into
+// a dedicated metadata schema without requiring direct privileges on treesync_meta.
 func BuildPostgresTriggerDDLs(tableName, pkCol, bizSchema, metaSchema string, info PostgresServerInfo) []string {
 	effectiveMeta := strings.TrimSpace(metaSchema)
 	if effectiveMeta == "" {
 		effectiveMeta = strings.TrimSpace(bizSchema)
 	}
-	fnName := qualifyPGIdent(effectiveMeta, fmt.Sprintf("_sync_fn_%s", tableName))
+	fnName := qualifyPGIdent(effectiveMeta, pgTriggerFuncName(tableName))
 	bizTbl := qualifyPGIdent(bizSchema, tableName)
-	trgName := fmt.Sprintf("_sync_trg_%s_aiud", tableName)
+	trgName := pgTriggerName(tableName)
 	body := buildPostgresTriggerFuncBody(tableName, pkCol, effectiveMeta)
 
 	execKw := "EXECUTE FUNCTION"
@@ -678,7 +897,7 @@ func BuildPostgresTriggerDDLs(tableName, pkCol, bizSchema, metaSchema string, in
 	}
 
 	return []string{
-		fmt.Sprintf("CREATE OR REPLACE FUNCTION %s() RETURNS trigger AS $$\n%s\n$$ LANGUAGE plpgsql", fnName, body),
+		fmt.Sprintf("CREATE OR REPLACE FUNCTION %s() RETURNS trigger AS $$\n%s\n$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog", fnName, body),
 		fmt.Sprintf(`DROP TRIGGER IF EXISTS "%s" ON %s`, trgName, bizTbl),
 		fmt.Sprintf(`CREATE TRIGGER "%s" AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW %s %s()`,
 			trgName, bizTbl, execKw, fnName),
@@ -710,8 +929,8 @@ func (a *PostgresAdapter) EnsureTriggers(ctx context.Context, rule *rules.SyncRu
 	}
 
 	effectiveMeta := a.effectiveMetaSchema()
-	trgName := fmt.Sprintf("_sync_trg_%s_aiud", rule.TableName)
-	fnShortName := fmt.Sprintf("_sync_fn_%s", rule.TableName)
+	trgName := pgTriggerName(rule.TableName)
+	fnShortName := pgTriggerFuncName(rule.TableName)
 	wantBody := buildPostgresTriggerFuncBody(rule.TableName, rule.PrimaryKey, effectiveMeta)
 	ddls := BuildPostgresTriggerDDLs(rule.TableName, rule.PrimaryKey, a.bizSchema, a.metaSchema, a.serverInfo)
 
@@ -720,9 +939,12 @@ func (a *PostgresAdapter) EnsureTriggers(ctx context.Context, rule *rules.SyncRu
 		tgEnabled string
 		prosrc    string
 		trigDef   string
+		prosecdef bool
+		proconfig string
 	)
 	inspectErr := a.db.QueryRowContext(ctx, `
-		SELECT t.tgenabled::text, p.prosrc, pg_catalog.pg_get_triggerdef(t.oid)
+		SELECT t.tgenabled::text, p.prosrc, pg_catalog.pg_get_triggerdef(t.oid),
+		       p.prosecdef, COALESCE(array_to_string(p.proconfig, ','), '')
 		FROM pg_catalog.pg_trigger t
 		JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
 		JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
@@ -734,23 +956,46 @@ func (a *PostgresAdapter) EnsureTriggers(ctx context.Context, rule *rules.SyncRu
 		  AND NOT t.tgisinternal
 		  AND pn.nspname = $4
 		  AND p.proname = $5
-		LIMIT 1`, a.bizSchema, rule.TableName, trgName, effectiveMeta, fnShortName).Scan(&tgEnabled, &prosrc, &trigDef)
+		LIMIT 1`, a.bizSchema, rule.TableName, trgName, effectiveMeta, fnShortName).Scan(&tgEnabled, &prosrc, &trigDef, &prosecdef, &proconfig)
 
 	if inspectErr == nil && tgEnabled != "D" && pgTriggerDefMatches(trigDef) {
-		if normalizeTriggerSQL(prosrc) == normalizeTriggerSQL(wantBody) {
+		if prosecdef && strings.Contains(proconfig, "search_path=pg_catalog") && normalizeTriggerSQL(prosrc) == normalizeTriggerSQL(wantBody) {
 			return nil
 		}
 		// Trigger attachment is already active and valid: atomically update the PL/pgSQL function in place
-		// without dropping the trigger or acquiring a SHARE ROW EXCLUSIVE lock on the business table!
-		if _, err := a.db.ExecContext(ctx, ddls[0]); err != nil {
+		// (fenced by leader lease) without dropping the trigger or acquiring a SHARE ROW EXCLUSIVE lock!
+		if err := checkLeaderFencePreflight(ctx, a.db, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
 			return fmt.Errorf("update postgres trigger function on %s: %w", rule.TableName, err)
 		}
+		txFn, err := a.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin postgres trigger function tx on %s: %w", rule.TableName, err)
+		}
+		defer func() {
+			if txFn != nil {
+				_ = txFn.Rollback()
+			}
+		}()
+		if err := setPGBoundedDDLTimeouts(ctx, txFn); err != nil {
+			return fmt.Errorf("set lock_timeout on %s: %w", rule.TableName, err)
+		}
+		if _, err := txFn.ExecContext(ctx, ddls[0]); err != nil {
+			return fmt.Errorf("update postgres trigger function on %s: %w", rule.TableName, err)
+		}
+		if err := commitLeaderWrite(ctx, txFn, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
+			return fmt.Errorf("commit postgres trigger function on %s: %w", rule.TableName, err)
+		}
+		txFn = nil
+		a.InvalidateTableMetaCache(rule.TableName)
 		return nil
 	}
 	if inspectErr != nil && !errors.Is(inspectErr, sql.ErrNoRows) {
 		return fmt.Errorf("inspect postgres trigger on %s: %w", rule.TableName, inspectErr)
 	}
 
+	if err := checkLeaderFencePreflight(ctx, a.db, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
+		return fmt.Errorf("ensure postgres trigger on %s: %w", rule.TableName, err)
+	}
 	// Trigger is missing, disabled, or misattached: execute CREATE OR REPLACE FUNCTION + DROP + CREATE
 	// inside a SINGLE PostgreSQL transaction so concurrent DML never observes a triggerless window
 	// and mid-way failures cleanly roll back!
@@ -763,6 +1008,9 @@ func (a *PostgresAdapter) EnsureTriggers(ctx context.Context, rule *rules.SyncRu
 			_ = tx.Rollback()
 		}
 	}()
+	if err := setPGBoundedDDLTimeouts(ctx, tx); err != nil {
+		return fmt.Errorf("set lock_timeout on %s: %w", rule.TableName, err)
+	}
 	for _, ddl := range ddls {
 		if _, err := tx.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("ensure postgres trigger on %s: %w", rule.TableName, err)
@@ -772,6 +1020,7 @@ func (a *PostgresAdapter) EnsureTriggers(ctx context.Context, rule *rules.SyncRu
 		return fmt.Errorf("commit postgres trigger tx on %s: %w", rule.TableName, err)
 	}
 	tx = nil
+	a.InvalidateTableMetaCache(rule.TableName)
 	return nil
 }
 
@@ -779,13 +1028,30 @@ func (a *PostgresAdapter) DropTriggers(ctx context.Context, tableName string) er
 	if err := ValidateIdentifier(tableName); err != nil {
 		return err
 	}
-	trgName := fmt.Sprintf("_sync_trg_%s_aiud", tableName)
-	fnName := qualifyPGIdent(a.effectiveMetaSchema(), fmt.Sprintf("_sync_fn_%s", tableName))
-	if _, err := execLeaderWrite(ctx, a.db, a.sysTable("_sync_leader_lease"), "postgres", fmt.Sprintf(`DROP TRIGGER IF EXISTS "%s" ON %s`, trgName, a.bizTable(tableName))); err != nil {
+	if err := checkLeaderFencePreflight(ctx, a.db, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
 		return err
 	}
-	_, err := execLeaderWrite(ctx, a.db, a.sysTable("_sync_leader_lease"), "postgres", fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fnName))
-	return err
+	trgName := pgTriggerName(tableName)
+	fnName := qualifyPGIdent(a.effectiveMetaSchema(), pgTriggerFuncName(tableName))
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := setPGBoundedDDLTimeouts(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP TRIGGER IF EXISTS "%s" ON %s`, trgName, a.bizTable(tableName))); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fnName)); err != nil {
+		return err
+	}
+	if err := commitLeaderWrite(ctx, tx, a.sysTable("_sync_leader_lease"), "postgres"); err != nil {
+		return err
+	}
+	a.InvalidateTableMetaCache(tableName)
+	return nil
 }
 
 func (a *PostgresAdapter) FetchRawChanges(ctx context.Context, afterID int64, limit int) ([]model.RawChange, error) {
@@ -829,13 +1095,21 @@ var _ TablePageQueryAdapter = (*PostgresAdapter)(nil)
 func quotePGIdent(c string) string { return `"` + c + `"` }
 func pgPlaceholder(i int) string   { return fmt.Sprintf("$%d", i) }
 
+type cachedPKTypesEntry struct {
+	types     map[string]LogicalType
+	expiresAt time.Time
+}
+
 func (a *PostgresAdapter) cachedPKColTypes(ctx context.Context, tableName string) map[string]LogicalType {
+	now := time.Now()
 	if v, ok := a.pkTypeCache.Load(tableName); ok {
-		return v.(map[string]LogicalType)
+		if ent, ok := v.(cachedPKTypesEntry); ok && now.Before(ent.expiresAt) {
+			return ent.types
+		}
 	}
 	types := resolvePKColumnTypes(ctx, a, tableName)
 	if len(types) > 0 {
-		a.pkTypeCache.Store(tableName, types)
+		a.pkTypeCache.Store(tableName, cachedPKTypesEntry{types: types, expiresAt: now.Add(30 * time.Second)})
 	}
 	return types
 }
@@ -923,6 +1197,12 @@ func (a *PostgresAdapter) QueryTablePage(ctx context.Context, q TablePageQuery) 
 			fmt.Sprintf(`SELECT * FROM %s WHERE %s LIMIT 1`, tbl, where),
 			coerced...)
 		if qErr != nil {
+			// Invalid text syntax for UUID/DATE/TIMESTAMPTZ/NUMERIC PK lookup (e.g. searching "abc" on UUID PK)
+			// should return empty rows cleanly instead of HTTP 500.
+			var pgErr *pgconn.PgError
+			if errors.As(qErr, &pgErr) && (pgErr.Code == "22P02" || pgErr.Code == "22007" || pgErr.Code == "22003") {
+				return &TablePageResult{Rows: []map[string]any{}, Limit: limit}, nil
+			}
 			return nil, qErr
 		}
 		defer rows.Close()
@@ -1065,9 +1345,27 @@ func (a *PostgresAdapter) GetRowByPK(ctx context.Context, tableName string, pkCo
 	return list[0], nil
 }
 
+const pgAlwaysIdentityKeyPrefix = "\x00pg_always_id:"
+
+func pgNeedsOverridingSystemValue(cols []string, typeMap map[string]string) bool {
+	if len(typeMap) == 0 {
+		return false
+	}
+	for _, c := range cols {
+		if typeMap[pgAlwaysIdentityKeyPrefix+c] == "ALWAYS" {
+			return true
+		}
+	}
+	return false
+}
+
 // BuildPostgresUpsertSQL builds a parameterized PostgreSQL INSERT ... ON CONFLICT DO UPDATE statement
 // supporting both single ("order_id") and composite ("tenant_id,order_id") primary keys.
 func BuildPostgresUpsertSQL(bizSchema, tableName, pkCol string, cols []string) string {
+	return buildPostgresUpsertSQL(bizSchema, tableName, pkCol, cols, false)
+}
+
+func buildPostgresUpsertSQL(bizSchema, tableName, pkCol string, cols []string, overridingSystem bool) string {
 	pkCols, err := ParsePrimaryKeys(pkCol)
 	if err != nil {
 		pkCols = []string{pkCol}
@@ -1091,12 +1389,16 @@ func BuildPostgresUpsertSQL(bizSchema, tableName, pkCol string, cols []string) s
 			updates = append(updates, fmt.Sprintf(`"%s" = EXCLUDED."%s"`, c, c))
 		}
 	}
-	if len(updates) > 0 {
-		return fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s`,
-			tbl, strings.Join(quotedCols, ", "), strings.Join(placeholders, ", "), conflictTarget, strings.Join(updates, ", "))
+	overrideClause := ""
+	if overridingSystem {
+		overrideClause = " OVERRIDING SYSTEM VALUE"
 	}
-	return fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO NOTHING`,
-		tbl, strings.Join(quotedCols, ", "), strings.Join(placeholders, ", "), conflictTarget)
+	if len(updates) > 0 {
+		return fmt.Sprintf(`INSERT INTO %s (%s)%s VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s`,
+			tbl, strings.Join(quotedCols, ", "), overrideClause, strings.Join(placeholders, ", "), conflictTarget, strings.Join(updates, ", "))
+	}
+	return fmt.Sprintf(`INSERT INTO %s (%s)%s VALUES (%s) ON CONFLICT (%s) DO NOTHING`,
+		tbl, strings.Join(quotedCols, ", "), overrideClause, strings.Join(placeholders, ", "), conflictTarget)
 }
 
 // coercePGValue normalizes JSON-decoded Go values (such as float64 from JSON or 0/1 from MySQL TINYINT)
@@ -1109,6 +1411,23 @@ func coercePGValue(val any, pgDataType string) any {
 	switch dt {
 	case "smallint", "integer", "bigint", "int2", "int4", "int8":
 		switch x := val.(type) {
+		case json.Number:
+			if n, err := x.Int64(); err == nil {
+				return n
+			}
+			return x.String()
+		case int32:
+			return int64(x)
+		case uint:
+			if uint64(x) <= math.MaxInt64 {
+				return int64(x)
+			}
+			return strconv.FormatUint(uint64(x), 10)
+		case uint64:
+			if x <= math.MaxInt64 {
+				return int64(x)
+			}
+			return strconv.FormatUint(x, 10)
 		case float64:
 			if math.Trunc(x) == x {
 				return int64(x)
@@ -1128,11 +1447,27 @@ func coercePGValue(val any, pgDataType string) any {
 			}
 			return int64(0)
 		}
+	case "numeric", "decimal", "real", "double precision", "float4", "float8":
+		if x, ok := val.(json.Number); ok {
+			return x.String()
+		}
+	case "bytea":
+		if x, ok := val.(string); ok {
+			if b, ok := decodeBinaryWireValue(x); ok {
+				return b
+			}
+		}
 	case "boolean", "bool":
 		switch x := val.(type) {
+		case json.Number:
+			if i, err := x.Int64(); err == nil {
+				return i != 0
+			}
 		case float64:
 			return x != 0
 		case int:
+			return x != 0
+		case int32:
 			return x != 0
 		case int64:
 			return x != 0
@@ -1153,6 +1488,8 @@ func coercePGValue(val any, pgDataType string) any {
 		}
 	case "text", "character varying", "character", "varchar", "char":
 		switch x := val.(type) {
+		case json.Number:
+			return x.String()
 		case float64:
 			if math.Trunc(x) == x {
 				return strconv.FormatInt(int64(x), 10)
@@ -1160,8 +1497,12 @@ func coercePGValue(val any, pgDataType string) any {
 			return strconv.FormatFloat(x, 'f', -1, 64)
 		case int64:
 			return strconv.FormatInt(x, 10)
+		case int32:
+			return strconv.FormatInt(int64(x), 10)
 		case int:
 			return strconv.Itoa(x)
+		case uint64:
+			return strconv.FormatUint(x, 10)
 		case bool:
 			if x {
 				return "true"
@@ -1172,6 +1513,9 @@ func coercePGValue(val any, pgDataType string) any {
 				return string(b)
 			}
 		}
+	}
+	if x, ok := val.(json.Number); ok {
+		return x.String()
 	}
 	return val
 }
@@ -1210,7 +1554,7 @@ func (a *PostgresAdapter) upsertRowExecWithTypes(ctx context.Context, exec sqlEx
 	for i, c := range cols {
 		args[i] = coercePGValue(row[c], typeMap[c])
 	}
-	q := BuildPostgresUpsertSQL(a.bizSchema, tableName, pkCol, cols)
+	q := buildPostgresUpsertSQL(a.bizSchema, tableName, pkCol, cols, pgNeedsOverridingSystemValue(cols, typeMap))
 	_, err := exec.ExecContext(ctx, q, args...)
 	return err
 }
@@ -1366,19 +1710,20 @@ func (a *PostgresAdapter) applyRemoteEventTxOnce(ctx context.Context, evt model.
 		}
 		tbl := a.sysTable("_sync_row_meta")
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-			INSERT INTO %s AS _ts_rm(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+			INSERT INTO %s AS _ts_rm(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_origin_priority, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
 			ON CONFLICT (table_name, pk_value) DO UPDATE SET
 				last_hlc = EXCLUDED.last_hlc,
 				last_origin_node = EXCLUDED.last_origin_node,
 				last_origin_level = EXCLUDED.last_origin_level,
+				last_origin_priority = EXCLUDED.last_origin_priority,
 				last_event_id = EXCLUDED.last_event_id,
 				owner_node_id = CASE WHEN EXCLUDED.owner_node_id != '' THEN EXCLUDED.owner_node_id ELSE _ts_rm.owner_node_id END,
 				col_stamps_json = EXCLUDED.col_stamps_json,
 				is_deleted = EXCLUDED.is_deleted,
 				updated_at = NOW()`, tbl),
 			newMeta.TableName, newMeta.PKValue, newMeta.LastHLC.String(),
-			newMeta.LastOriginNode, newMeta.LastOriginLevel, newMeta.LastEventID,
+			newMeta.LastOriginNode, newMeta.LastOriginLevel, newMeta.LastOriginPriority, newMeta.LastEventID,
 			newMeta.OwnerNodeID, marshalJSON(newMeta.ColStamps), isDel); err != nil {
 			return false, err
 		}
@@ -1405,11 +1750,11 @@ func (a *PostgresAdapter) MarkEventApplied(ctx context.Context, evt model.SyncEv
 
 func (a *PostgresAdapter) GetRowMeta(ctx context.Context, tableName, pkVal string) (*conflict.RowMeta, error) {
 	var lastHLC, originNode, eventID, ownerNode, colJSON string
-	var originLevel int
+	var originLevel, originPriority int
 	err := a.db.QueryRowContext(ctx, fmt.Sprintf(`
-		SELECT last_hlc, last_origin_node, last_origin_level, last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
+		SELECT last_hlc, last_origin_node, last_origin_level, COALESCE(last_origin_priority,0), last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
 		FROM %s WHERE table_name = $1 AND pk_value = $2`, a.sysTable("_sync_row_meta")), tableName, pkVal).
-		Scan(&lastHLC, &originNode, &originLevel, &eventID, &ownerNode, &colJSON)
+		Scan(&lastHLC, &originNode, &originLevel, &originPriority, &eventID, &ownerNode, &colJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1420,14 +1765,15 @@ func (a *PostgresAdapter) GetRowMeta(ctx context.Context, tableName, pkVal strin
 	stamps := map[string]conflict.ColStamp{}
 	_ = json.Unmarshal([]byte(colJSON), &stamps)
 	return &conflict.RowMeta{
-		TableName:       tableName,
-		PKValue:         pkVal,
-		LastHLC:         ts,
-		LastOriginNode:  originNode,
-		LastOriginLevel: originLevel,
-		LastEventID:     eventID,
-		OwnerNodeID:     ownerNode,
-		ColStamps:       stamps,
+		TableName:          tableName,
+		PKValue:            pkVal,
+		LastHLC:            ts,
+		LastOriginNode:     originNode,
+		LastOriginLevel:    originLevel,
+		LastOriginPriority: originPriority,
+		LastEventID:        eventID,
+		OwnerNodeID:        ownerNode,
+		ColStamps:          stamps,
 	}, nil
 }
 
@@ -1438,20 +1784,21 @@ func (a *PostgresAdapter) UpsertRowMeta(ctx context.Context, meta *conflict.RowM
 	}
 	tbl := a.sysTable("_sync_row_meta")
 	return RetryTransient(ctx, 4, func() error {
-		_, err := a.db.ExecContext(ctx, fmt.Sprintf(`
-			INSERT INTO %s AS _ts_rm(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+		_, err := execLeaderWrite(ctx, a.db, a.sysTable("_sync_leader_lease"), "postgres", fmt.Sprintf(`
+			INSERT INTO %s AS _ts_rm(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_origin_priority, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW())
 			ON CONFLICT (table_name, pk_value) DO UPDATE SET
 				last_hlc = EXCLUDED.last_hlc,
 				last_origin_node = EXCLUDED.last_origin_node,
 				last_origin_level = EXCLUDED.last_origin_level,
+				last_origin_priority = EXCLUDED.last_origin_priority,
 				last_event_id = EXCLUDED.last_event_id,
 				owner_node_id = CASE WHEN EXCLUDED.owner_node_id != '' THEN EXCLUDED.owner_node_id ELSE _ts_rm.owner_node_id END,
 				col_stamps_json = EXCLUDED.col_stamps_json,
 				is_deleted = EXCLUDED.is_deleted,
 				updated_at = NOW()`, tbl),
 			meta.TableName, meta.PKValue, meta.LastHLC.String(),
-			meta.LastOriginNode, meta.LastOriginLevel, meta.LastEventID,
+			meta.LastOriginNode, meta.LastOriginLevel, meta.LastOriginPriority, meta.LastEventID,
 			meta.OwnerNodeID, marshalJSON(meta.ColStamps), isDel)
 		return err
 	})
@@ -1471,7 +1818,7 @@ func (a *PostgresAdapter) FetchOutboxAfter(ctx context.Context, afterSeq int64, 
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       COALESCE(before_json,''), COALESCE(after_json,''), COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s WHERE seq_id > $1 ORDER BY seq_id ASC LIMIT $2`, a.sysTable("_sync_outbox")), afterSeq, limit)
@@ -1486,7 +1833,7 @@ func (a *PostgresAdapter) FetchOutboxRange(ctx context.Context, afterSeq, maxSeq
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       COALESCE(before_json,''), COALESCE(after_json,''), COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s WHERE seq_id > $1 AND seq_id <= $2 ORDER BY seq_id ASC`, a.sysTable("_sync_outbox")), afterSeq, maxSeq)
@@ -1504,7 +1851,7 @@ func (a *PostgresAdapter) FetchRecentOutbox(ctx context.Context, limit int) ([]m
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       COALESCE(before_json,''), COALESCE(after_json,''), COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s ORDER BY seq_id DESC LIMIT $1`, a.sysTable("_sync_outbox")), limit)
@@ -1553,15 +1900,16 @@ func (a *PostgresAdapter) SaveConflict(ctx context.Context, rec model.ConflictRe
 	}
 	_, err := execLeaderWrite(ctx, a.db, a.sysTable("_sync_leader_lease"), "postgres", fmt.Sprintf(`
 		INSERT INTO %s(
-			conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+			conflict_id, event_id, table_name, pk_column, pk_value, remote_op, owner_node_id, strategy, status,
 			local_json, remote_json, merged_json, local_hlc, remote_hlc, local_node, remote_node, remote_level,
 			resolution, summary, created_at, resolved_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
 		ON CONFLICT (conflict_id) DO UPDATE SET
 			event_id = EXCLUDED.event_id,
 			table_name = EXCLUDED.table_name,
 			pk_column = EXCLUDED.pk_column,
 			pk_value = EXCLUDED.pk_value,
+			remote_op = EXCLUDED.remote_op,
 			owner_node_id = EXCLUDED.owner_node_id,
 			strategy = EXCLUDED.strategy,
 			status = EXCLUDED.status,
@@ -1577,7 +1925,7 @@ func (a *PostgresAdapter) SaveConflict(ctx context.Context, rec model.ConflictRe
 			summary = EXCLUDED.summary,
 			created_at = EXCLUDED.created_at,
 			resolved_at = EXCLUDED.resolved_at`, a.sysTable("_sync_conflicts")),
-		rec.ConflictID, rec.EventID, rec.TableName, rec.PKColumn, rec.PKValue, rec.OwnerNodeID,
+		rec.ConflictID, rec.EventID, rec.TableName, rec.PKColumn, rec.PKValue, rec.RemoteOp, rec.OwnerNodeID,
 		string(rec.Strategy), rec.Status,
 		marshalJSON(rec.LocalData), marshalJSON(rec.RemoteData), marshalJSON(rec.MergedData),
 		rec.LocalHLC, rec.RemoteHLC, rec.LocalNode, rec.RemoteNode, rec.RemoteLevel,
@@ -1595,14 +1943,14 @@ func (a *PostgresAdapter) ListConflicts(ctx context.Context, status string, limi
 	)
 	if status != "" && status != "ALL" {
 		rows, err = a.db.QueryContext(ctx, fmt.Sprintf(`
-			SELECT conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+			SELECT conflict_id, event_id, table_name, pk_column, pk_value, COALESCE(remote_op,''), owner_node_id, strategy, status,
 			       COALESCE(local_json,''), COALESCE(remote_json,''), COALESCE(merged_json,''),
 			       local_hlc, remote_hlc, local_node, remote_node, remote_level,
 			       resolution, COALESCE(summary,''), created_at, resolved_at
 			FROM %s WHERE status = $1 ORDER BY created_at DESC LIMIT $2`, a.sysTable("_sync_conflicts")), status, limit)
 	} else {
 		rows, err = a.db.QueryContext(ctx, fmt.Sprintf(`
-			SELECT conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+			SELECT conflict_id, event_id, table_name, pk_column, pk_value, COALESCE(remote_op,''), owner_node_id, strategy, status,
 			       COALESCE(local_json,''), COALESCE(remote_json,''), COALESCE(merged_json,''),
 			       local_hlc, remote_hlc, local_node, remote_node, remote_level,
 			       resolution, COALESCE(summary,''), created_at, resolved_at
@@ -1617,7 +1965,7 @@ func (a *PostgresAdapter) ListConflicts(ctx context.Context, status string, limi
 
 func (a *PostgresAdapter) GetConflict(ctx context.Context, conflictID string) (*model.ConflictRecord, error) {
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`
-		SELECT conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+		SELECT conflict_id, event_id, table_name, pk_column, pk_value, COALESCE(remote_op,''), owner_node_id, strategy, status,
 		       COALESCE(local_json,''), COALESCE(remote_json,''), COALESCE(merged_json,''),
 		       local_hlc, remote_hlc, local_node, remote_node, remote_level,
 		       resolution, COALESCE(summary,''), created_at, resolved_at
@@ -1840,42 +2188,80 @@ func (a *PostgresAdapter) PingDB(ctx context.Context) error {
 }
 
 func (a *PostgresAdapter) TryAcquireOrRenewLeaseAt(ctx context.Context, leaseKey, holderID string, nowMs, ttlMs int64) (bool, int64, error) {
-	if nowMs <= 0 {
-		if err := a.db.QueryRowContext(ctx, `SELECT CAST(EXTRACT(EPOCH FROM NOW()) * 1000 AS BIGINT)`).Scan(&nowMs); err != nil {
-			return false, 0, err
-		}
-	}
-	expiresAt := nowMs + ttlMs
 	tbl := a.sysTable("_sync_leader_lease")
-
-	var term int64
-	err := a.db.QueryRowContext(ctx, fmt.Sprintf(`
-		INSERT INTO %s(lease_key, holder_id, fencing_term, expires_at_ms, updated_at)
-		VALUES ($1, $2, 1, $3, NOW())
-		ON CONFLICT (lease_key) DO UPDATE SET
-			fencing_term = CASE WHEN %s.holder_id = EXCLUDED.holder_id THEN %s.fencing_term ELSE %s.fencing_term + 1 END,
-			holder_id = EXCLUDED.holder_id,
-			expires_at_ms = EXCLUDED.expires_at_ms,
-			updated_at = NOW()
-		WHERE %s.holder_id = EXCLUDED.holder_id
-		   OR %s.holder_id = ''
-		   OR %s.expires_at_ms <= $4
-		RETURNING fencing_term`, tbl, tbl, tbl, tbl, tbl, tbl, tbl),
-		leaseKey, holderID, expiresAt, nowMs).Scan(&term)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, 0, nil
-	}
-	if err != nil {
-		return false, 0, err
-	}
-	return true, term, nil
+	var (
+		acquired bool
+		term     int64
+	)
+	err := RetryTransient(ctx, 3, func() error {
+		var qErr error
+		if nowMs <= 0 {
+			// Compute database clock_timestamp() atomically inside the single UPSERT statement
+			// so a slow network/GC pause between SELECT and INSERT can never race lease expiry!
+			// Treat as same-term renewal ONLY when holder matches AND lease is unexpired; expired
+			// same-holder re-acquisition increments fencing_term to keep zombie epoch writes fenced.
+			qErr = a.db.QueryRowContext(ctx, fmt.Sprintf(`
+				INSERT INTO %s(lease_key, holder_id, fencing_term, expires_at_ms, updated_at)
+				VALUES ($1, $2, 1, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) + $3, NOW())
+				ON CONFLICT (lease_key) DO UPDATE SET
+					fencing_term = CASE
+						WHEN %s.holder_id = EXCLUDED.holder_id AND %s.expires_at_ms > CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)
+						THEN %s.fencing_term ELSE %s.fencing_term + 1 END,
+					holder_id = EXCLUDED.holder_id,
+					expires_at_ms = CASE
+						WHEN %s.holder_id = EXCLUDED.holder_id AND %s.expires_at_ms > CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)
+						THEN GREATEST(%s.expires_at_ms, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) + $3)
+						ELSE CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) + $3 END,
+					updated_at = NOW()
+				WHERE (%s.holder_id = EXCLUDED.holder_id
+				   OR %s.holder_id = ''
+				   OR %s.expires_at_ms <= CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT))
+				  AND ((%s.holder_id = EXCLUDED.holder_id AND %s.expires_at_ms > CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)) OR %s.fencing_term < $4)
+				RETURNING fencing_term`, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl),
+				leaseKey, holderID, ttlMs, int64(math.MaxInt64)).Scan(&term)
+		} else {
+			expiresAt := nowMs + ttlMs
+			qErr = a.db.QueryRowContext(ctx, fmt.Sprintf(`
+				INSERT INTO %s(lease_key, holder_id, fencing_term, expires_at_ms, updated_at)
+				VALUES ($1, $2, 1, $3, NOW())
+				ON CONFLICT (lease_key) DO UPDATE SET
+					fencing_term = CASE
+						WHEN %s.holder_id = EXCLUDED.holder_id AND %s.expires_at_ms > $4
+						THEN %s.fencing_term ELSE %s.fencing_term + 1 END,
+					holder_id = EXCLUDED.holder_id,
+					expires_at_ms = CASE
+						WHEN %s.holder_id = EXCLUDED.holder_id AND %s.expires_at_ms > $4
+						THEN GREATEST(%s.expires_at_ms, EXCLUDED.expires_at_ms)
+						ELSE EXCLUDED.expires_at_ms END,
+					updated_at = NOW()
+				WHERE (%s.holder_id = EXCLUDED.holder_id
+				   OR %s.holder_id = ''
+				   OR %s.expires_at_ms <= $4)
+				  AND ((%s.holder_id = EXCLUDED.holder_id AND %s.expires_at_ms > $4) OR %s.fencing_term < $5)
+				RETURNING fencing_term`, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl, tbl),
+				leaseKey, holderID, expiresAt, nowMs, int64(math.MaxInt64)).Scan(&term)
+		}
+		if errors.Is(qErr, sql.ErrNoRows) {
+			acquired = false
+			term = 0
+			return nil
+		}
+		if qErr != nil {
+			return qErr
+		}
+		acquired = true
+		return nil
+	})
+	return acquired, term, err
 }
 
 func (a *PostgresAdapter) ReleaseLease(ctx context.Context, leaseKey, holderID string) error {
-	_, err := a.db.ExecContext(ctx, fmt.Sprintf(`
-		UPDATE %s SET holder_id = '', expires_at_ms = 0, updated_at = NOW()
-		WHERE lease_key = $1 AND holder_id = $2`, a.sysTable("_sync_leader_lease")), leaseKey, holderID)
-	return err
+	return RetryTransient(ctx, 3, func() error {
+		_, err := a.db.ExecContext(ctx, fmt.Sprintf(`
+			UPDATE %s SET holder_id = '', expires_at_ms = 0, updated_at = NOW()
+			WHERE lease_key = $1 AND holder_id = $2`, a.sysTable("_sync_leader_lease")), leaseKey, holderID)
+		return err
+	})
 }
 
 func (a *PostgresAdapter) PruneHistory(ctx context.Context, maxOutboxSeq int64, outboxBefore, appliedBefore time.Time) (int64, int64, error) {

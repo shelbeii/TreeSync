@@ -11,6 +11,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -88,11 +90,18 @@ type NodeAgent struct {
 	inFlight   sync.WaitGroup // Tracks active sync cycles & background loops for graceful shutdown drain
 
 	// Derived leader-scoped context cancelled immediately when HA leadership is lost
-	leaderMu        sync.Mutex
-	leaderCtx       context.Context
-	leaderCancel    context.CancelFunc
-	haLeaderTracked bool
-	haLeaderActive  bool
+	leaderMu         sync.Mutex
+	haTransitionMu   sync.Mutex // Serializes HA promotion/demotion OnHALeaderChange callbacks
+	leaderCtx        context.Context
+	leaderCancel     context.CancelFunc
+	haLeaderTracked     bool
+	haLeaderActive      bool
+	haPromotingTerm     int64         // Fencing term currently undergoing async OnHALeaderChange(true) (guarded by leaderMu)
+	haElecting          atomic.Bool   // True while ha-lease-loop is attempting standby->leader acquisition
+	haPromotedTerm      atomic.Int64  // Fencing term for which OnHALeaderChange(true) has completed
+	haPromoteFailedTerm atomic.Int64  // Fencing term whose promotion failed (fail-closed until retry or new term)
+	haPromotePending    atomic.Bool   // True while OnHALeaderChange + tunnel reconciliation is running after promotion
+	haPromoteGen        atomic.Uint64 // Monotonic generation cancelling stale async promotion callbacks on demotion
 
 	lastPrunedCfgVer atomic.Int64
 
@@ -102,6 +111,17 @@ type NodeAgent struct {
 	peerSyncWake    chan struct{}
 	nextPeerSync    int // owned by the background tick loop
 
+	// Graph-mode per-edge scheduling timestamps, cron spec tracking, retry backoff & last run diagnostics.
+	edgeSchedMu     sync.Mutex
+	edgeLastRun     map[string]time.Time
+	edgeCronAnchor  map[string]time.Time
+	edgeCronExpr    map[string]string
+	edgeRetryAfter  map[string]time.Time
+	edgeRetryStreak map[string]int
+	edgeMetaSig     map[string]string
+	edgeLastErr     map[string]string
+	nextEdgeSync    int
+
 	// Per-target lock for whole-DB bootstrap/repair so concurrent clicks never race DDL/snapshots on the same node
 	wholeDBMu             sync.Mutex
 	wholeDBActive         map[string]bool
@@ -109,15 +129,21 @@ type NodeAgent struct {
 	snapshots             onlineSnapshots
 	auditStreams          atomic.Int32
 	auditJobs             atomic.Int32
+	auditBucketsInFlight  atomic.Int32
+	interactiveTempMu     sync.Mutex
+	interactiveTempDir    string
+	interactiveTempRoot   string
+	interactiveTempLock   *os.File
 	sidecarSample         atomic.Pointer[SidecarStatus]
 	sidecarSampling       atomic.Bool
 	sidecarLoggedPressure atomic.Bool
 	peerCapacityBlocked   sync.Map // peer ID -> most recent observed capacity response
 
-	// 1-second cached DB ping for /readyz probes
-	dbPingMu            sync.Mutex
-	dbPingAt            time.Time
-	dbPingErr           error
+	// 1-second cached DB ping for /readyz probes (singleflight deduplicated to protect HA leaseDB pool)
+	dbPingMu       sync.Mutex
+	dbPingAt       time.Time
+	dbPingErr      error
+	dbPingInFlight chan struct{}
 	binlogProbeMu       sync.Mutex
 	binlogProbe         binlogProbeResult
 	binlogProbeInFlight chan struct{}
@@ -183,6 +209,11 @@ func NewNodeAgent(eng *engine.NodeEngine, secret string, enforceFirewall bool, s
 		tuning:            tuning,
 		stopCh:            make(chan struct{}),
 		activePeerSyncs:   make(map[string]struct{}),
+		edgeLastRun:       make(map[string]time.Time),
+		edgeCronAnchor:    make(map[string]time.Time),
+		edgeCronExpr:      make(map[string]string),
+		edgeMetaSig:       make(map[string]string),
+		edgeLastErr:       make(map[string]string),
 		wholeDBActive:     make(map[string]bool),
 		reportedUnreach:   make(map[string][]string),
 		wsAckByPeer:       make(map[string]*peerWSAckState),
@@ -196,6 +227,12 @@ func NewNodeAgent(eng *engine.NodeEngine, secret string, enforceFirewall bool, s
 		),
 	}
 	agent.online.Store(true)
+	agent.Client.SetGraphProvider(func() *topology.GraphTopology {
+		if cfg := eng.Config(); cfg != nil && cfg.IsGraphMode() {
+			return cfg.Graph
+		}
+		return nil
+	})
 	agent.Tunnel = transport.NewTunnelHub(eng.NodeID(), secret, func(ctx context.Context, fromNodeID string, events []model.SyncEvent) (*model.PushResponse, error) {
 		if !agent.online.Load() {
 			return nil, fmt.Errorf("node %s is offline", eng.NodeID())
@@ -207,6 +244,48 @@ func NewNodeAgent(eng *engine.NodeEngine, secret string, enforceFirewall bool, s
 		if _, err := agent.captureReadiness(ctx); err != nil {
 			return nil, err
 		}
+		if cfg := eng.Config(); cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+			if len(events) == 0 {
+				return &model.PushResponse{NodeID: eng.NodeID()}, nil
+			}
+			edgeID := events[0].EdgeID
+			if edgeID == "" {
+				return nil, fmt.Errorf("missing edge_id on graph-mode WS frame from %s", fromNodeID)
+			}
+			for i := 1; i < len(events); i++ {
+				if events[i].EdgeID != edgeID {
+					return nil, fmt.Errorf("inconsistent edge_id in WS batch from %s (%q vs %q)", fromNodeID, edgeID, events[i].EdgeID)
+				}
+			}
+			edge, ok := cfg.Graph.EdgeBetween(edgeID, fromNodeID, eng.NodeID())
+			if !ok || edge == nil || !edge.Enabled {
+				return nil, fmt.Errorf("graph WS edge %q between %s and %s is disabled or missing", edgeID, fromNodeID, eng.NodeID())
+			}
+			// Enforce unidirectional edge directionality (Target cannot push to Source unless Bidirectional).
+			if !edge.Bidirectional && !(edge.SourceNodeID == fromNodeID && edge.TargetNodeID == eng.NodeID()) {
+				return nil, fmt.Errorf("graph WS edge %q is unidirectional (%s -> %s) and rejects reverse push from %s", edgeID, edge.SourceNodeID, edge.TargetNodeID, fromNodeID)
+			}
+			return eng.ApplyBatchForEdge(ctx, fromNodeID, edgeID, events)
+		}
+		// Tree mode: reject any edge_id and enforce active online topology membership / lineage.
+		for i := range events {
+			if events[i].EdgeID != "" {
+				return nil, fmt.Errorf("edge_id %q is not permitted in tree mode", events[i].EdgeID)
+			}
+		}
+		if cfg := eng.Config(); cfg != nil && cfg.Topology != nil {
+			me, hasMe := cfg.Topology.Get(eng.NodeID())
+			peer, hasPeer := cfg.Topology.Get(fromNodeID)
+			if !hasMe || me == nil || !me.Online || !hasPeer || peer == nil || !peer.Online {
+				return nil, fmt.Errorf("tree WS peer %s is removed or offline", fromNodeID)
+			}
+			direct := peer.ParentID == me.ID || me.ParentID == peer.ID
+			failoverAllowed := (me.AllowDirectFailover && cfg.Topology.IsAncestor(peer.ID, me.ID)) ||
+				(peer.AllowDirectFailover && cfg.Topology.IsAncestor(me.ID, peer.ID))
+			if !direct && !failoverAllowed {
+				return nil, fmt.Errorf("tree WS peer %s is not an authorized neighbor of %s", fromNodeID, me.ID)
+			}
+		}
 		return eng.ApplyBatch(ctx, fromNodeID, events)
 	})
 	agent.Tunnel.SetOnAckBatch(func(peerID string, connGen uint64, ackSeqs []int64) {
@@ -216,18 +295,54 @@ func NewNodeAgent(eng *engine.NodeEngine, secret string, enforceFirewall bool, s
 		agent.clearWSAckedSeqs(peerID, connGen)
 	})
 
-	// Low-latency real-time push over active parent-initiated Reverse WS Tunnels (micro-batched: 200 events / 10ms)
+	// Low-latency real-time push over active Reverse WS Tunnels (supports both Tree neighbors and Graph edges!)
 	eng.SetOnOutboxHook(func(evt model.SyncEvent) {
 		if !agent.online.Load() || agent.Tunnel.ActiveCount() == 0 {
 			return
 		}
 		cfg := eng.Config()
-		if cfg == nil || cfg.Topology == nil {
+		if cfg == nil {
+			return
+		}
+		if cfg.IsGraphMode() && cfg.Graph != nil {
+			for _, outView := range cfg.Graph.LogicalOutEdges(eng.NodeID()) {
+				if outView.Edge == nil || !outView.Edge.Enabled ||
+					outView.Edge.SyncMode != topology.EdgeSyncRealtimeWS ||
+					outView.Edge.TransportMode == topology.TransportSSHBastion {
+					continue
+				}
+				tKey := transport.EdgeTunnelKey(outView.Edge.ID)
+				if !agent.Tunnel.IsConnected(tKey) {
+					continue
+				}
+				if eng.OpenHistoryGaps() > 0 {
+					gapCtx, gapCancel := context.WithTimeout(context.Background(), time.Second)
+					blocked := eng.IsOutboxForcePrunedForPeer(gapCtx, outView.ToNodeID, outView.Edge.ID)
+					gapCancel()
+					if blocked {
+						continue
+					}
+				}
+				if projEvt, ok := eng.ProjectEventForEdge(cfg, outView.Edge.ID, outView.ToNodeID, evt); ok {
+					agent.Tunnel.EnqueuePush(tKey, projEvt)
+				}
+			}
+			return
+		}
+		if cfg.Topology == nil {
 			return
 		}
 		for _, neighbor := range cfg.Topology.NeighborsOf(eng.NodeID()) {
 			if !neighbor.Online || !agent.Tunnel.IsConnected(neighbor.ID) {
 				continue
+			}
+			if eng.OpenHistoryGaps() > 0 {
+				gapCtx, gapCancel := context.WithTimeout(context.Background(), time.Second)
+				blocked := eng.IsOutboxForcePrunedForPeer(gapCtx, neighbor.ID, "")
+				gapCancel()
+				if blocked {
+					continue
+				}
 			}
 			if eng.ShouldRouteEventToPeer(cfg.Topology, neighbor.ID, evt) {
 				agent.Tunnel.EnqueuePush(neighbor.ID, evt)
@@ -308,14 +423,78 @@ func (a *NodeAgent) verifyInbound(w http.ResponseWriter, r *http.Request, body [
 func (a *NodeAgent) authorizeInbound(w http.ResponseWriter, r *http.Request, requestedNode string, requireAncestor bool) bool {
 	caller := r.Header.Get(transport.HeaderNodeID)
 	cfg := a.Engine.Config()
-	if cfg == nil || cfg.Topology == nil {
+	if cfg == nil || (cfg.Topology == nil && !cfg.IsGraphMode()) {
 		http.Error(w, "node topology unavailable", http.StatusServiceUnavailable)
 		return false
 	}
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		if requestedNode != "" && requestedNode != caller {
+			http.Error(w, "caller does not match requested peer", http.StatusForbidden)
+			return false
+		}
+		isCP := cfg.Graph.ControlPlaneNodeID != "" && caller == cfg.Graph.ControlPlaneNodeID
+		_, known := cfg.Graph.GetNode(caller)
+		if !known && !isCP {
+			http.Error(w, "unknown caller in graph topology", http.StatusForbidden)
+			return false
+		}
+		// SECURITY: Enforce privileged Control-Plane authorization BEFORE checking any ?edge_id= query parameter
+		// so a peer cannot bypass requireAncestor by appending ?edge_id=e1 to management endpoints!
+		// Fail closed when ControlPlaneNodeID is empty on remote privileged calls.
+		if requireAncestor {
+			if caller != a.Engine.NodeID() && !isCP {
+				http.Error(w, "caller is not the authorized graph control plane", http.StatusForbidden)
+				return false
+			}
+			return true
+		}
+		if edgeID := r.URL.Query().Get("edge_id"); edgeID != "" {
+			if _, ok := cfg.Graph.EdgeBetween(edgeID, caller, a.Engine.NodeID()); !ok && !isCP {
+				http.Error(w, "caller is not an endpoint of the requested edge", http.StatusForbidden)
+				return false
+			}
+		}
+		return true
+	}
 	if _, known := cfg.Topology.Get(caller); !known ||
 		(requestedNode != "" && requestedNode != caller) ||
-		(requireAncestor && caller != a.Engine.NodeID() && !cfg.Topology.IsAncestor(caller, a.Engine.NodeID())) {
+		(requireAncestor && caller != a.Engine.NodeID() && !cfg.Topology.IsAncestor(caller, a.Engine.NodeID())) ||
+		(!requireAncestor && caller != a.Engine.NodeID() &&
+			!cfg.Topology.IsAncestor(caller, a.Engine.NodeID()) &&
+			!cfg.Topology.IsAncestor(a.Engine.NodeID(), caller)) {
 		http.Error(w, "caller is outside the permitted topology scope", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func (a *NodeAgent) authorizeGraphIncidentOrCP(w http.ResponseWriter, r *http.Request) bool {
+	caller := r.Header.Get(transport.HeaderNodeID)
+	cfg := a.Engine.Config()
+	if cfg == nil || (cfg.Topology == nil && !cfg.IsGraphMode()) {
+		http.Error(w, "node topology unavailable", http.StatusServiceUnavailable)
+		return false
+	}
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		isCP := cfg.Graph.ControlPlaneNodeID != "" && caller == cfg.Graph.ControlPlaneNodeID
+		if caller == a.Engine.NodeID() || isCP {
+			return true
+		}
+		for _, e := range cfg.Graph.IncidentEdges(a.Engine.NodeID()) {
+			if e != nil && e.Enabled && ((e.SourceNodeID == caller && e.TargetNodeID == a.Engine.NodeID()) || (e.TargetNodeID == caller && e.SourceNodeID == a.Engine.NodeID())) {
+				return true
+			}
+		}
+		http.Error(w, "caller is not an incident peer or graph control plane", http.StatusForbidden)
+		return false
+	}
+	if _, known := cfg.Topology.Get(caller); !known {
+		http.Error(w, "caller is outside the permitted topology scope", http.StatusForbidden)
+		return false
+	}
+	localID := a.Engine.NodeID()
+	if caller != localID && !cfg.Topology.IsAncestor(caller, localID) && !cfg.Topology.IsAncestor(localID, caller) {
+		http.Error(w, "caller is outside the permitted tree lineage", http.StatusForbidden)
 		return false
 	}
 	return true
@@ -325,12 +504,27 @@ func (a *NodeAgent) authorizePrivilegedRequest(w http.ResponseWriter, r *http.Re
 	switch r.URL.Path {
 	case "/api/v1/sync/tunnel":
 		peer := r.URL.Query().Get("peer_id")
+		if r.URL.Query().Get("edge_id") != "" {
+			cfg := a.Engine.Config()
+			if cfg == nil || !cfg.IsGraphMode() || cfg.Graph == nil {
+				http.Error(w, "edge_id tunnel is only valid in graph mode", http.StatusForbidden)
+				return false
+			}
+			return a.authorizeInbound(w, r, peer, false)
+		}
 		return a.authorizeInbound(w, r, peer, true)
 	case "/api/v1/sync/schema/apply", "/api/v1/sync/schema/discover", "/api/v1/sync/snapshot/bootstrap",
 		"/api/v1/sync/snapshot/apply", transport.OnlineSnapshotApplyPath, "/api/v1/sync/config/apply", "/api/v1/sync/table/rows",
 		"/api/v1/sync/gaps/resolve", "/api/v1/sync/conflicts/resolve", "/api/v1/sync/dlq/retry",
-		"/api/v1/sync/dlq/dismiss", "/api/v1/sync/trigger", "/api/v1/sync/ownership/assign":
+		"/api/v1/sync/dlq/dismiss", "/api/v1/sync/trigger", "/api/v1/sync/ownership/assign",
+		"/api/v1/sync/probe-peer", "/api/v1/sync/edge/compare", "/api/v1/sync/edge/repair", "/api/v1/sync/edge/checkpoint",
+		"/api/v1/sync/events", "/api/v1/sync/events/detail",
+		"/api/v1/sync/conflicts", "/api/v1/sync/dlq", "/api/v1/sync/dlq/detail",
+		"/api/v1/sync/gaps",
+		transport.RepairProbePath, transport.RecoveryFencePath, transport.AuditRowsPath:
 		return a.authorizeInbound(w, r, "", true)
+	case "/api/v1/sync/schema", "/api/v1/sync/row-meta/batch":
+		return a.authorizeGraphIncidentOrCP(w, r)
 	default:
 		return true
 	}
@@ -366,7 +560,11 @@ func (a *NodeAgent) SetTuning(t RuntimeTuning) {
 	a.wakePeerSyncWaiters()
 	a.peerSyncMu.Unlock()
 	a.maxBodyBytesOverride.Store(0)
-	a.Client.SetMaxBodyBytes(int64(t.MaxHTTPBodyMB) * 1024 * 1024)
+	maxBytes := int64(t.MaxHTTPBodyMB) * 1024 * 1024
+	a.Client.SetMaxBodyBytes(maxBytes)
+	if a.Tunnel != nil {
+		a.Tunnel.SetMaxMsgBytes(maxBytes)
+	}
 	if a.Engine != nil {
 		a.Engine.SetApplyShards(t.ApplyShards)
 		maxApplyConc := t.DBMaxOpenConns * 60 / 100
@@ -375,6 +573,7 @@ func (a *NodeAgent) SetTuning(t RuntimeTuning) {
 		}
 		a.Engine.SetMaxApplyConcurrency(maxApplyConc)
 		var releaseOld *LeaseGuard
+		var becameUnleased bool
 		a.leaseMu.Lock()
 		if t.EnableLeaderLease {
 			ttl := time.Duration(t.LeaseTTLSec) * time.Second
@@ -387,12 +586,27 @@ func (a *NodeAgent) SetTuning(t RuntimeTuning) {
 		} else if a.lease != nil {
 			releaseOld = a.lease
 			a.lease = nil
+			becameUnleased = true
 		}
 		a.leaseMu.Unlock()
 		if releaseOld != nil {
 			relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = releaseOld.Release(relCtx)
 			cancel()
+		}
+		if becameUnleased {
+			a.haTransitionMu.Lock()
+			a.haPromoteGen.Add(1)
+			a.haElecting.Store(false)
+			a.haPromotePending.Store(false)
+			a.haPromotedTerm.Store(0)
+			a.haPromoteFailedTerm.Store(0)
+			a.leaderMu.Lock()
+			a.haLeaderTracked = false
+			a.haLeaderActive = false
+			a.leaderMu.Unlock()
+			a.Engine.OnHALeaderChange(context.Background(), true)
+			a.haTransitionMu.Unlock()
 		}
 	}
 }
@@ -442,16 +656,48 @@ func (a *NodeAgent) LeaseGuard() *LeaseGuard {
 }
 
 // IsLeader reports whether this agent currently holds active leadership (always true when lease mode is disabled).
+// Lock-free so callers holding a.leaderMu (such as getLeaderContext) can invoke it without lock-ordering deadlocks.
 func (a *NodeAgent) IsLeader() bool {
+	if a.haElecting.Load() || a.haPromotePending.Load() {
+		return false
+	}
 	g := a.LeaseGuard()
 	if g == nil {
 		return true
 	}
-	return g.IsLeader()
+	grant := g.activeGrant()
+	if grant == nil || grant.term <= 0 {
+		return false
+	}
+	if a.haPromoteFailedTerm.Load() == grant.term {
+		return false
+	}
+	return true
 }
 
 // LeaderWriteContext pins the lease term to an operation before it can wait on I/O.
+// Returns (ctx, false) while standby->leader election or promotion is in progress or failed
+// for the current lease term so no data-plane write can race promotion or serve stale standby caches.
 func (a *NodeAgent) LeaderWriteContext(ctx context.Context) (context.Context, bool) {
+	if a.haElecting.Load() || a.haPromotePending.Load() {
+		return ctx, false
+	}
+	g := a.LeaseGuard()
+	if g != nil {
+		grant := g.activeGrant()
+		if grant == nil || grant.term <= 0 {
+			return ctx, false
+		}
+		if a.haPromoteFailedTerm.Load() == grant.term {
+			return ctx, false
+		}
+	}
+	return a.leaderWriteContextRaw(ctx)
+}
+
+// leaderWriteContextRaw builds a fenced leader write context without checking haPromotePending,
+// reserved exclusively for the HA promotion transition itself.
+func (a *NodeAgent) leaderWriteContextRaw(ctx context.Context) (context.Context, bool) {
 	g := a.LeaseGuard()
 	if g == nil {
 		return ctx, true
@@ -484,11 +730,18 @@ func (a *NodeAgent) Tuning() RuntimeTuning {
 func (a *NodeAgent) SetMaxHTTPBodyBytes(n int64) {
 	if n <= 0 {
 		a.maxBodyBytesOverride.Store(0)
-		a.Client.SetMaxBodyBytes(a.maxBodyBytes())
+		eff := a.maxBodyBytes()
+		a.Client.SetMaxBodyBytes(eff)
+		if a.Tunnel != nil {
+			a.Tunnel.SetMaxMsgBytes(eff)
+		}
 		return
 	}
 	a.maxBodyBytesOverride.Store(n)
 	a.Client.SetMaxBodyBytes(n)
+	if a.Tunnel != nil {
+		a.Tunnel.SetMaxMsgBytes(n)
+	}
 }
 
 func (a *NodeAgent) recordBlockedOversized(direction, peerID string, ov transport.OversizedEventError) {
@@ -698,7 +951,57 @@ func (a *NodeAgent) pruneStalePeersIfNeeded(cfgVer int64, topo *topology.Topolog
 		}
 	}
 	a.reportedUnreachMu.Unlock()
+	a.peerCapacityBlocked.Range(func(k, _ any) bool {
+		if id, ok := k.(string); ok && !active[id] {
+			a.peerCapacityBlocked.Delete(k)
+		}
+		return true
+	})
+	a.oversizedMu.Lock()
+	for k, ov := range a.blockedOversized {
+		_, keyPeer, hasSep := strings.Cut(k, ":")
+		if (hasSep && keyPeer != "" && !active[keyPeer]) || (ov.PeerID != "" && !active[ov.PeerID]) {
+			delete(a.blockedOversized, k)
+		}
+	}
+	a.oversizedMu.Unlock()
+	if curCfg := a.Engine.Config(); curCfg != nil && !curCfg.IsGraphMode() {
+		a.ReconcileTreeTunnels(curCfg)
+	}
 	a.lastPrunedCfgVer.Store(cfgVer)
+}
+
+// ReconcileTreeTunnels closes Reverse WS tunnels for Tree-mode peers that were removed,
+// paused, re-parented, or switched away from reverse_ws_tunnel, and prunes stale HTTP/bastion clients.
+func (a *NodeAgent) ReconcileTreeTunnels(cfg *model.ClusterConfig) {
+	if cfg == nil || cfg.IsGraphMode() || cfg.Topology == nil {
+		return
+	}
+	localID := a.Engine.NodeID()
+	me, ok := cfg.Topology.Get(localID)
+	activeWS := make(map[string]bool)
+	if ok && me != nil && me.Online {
+		for _, n := range cfg.Topology.Nodes {
+			if n == nil || n.ID == localID || !n.Online {
+				continue
+			}
+			if n.ParentID == localID && n.TransportMode == topology.TransportReverseWSTunnel {
+				activeWS[n.ID] = true
+			} else if me.ParentID == n.ID && me.TransportMode == topology.TransportReverseWSTunnel {
+				activeWS[n.ID] = true
+			} else if n.AllowDirectFailover && n.TransportMode == topology.TransportReverseWSTunnel && cfg.Topology.IsAncestor(localID, n.ID) {
+				activeWS[n.ID] = true
+			} else if me.AllowDirectFailover && me.TransportMode == topology.TransportReverseWSTunnel && cfg.Topology.IsAncestor(n.ID, localID) {
+				activeWS[n.ID] = true
+			}
+		}
+	}
+	if a.Tunnel != nil {
+		a.Tunnel.SyncActiveKeys(activeWS)
+	}
+	if a.Client != nil {
+		a.Client.PruneForConfig(cfg)
+	}
 }
 
 // ListenAndServe starts the Data Plane HTTP/WS server on listenAddr (use "127.0.0.1:0" for ephemeral port).
@@ -751,19 +1054,34 @@ func (a *NodeAgent) Endpoint() string { return a.addr }
 func (a *NodeAgent) SetOnline(online bool) {
 	a.online.Store(online)
 	if !online {
+		a.peerSyncMu.Lock()
+		a.wakePeerSyncWaiters()
+		a.peerSyncMu.Unlock()
 		a.cancelOnlineSnapshots()
 		a.Tunnel.Close()
+		if g := a.LeaseGuard(); g != nil {
+			// Demote local leader context and pause CDC capture BEFORE releasing DB lease
+			// so a standby cannot take over while local capture is still active!
+			a.resetLeaderContext(context.Background(), false)
+			if g.IsLeader() {
+				relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = g.Release(relCtx)
+				cancel()
+			}
+		}
 	}
 }
 
 func (a *NodeAgent) IsOnline() bool { return a.online.Load() && !a.shuttingDown.Load() }
 
 func (a *NodeAgent) getLeaderContext(parent context.Context) context.Context {
+	// Snapshot leaderCtx and release leaderMu BEFORE calling LeaderWriteContext -> EnsureLeaderClock
+	// so a slow DB clock floor query can never block ha-lease-loop's resetLeaderContext heartbeat!
 	a.leaderMu.Lock()
-	defer a.leaderMu.Unlock()
 	if a.leaderCtx != nil {
 		parent = a.leaderCtx
 	}
+	a.leaderMu.Unlock()
 	if ctx, leader := a.LeaderWriteContext(parent); leader {
 		return ctx
 	}
@@ -776,16 +1094,38 @@ func (a *NodeAgent) resetLeaderContext(parent context.Context, isLeader bool) {
 	var (
 		lostLeadership   bool
 		gainedLeadership bool
+		promoteGen       uint64
+		promotedTerm     int64
+		leaderCtx        context.Context
 	)
-	hasLease := a.LeaseGuard() != nil
+	lease := a.LeaseGuard()
+	hasLease := lease != nil
+	var failedClockTerm int64
 	if hasLease && isLeader {
 		clockCtx, cancel := context.WithTimeout(parent, 3*time.Second)
-		_, isLeader = a.LeaderWriteContext(clockCtx)
+		_, ok := a.leaderWriteContextRaw(clockCtx)
 		cancel()
+		if ok {
+			promotedTerm = lease.FencingTerm()
+			if promotedTerm <= 0 {
+				isLeader = false
+			}
+		} else {
+			failedClockTerm = lease.FencingTerm()
+			isLeader = false
+		}
 	}
 
 	a.leaderMu.Lock()
 	if !isLeader {
+		a.haPromoteGen.Add(1)
+		a.haPromotePending.Store(false)
+		a.haPromotedTerm.Store(0)
+		if failedClockTerm > 0 {
+			a.haPromoteFailedTerm.Store(failedClockTerm)
+		} else {
+			a.haPromoteFailedTerm.Store(0)
+		}
 		if a.leaderCancel != nil {
 			a.leaderCancel()
 			a.leaderCancel = nil
@@ -798,6 +1138,7 @@ func (a *NodeAgent) resetLeaderContext(parent context.Context, isLeader bool) {
 		if hasLease {
 			a.haLeaderTracked = true
 			a.haLeaderActive = false
+			a.haPromotingTerm = 0
 		}
 		a.leaderMu.Unlock()
 		if lostLeadership {
@@ -806,7 +1147,14 @@ func (a *NodeAgent) resetLeaderContext(parent context.Context, isLeader bool) {
 				a.Tunnel.Close()
 			}
 			if hasLease && a.Engine != nil {
-				a.Engine.OnHALeaderChange(context.Background(), false)
+				a.haTransitionMu.Lock()
+				a.leaderMu.Lock()
+				stillDemoted := !a.haLeaderActive
+				a.leaderMu.Unlock()
+				if stillDemoted {
+					a.Engine.OnHALeaderChange(context.Background(), false)
+				}
+				a.haTransitionMu.Unlock()
 			}
 		}
 		return
@@ -814,19 +1162,77 @@ func (a *NodeAgent) resetLeaderContext(parent context.Context, isLeader bool) {
 	if a.leaderCtx == nil || a.leaderCtx.Err() != nil {
 		a.leaderCtx, a.leaderCancel = context.WithCancel(parent)
 	}
-	if hasLease && (!a.haLeaderTracked || !a.haLeaderActive) {
+	leaderCtx = a.leaderCtx
+	if hasLease && a.haPromotePending.Load() && a.haPromotingTerm == promotedTerm {
+		// Async promotion for this exact fencing term is already in flight; do NOT bump haPromoteGen
+		// or spawn a duplicate ha-promote goroutine (prevents >1s OnHALeaderChange infinite livelock!).
+	} else if hasLease && (!a.haLeaderTracked || !a.haLeaderActive || a.haPromotedTerm.Load() != promotedTerm) {
 		gainedLeadership = true
 		a.haLeaderTracked = true
 		a.haLeaderActive = true
+		a.haPromotingTerm = promotedTerm
+		promoteGen = a.haPromoteGen.Add(1)
+		a.haPromotePending.Store(true)
 	}
 	a.leaderMu.Unlock()
 
-	if gainedLeadership && a.Engine != nil {
-		pCtx, pCancel := context.WithTimeout(parent, 10*time.Second)
-		if writeCtx, ok := a.LeaderWriteContext(pCtx); ok {
-			a.Engine.OnHALeaderChange(writeCtx, true)
+	if gainedLeadership {
+		runPromote := func() {
+			defer func() {
+				a.leaderMu.Lock()
+				if a.haPromoteGen.Load() == promoteGen {
+					a.haPromotingTerm = 0
+					a.haPromotePending.Store(false)
+				}
+				a.leaderMu.Unlock()
+			}()
+			if a.Engine == nil {
+				return
+			}
+			a.haTransitionMu.Lock()
+			defer a.haTransitionMu.Unlock()
+			if a.haPromoteGen.Load() != promoteGen {
+				return
+			}
+			baseCtx := leaderCtx
+			if baseCtx == nil {
+				baseCtx = parent
+			}
+			pCtx, pCancel := context.WithTimeout(baseCtx, 10*time.Second)
+			writeCtx, ok := a.leaderWriteContextRaw(pCtx)
+			if ok && a.haPromoteGen.Load() == promoteGen {
+				a.Engine.OnHALeaderChange(writeCtx, true)
+				if a.haPromoteGen.Load() == promoteGen && a.LeaseGuard() == lease && lease.FencingTerm() == promotedTerm {
+					a.haPromoteFailedTerm.Store(0)
+					a.haPromotedTerm.Store(promotedTerm)
+				}
+			} else if a.haPromoteGen.Load() == promoteGen {
+				// Promotion failed transiently (e.g. business DB blip): gate this term fail-closed and clear
+				// haLeaderActive so the next 1s lease tick retries OnHALeaderChange instead of exposing unpromoted leadership!
+				a.haPromoteFailedTerm.Store(promotedTerm)
+				a.leaderMu.Lock()
+				if a.haPromoteGen.Load() == promoteGen {
+					a.haLeaderActive = false
+				}
+				a.leaderMu.Unlock()
+			}
+			pCancel()
+			if a.haPromoteGen.Load() == promoteGen && a.haPromotedTerm.Load() == promotedTerm {
+				if cfg := a.Engine.Config(); cfg != nil && cfg.IsGraphMode() {
+					a.ReconcileGraphTunnels(cfg)
+				}
+			}
 		}
-		pCancel()
+		// When ha-lease-loop is active, run promotion asynchronously so a slow binlog connect/handshake
+		// never stalls the lease renewal heartbeat and causes the new leader to lose its own short TTL lease!
+		if a.bgStarted.Load() && a.tryEnterInFlight() {
+			safeGo("ha-promote", func() {
+				defer a.inFlight.Done()
+				runPromote()
+			})
+		} else {
+			runPromote()
+		}
 	}
 }
 
@@ -873,22 +1279,34 @@ func (a *NodeAgent) StartBackgroundLoop(ctx context.Context) {
 				if renewInterval < time.Second {
 					renewInterval = time.Second
 				}
-				if !force && !lastRenew.IsZero() && time.Since(lastRenew) < renewInterval && g.IsLeader() {
+				if !force && !lastRenew.IsZero() && time.Since(lastRenew) < renewInterval && g.IsLeader() && a.haPromotedTerm.Load() == g.FencingTerm() {
 					return
 				}
-				lastRenew = time.Now()
 				if !a.online.Load() {
+					lastRenew = time.Time{}
 					a.resetLeaderContext(loopCtx, false)
 					return
+				}
+				wasLeader := g.IsLeader()
+				if !wasLeader {
+					// Fail closed BEFORE TryAcquireOrRenew commits the DB lease so IsLeader()/LeaderWriteContext()
+					// never observe leadership until resetLeaderContext hands off to haPromotePending!
+					a.haElecting.Store(true)
 				}
 				rCtx, rCancel := context.WithTimeout(loopCtx, 3*time.Second)
 				isLeader, err := g.TryAcquireOrRenew(rCtx)
 				rCancel()
-				if err != nil {
-					a.resetLeaderContext(loopCtx, isLeader)
-					return
-				}
 				a.resetLeaderContext(loopCtx, isLeader)
+				if !wasLeader {
+					a.haElecting.Store(false)
+				}
+				if err == nil && isLeader && a.IsLeader() {
+					// Advance lastRenew ONLY after renewal AND promotion actually succeed so transient DB blips
+					// retry on the very next 1s tick instead of burning a full TTL/3 window!
+					lastRenew = time.Now()
+				} else if !isLeader {
+					lastRenew = time.Time{}
+				}
 			}
 			// Run an immediate initial election step on startup so a solo HA leader becomes active in milliseconds.
 			if loopCtx.Err() == nil {
@@ -1044,13 +1462,28 @@ func (a *NodeAgent) RunSidecarGC(ctx context.Context) (storage.SidecarPruneRepor
 		ChunkSize:          t.GCChunkSize,
 		ReclaimSpace:       true,
 	}
-	if cfg.OutboxMaxRetention > 0 {
+	hasGraphLagCap := false
+	if clusterCfg := a.Engine.Config(); clusterCfg != nil && clusterCfg.IsGraphMode() && clusterCfg.Graph != nil {
+		for _, e := range clusterCfg.Graph.IncidentEdges(a.Engine.NodeID()) {
+			if e != nil && e.MaxLagRetentionHours > 0 {
+				hasGraphLagCap = true
+				break
+			}
+		}
+	}
+	if cfg.OutboxMaxRetention > 0 || hasGraphLagCap {
 		checkStarted := time.Now()
 		_, pressure, probeErr := a.probeSidecarCapacity(ctx, t)
-		if pressure || probeErr != nil {
+		writePressure := a.Engine.SidecarWriteStatus().Active
+		if pressure || probeErr != nil || writePressure {
 			cfg.OutboxMaxRetention = 0
+			// Explicitly disable ALL force-pruning (including Graph MaxLagRetentionHours) under capacity pressure/probe errors!
+			cfg.AllowForceOutboxPrune = func() bool { return false }
 		} else {
 			cfg.AllowForceOutboxPrune = func() bool {
+				if a.Engine.SidecarWriteStatus().Active {
+					return false
+				}
 				sample := a.sidecarSample.Load()
 				probeOK := sample == nil || sample.SampledAt.Before(checkStarted) ||
 					(sample.CapacityProbeOK && !sample.CapacityPressure)
@@ -1058,16 +1491,50 @@ func (a *NodeAgent) RunSidecarGC(ctx context.Context) (storage.SidecarPruneRepor
 			}
 		}
 	}
-	a.snapshots.gcGate.Lock()
-	a.snapshots.mu.Lock()
-	openSnapshots := len(a.snapshots.active) > 0
-	a.snapshots.mu.Unlock()
+	// Only hold snapshots.gcGate across Outbox pruning (so long applied/conflict/DLQ/tombstone GC
+	// never blocks concurrent online snapshot openings!), releasing via defer so panics cannot deadlock gcGate.
+	var (
+		rep storage.SidecarPruneReport
+		err error
+	)
+	var openSnapshots bool
+	func() {
+		a.snapshots.gcGate.Lock()
+		defer a.snapshots.gcGate.Unlock()
+		a.snapshots.mu.Lock()
+		openSnapshots = len(a.snapshots.active) > 0
+		a.snapshots.mu.Unlock()
+		if openSnapshots {
+			return
+		}
+		outboxCfg := engine.SidecarRetentionConfig{
+			OutboxRetention:       cfg.OutboxRetention,
+			OutboxMaxRetention:    cfg.OutboxMaxRetention,
+			ChunkSize:             cfg.ChunkSize,
+			AllowForceOutboxPrune: cfg.AllowForceOutboxPrune,
+		}
+		rep, err = a.Engine.PruneSidecarSafe(ctx, outboxCfg)
+	}()
 	if openSnapshots {
 		cfg.OutboxRetention = 0
 		cfg.OutboxMaxRetention = 0
+		cfg.SkipOutbox = true
+		rep, err = a.Engine.PruneSidecarSafe(ctx, cfg)
+	} else if err == nil {
+		otherCfg := cfg
+		otherCfg.OutboxRetention = 0
+		otherCfg.OutboxMaxRetention = 0
+		otherCfg.SkipOutbox = true
+		otherRep, otherErr := a.Engine.PruneSidecarSafe(ctx, otherCfg)
+		rep.AppliedDeleted = otherRep.AppliedDeleted
+		rep.ConflictsDeleted = otherRep.ConflictsDeleted
+		rep.DLQDeleted = otherRep.DLQDeleted
+		rep.TombstonesDeleted = otherRep.TombstonesDeleted
+		if otherRep.OutboxBacklogRows > 0 || rep.OutboxBacklogRows == 0 {
+			rep.OutboxBacklogRows = otherRep.OutboxBacklogRows
+		}
+		err = otherErr
 	}
-	rep, err := a.Engine.PruneSidecarSafe(ctx, cfg)
-	a.snapshots.gcGate.Unlock()
 	if err == nil {
 		if rep.OutboxDeleted > 0 {
 			a.gcOutboxPrunedTotal.Add(rep.OutboxDeleted)
@@ -1107,14 +1574,230 @@ func (a *NodeAgent) RunHistoryGC(ctx context.Context) (int64, int64, error) {
 	return rep.OutboxDeleted, rep.AppliedDeleted, err
 }
 
-// RunAutoReconcilePass audits all online descendants across all enabled tables using 16-bucket Merkle checksums.
-// When tuning.AutoReconcileRepair is true, any detected drift is healed automatically.
+// ReconcileGraphTunnels closes stale WS tunnels for edges that were deleted, disabled,
+// structurally mutated, or switched away from realtime_ws mode, closes legacy Tree tunnels,
+// syncs forced-offline circuit-breaker flags, and prunes stale per-edge state.
+func (a *NodeAgent) ReconcileGraphTunnels(cfg *model.ClusterConfig) {
+	if cfg == nil || !cfg.IsGraphMode() || cfg.Graph == nil {
+		return
+	}
+	localID := a.Engine.NodeID()
+	activeWSKeys := make(map[string]bool)
+	activeEdgeIDs := make(map[string]bool)
+	activeCBKeys := make(map[string]bool)
+	var changedWSKeys []string
+
+	a.edgeSchedMu.Lock()
+	if a.edgeMetaSig == nil {
+		a.edgeMetaSig = make(map[string]string)
+	}
+	if a.edgeCronExpr == nil {
+		a.edgeCronExpr = make(map[string]string)
+	}
+	for _, e := range cfg.Graph.IncidentEdges(localID) {
+		if e == nil {
+			continue
+		}
+		activeEdgeIDs[e.ID] = true
+		cbKey := storage.EdgeCheckpointKey(e.ID)
+		activeCBKeys[cbKey] = true
+		peerID, _ := topology.EdgePeerFor(e, localID)
+		peerOnline := false
+		peerEndpoint := ""
+		if p, ok := cfg.Graph.GetNode(peerID); ok && p != nil {
+			peerOnline = p.Online
+			peerEndpoint = p.Endpoint
+		}
+		a.cb.MarkForcedOffline(cbKey, !e.Enabled || !peerOnline)
+		if e.SyncMode == topology.EdgeSyncCronBatch && a.edgeCronExpr[e.ID] != e.CronExpr {
+			a.edgeCronExpr[e.ID] = e.CronExpr
+			delete(a.edgeCronAnchor, e.ID)
+		}
+		metaSig := fmt.Sprintf("%s|%s|%v|%s|%s|%s", e.SourceNodeID, e.TargetNodeID, e.Bidirectional, e.DialDirection, e.TransportMode, peerEndpoint)
+		if prevSig, ok := a.edgeMetaSig[e.ID]; ok && prevSig != metaSig {
+			changedWSKeys = append(changedWSKeys, transport.EdgeTunnelKey(e.ID))
+		}
+		a.edgeMetaSig[e.ID] = metaSig
+		if e.Enabled && peerOnline && e.SyncMode == topology.EdgeSyncRealtimeWS && e.TransportMode != topology.TransportSSHBastion {
+			activeWSKeys[transport.EdgeTunnelKey(e.ID)] = true
+		}
+	}
+	for eid := range a.edgeLastRun {
+		if !activeEdgeIDs[eid] {
+			delete(a.edgeLastRun, eid)
+		}
+	}
+	for eid := range a.edgeCronAnchor {
+		if !activeEdgeIDs[eid] {
+			delete(a.edgeCronAnchor, eid)
+		}
+	}
+	for eid := range a.edgeCronExpr {
+		if !activeEdgeIDs[eid] {
+			delete(a.edgeCronExpr, eid)
+		}
+	}
+	for eid := range a.edgeMetaSig {
+		if !activeEdgeIDs[eid] {
+			delete(a.edgeMetaSig, eid)
+		}
+	}
+	for eid := range a.edgeLastErr {
+		if !activeEdgeIDs[eid] {
+			delete(a.edgeLastErr, eid)
+		}
+	}
+	for eid := range a.edgeRetryAfter {
+		if !activeEdgeIDs[eid] {
+			delete(a.edgeRetryAfter, eid)
+		}
+	}
+	for eid := range a.edgeRetryStreak {
+		if !activeEdgeIDs[eid] {
+			delete(a.edgeRetryStreak, eid)
+		}
+	}
+	a.edgeSchedMu.Unlock()
+
+	if a.Tunnel != nil {
+		// Closes stale edge tunnels AND any legacy Tree-mode tunnels (including nodes removed during Tree->Graph).
+		a.Tunnel.SyncActiveKeys(activeWSKeys)
+		for _, k := range changedWSKeys {
+			a.Tunnel.ClosePeer(k)
+		}
+	}
+	if a.Client != nil {
+		a.Client.PruneForConfig(cfg)
+	}
+	a.cb.PrunePeers(activeCBKeys)
+	a.peerCapacityBlocked.Range(func(k, _ any) bool {
+		if id, ok := k.(string); ok && !activeCBKeys[id] {
+			a.peerCapacityBlocked.Delete(k)
+		}
+		return true
+	})
+	a.oversizedMu.Lock()
+	for k, ov := range a.blockedOversized {
+		parts := strings.SplitN(k, ":", 2)
+		if len(parts) == 2 && !activeCBKeys[parts[1]] && (ov.PeerID == "" || !activeCBKeys[ov.PeerID]) {
+			delete(a.blockedOversized, k)
+		}
+	}
+	a.oversizedMu.Unlock()
+	a.wsAckMu.Lock()
+	for k := range a.wsAckByPeer {
+		if !strings.HasPrefix(k, "edge:") || !activeWSKeys[k] {
+			delete(a.wsAckByPeer, k)
+		}
+	}
+	a.wsAckMu.Unlock()
+}
+
+// RunAutoReconcilePass audits all online descendants (Tree mode) or active dialed edges (Graph mode)
+// using 16-bucket Merkle checksums. When tuning.AutoReconcileRepair is true, detected drift is healed automatically.
 func (a *NodeAgent) RunAutoReconcilePass(ctx context.Context) (driftsFound int, repairedRows int) {
 	cfg := a.Engine.Config()
-	if cfg == nil || cfg.Topology == nil {
+	if cfg == nil {
 		return 0, 0
 	}
 	t := a.Tuning()
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		localID := a.Engine.NodeID()
+		for _, edge := range cfg.Graph.AllEdgesSorted() {
+			if edge == nil || !edge.Enabled ||
+				edge.SyncMode == topology.EdgeSyncManualOnce ||
+				edge.SyncMode == topology.EdgeSyncCronBatch {
+				continue
+			}
+			if !cfg.Graph.ShouldNodeDialEdge(localID, edge) {
+				continue
+			}
+			ck := storage.EdgeCheckpointKey(edge.ID)
+			if a.cb.IsOffline(ck) {
+				continue
+			}
+			peerID, ok := topology.EdgePeerFor(edge, localID)
+			if !ok {
+				continue
+			}
+			peer, ok := cfg.Graph.GetNode(peerID)
+			if !ok || peer == nil || !peer.Online {
+				continue
+			}
+			effRules := rules.ResolveEffectiveEdgeRules(edge, cfg.RuleTemplates, cfg.EdgeBindings)
+			seen := make(map[string]bool)
+			var tables []string
+			var sourceCatalog []string
+			if edge.SourceNodeID == localID {
+				sourceCatalog, _ = a.Engine.DB().ListTables(ctx)
+			} else if srcNode, okS := cfg.Graph.GetNode(edge.SourceNodeID); okS && srcNode != nil {
+				// On DialTargetToSource edges, discover wildcard source tables from the remote source node!
+				meNode, _ := cfg.Graph.GetNode(localID)
+				if snap, sErr := a.Client.FetchSchemasGraph(ctx, cfg.Graph, srcNode, meNode); sErr == nil && snap != nil {
+					for _, sch := range snap.Schemas {
+						if sch != nil && sch.TableName != "" {
+							sourceCatalog = append(sourceCatalog, sch.TableName)
+						}
+					}
+				}
+			}
+			for _, r := range effRules {
+				if r == nil || !r.Enabled {
+					continue
+				}
+				if !r.IsWildcard() {
+					if !seen[r.SourceTable] {
+						seen[r.SourceTable] = true
+						tables = append(tables, r.SourceTable)
+					}
+				} else {
+					for _, tbl := range sourceCatalog {
+						if r.MatchesSourceTable(tbl) && !seen[tbl] {
+							seen[tbl] = true
+							tables = append(tables, tbl)
+						}
+					}
+				}
+			}
+			for _, tbl := range tables {
+				rep, err := a.CompareEdge(ctx, edge.ID, tbl)
+				if err != nil || rep == nil || rep.Consistent {
+					continue
+				}
+				driftsFound++
+				a.reconcileDriftTotal.Add(1)
+				log.Printf("[TreeSync Watchdog] Graph Merkle drift detected on edge %s table %s (missing=%d extra=%d mismatch=%d)",
+					edge.ID, tbl, rep.DifferenceCounts.Missing, rep.DifferenceCounts.Extra, rep.DifferenceCounts.Mismatch)
+				if t.AutoReconcileRepair {
+					er, matched := rules.MatchEdgeTableRule(effRules, tbl)
+					// Never run destructive SOURCE_WINS auto-repair on unidirectional TARGET_WINS or from_now
+					// (incremental/archive) edges — target-owned / historical rows would be permanently deleted!
+					if !edge.Bidirectional && ((matched && er != nil && er.ConflictStrategy == rules.ConflictTargetWins) || edge.InitMode == topology.EdgeInitFromNow) {
+						log.Printf("[TreeSync Watchdog] Skipping destructive auto-repair on unidirectional edge %s table %s (init_mode=%s conflict_strategy=%s); run manual repair if intended",
+							edge.ID, tbl, edge.InitMode, func() string {
+								if er != nil {
+									return string(er.ConflictStrategy)
+								}
+								return ""
+							}())
+						continue
+					}
+					mode := model.RepairModeSourceWins
+					if matched && er != nil && edge.Bidirectional && !er.IsMutatingOrLossy() {
+						mode = model.RepairModeMergeKeepSource
+					}
+					if _, bd, repErr := a.RepairEdge(ctx, edge.ID, tbl, mode); repErr == nil && bd != nil {
+						repairedRows += bd.TotalRepaired
+						log.Printf("[TreeSync Watchdog] Graph auto-repaired %d rows on edge %s table %s (mode=%s)", bd.TotalRepaired, edge.ID, tbl, bd.RepairMode)
+					}
+				}
+			}
+		}
+		return driftsFound, repairedRows
+	}
+	if cfg.Topology == nil {
+		return 0, 0
+	}
 	for _, desc := range cfg.Topology.DescendantsOf(a.Engine.NodeID()) {
 		if !desc.Online || desc.Endpoint == "" || a.cb.IsOffline(desc.ID) {
 			continue
@@ -1135,10 +1818,12 @@ func (a *NodeAgent) RunAutoReconcilePass(ctx context.Context) (driftsFound int, 
 				// Use safe non-destructive MERGE_KEEP_SOURCE in automatic background watchdog so in-flight
 				// child inserts that haven't yet arrived upstream are NEVER accidentally deleted!
 				cfgNow := a.Engine.Config()
-				if me, ok := cfgNow.Topology.Get(a.Engine.NodeID()); ok {
-					if _, bd, repErr := a.RepairNodes(ctx, rule.TableName, me, desc, model.RepairModeMergeKeepSource); repErr == nil {
-						repairedRows += bd.TotalRepaired
-						log.Printf("[TreeSync Watchdog] Auto-repaired %d rows on %s.%s (mode=%s)", bd.TotalRepaired, desc.ID, rule.TableName, bd.RepairMode)
+				if cfgNow != nil && cfgNow.Topology != nil {
+					if me, ok := cfgNow.Topology.Get(a.Engine.NodeID()); ok {
+						if _, bd, repErr := a.RepairNodes(ctx, rule.TableName, me, desc, model.RepairModeMergeKeepSource); repErr == nil {
+							repairedRows += bd.TotalRepaired
+							log.Printf("[TreeSync Watchdog] Auto-repaired %d rows on %s.%s (mode=%s)", bd.TotalRepaired, desc.ID, rule.TableName, bd.RepairMode)
+						}
 					}
 				}
 			}
@@ -1156,14 +1841,19 @@ func (a *NodeAgent) Stop() {
 		// WITHOUT immediately cancelling loopCancel so in-flight DB transactions & checkpoints commit cleanly!
 		a.inFlightMu.Lock()
 		a.shuttingDown.Store(true)
+		loopCancel := a.loopCancel
 		close(a.stopCh)
 		a.inFlightMu.Unlock()
 		a.cancelOnlineSnapshots()
 
 		// 2. Stop accepting new inbound Data Plane HTTP requests & drain active HTTP handlers.
+		httpDrained := true
 		if a.srv != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = a.srv.Shutdown(ctx)
+			if err := a.srv.Shutdown(ctx); err != nil {
+				httpDrained = false
+				_ = a.srv.Close()
+			}
 			cancel()
 		}
 
@@ -1182,8 +1872,8 @@ func (a *NodeAgent) Stop() {
 		case <-drained:
 			inFlightDrained = true
 		case <-time.After(5 * time.Second):
-			if a.loopCancel != nil {
-				a.loopCancel()
+			if loopCancel != nil {
+				loopCancel()
 			}
 			a.resetLeaderContext(context.Background(), false)
 			select {
@@ -1192,29 +1882,30 @@ func (a *NodeAgent) Stop() {
 			case <-time.After(3 * time.Second):
 			}
 		}
-		if a.loopCancel != nil {
-			a.loopCancel()
+		if loopCancel != nil {
+			loopCancel()
 		}
 		a.resetLeaderContext(context.Background(), false)
 
 		// 5. Close outbound network transports.
 		a.Client.Close()
 
-		// 6. Relinquish HA leader lease ONLY when all local writers have drained (if drain timed out,
-		// let DB lease TTL expire safely rather than inviting active-active split-brain!).
+		// 6. Relinquish HA leader lease ONLY when ALL local writers (HTTP, WS, background sync) have drained
+		// (if any drain timed out, let DB lease TTL expire safely rather than inviting active-active split-brain!).
 		if g := a.LeaseGuard(); g != nil {
-			if tunnelDrained && inFlightDrained {
+			if httpDrained && tunnelDrained && inFlightDrained {
 				relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = g.Release(relCtx)
 				relCancel()
 			} else {
-				log.Printf("[TreeSync HA] node=%s skipping immediate lease release because graceful drain timed out (tunnel=%v inFlight=%v)",
-					a.Engine.NodeID(), tunnelDrained, inFlightDrained)
+				log.Printf("[TreeSync HA] node=%s skipping immediate lease release because graceful drain timed out (http=%v tunnel=%v inFlight=%v)",
+					a.Engine.NodeID(), httpDrained, tunnelDrained, inFlightDrained)
 			}
 		}
 		if a.Engine != nil {
 			_ = a.Engine.Close()
 		}
+		a.closeInteractiveAuditTempDir()
 	})
 }
 
@@ -1235,7 +1926,7 @@ func (a *NodeAgent) syncOnce(ctx context.Context, background bool) error {
 	if g := a.LeaseGuard(); g != nil {
 		if a.bgStarted.Load() {
 			// When background ha-lease-loop is running, never renew using a caller's cancellable HTTP context!
-			if !g.IsLeader() {
+			if !a.IsLeader() {
 				return nil
 			}
 		} else {
@@ -1267,7 +1958,13 @@ func (a *NodeAgent) syncOnce(ctx context.Context, background bool) error {
 		return err
 	}
 	cfg := a.Engine.Config()
-	if cfg == nil || cfg.Topology == nil {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		return a.syncOnceGraph(ctx, cfg, background)
+	}
+	if cfg.Topology == nil {
 		return nil
 	}
 	topo := cfg.Topology
@@ -1310,7 +2007,7 @@ func (a *NodeAgent) RecordPeerProbe(peerID string, err error) {
 		a.cb.ReleaseHalfOpen(peerID)
 		return
 	}
-	if errors.Is(err, engine.ErrLocalCaptureBacklog) || errors.As(err, &captureErr) || transport.IsCaptureUnavailableResponse(err) ||
+	if errors.Is(err, engine.ErrLocalCaptureBacklog) || errors.Is(err, engine.ErrOutboxReplayBlocked) || errors.As(err, &captureErr) || transport.IsCaptureUnavailableResponse(err) ||
 		(peerErr != nil && (peerErr.ErrorCode == transport.LocalCaptureBacklogCode || peerErr.ErrorCode == model.GapKindOutboxReplay)) {
 		a.cb.ReleaseHalfOpen(peerID)
 		return
@@ -1418,6 +2115,7 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, cfg *model.ClusterConfig, 
 		finalPushCursor int64
 	)
 
+	blockedAtStart, wasBlockedAtStart := a.peerCapacityBlocked.Load(peer.ID)
 	wg.Add(2)
 
 	// A. Adaptive Pull Drain Loop (concurrent full-duplex with Push!)
@@ -1618,7 +2316,7 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, cfg *model.ClusterConfig, 
 						pushErr = err
 						break
 					}
-					chunk, chunkBytes, ovErr, packErr := transport.PackPushRequestPrefix(fromID, toPush[idx:], chunkMaxCount, pushBudget)
+					chunk, rawPayload, chunkBytes, ovErr, packErr := transport.PackPushRequestPrefixBytes(fromID, "", toPush[idx:], chunkMaxCount, pushBudget)
 					if packErr != nil {
 						pushErr = &localDBError{err: packErr}
 						break
@@ -1633,7 +2331,7 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, cfg *model.ClusterConfig, 
 						break
 					}
 					blocked, wasBlocked := a.peerCapacityBlocked.Load(peer.ID)
-					_, pErr := a.Client.Push(ctx, topo, peer, local, chunk)
+					_, pErr := a.Client.PushFromRaw(ctx, topo, peer, local, rawPayload, len(chunk))
 					if transport.IsConfigStaleError(pErr) && topo != nil && local != nil && topo.IsAncestor(local.ID, peer.ID) {
 						// Auto-heal: descendant rejected batch because its active config lags behind event ConfigVersion.
 						// Propagate latest ClusterConfig down and retry this batch once without advancing push cursor!
@@ -1643,7 +2341,7 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, cfg *model.ClusterConfig, 
 						}
 						if cfgErr := a.Client.PushConfig(ctx, topo, peer, local, cfg); cfgErr == nil {
 							if pErr = a.peerSyncContextErr(ctx, cfg); pErr == nil {
-								_, pErr = a.Client.Push(ctx, topo, peer, local, chunk)
+								_, pErr = a.Client.PushFromRaw(ctx, topo, peer, local, rawPayload, len(chunk))
 							}
 						} else {
 							log.Printf("[TreeSync] auto-push config v%d to stale peer %s failed: %v", cfg.Version, peer.ID, cfgErr)
@@ -1715,6 +2413,11 @@ func (a *NodeAgent) syncWithPeer(ctx context.Context, cfg *model.ClusterConfig, 
 	})
 
 	wg.Wait()
+	// Clear peerCapacityBlocked once BOTH pull & push finish without error and push caught up
+	// (including when len(toPush) == 0, WS-delivered, or empty outbox so alerts & GC never wedge permanently).
+	if wasBlockedAtStart && pullErr == nil && pushErr == nil && pushCaughtUp {
+		a.peerCapacityBlocked.CompareAndDelete(peer.ID, blockedAtStart)
+	}
 	// Resume real-time WS push ONLY when HTTP push drain truly reached tail (!HasMore) without error or cancellation.
 	if pushCaughtUp && pushErr == nil && a.peerSyncContextErr(ctx, cfg) == nil && a.Tunnel != nil {
 		a.Tunnel.ResumePushIfCaughtUp(peer.ID, finalPushCursor)
@@ -1742,6 +2445,7 @@ func (a *NodeAgent) PropagateConfigDownWithReceipts(ctx context.Context, cfg *mo
 		errs[a.Engine.NodeID()] = err
 		return errs, receipts
 	}
+	a.ReconcileTreeTunnels(cfg)
 	localDigest, localActAt := a.Engine.ConfigActivationMeta()
 	var localActPtr *time.Time
 	if !localActAt.IsZero() {
@@ -1843,6 +2547,20 @@ func (a *NodeAgent) fetchBucketsForNodeFiltered(
 	}
 	consistent, _ := ctx.Value(recoveryAuditKey{}).(bool)
 	if node.ID == a.Engine.NodeID() {
+		scanCtx := ctx
+		var lease *LeaseGuard
+		var leaseTerm int64
+		if consistent {
+			var leader bool
+			scanCtx, leader = a.LeaderWriteContext(ctx)
+			if !leader {
+				return nil, nil, 0, storage.ErrLeaseFenced
+			}
+			lease = a.LeaseGuard()
+			if lease != nil {
+				leaseTerm = lease.FencingTerm()
+			}
+		}
 		var filter map[int]bool
 		if len(bucketIDs) > 0 {
 			filter = make(map[int]bool, len(bucketIDs))
@@ -1850,7 +2568,15 @@ func (a *NodeAgent) fetchBucketsForNodeFiltered(
 				filter[id] = true
 			}
 		}
-		buckets, rows, err := reconcile.ComputeScopedBucketsForNodeVersioned(ctx, a.Engine.DB(), cfg.Topology, rule, a.Engine.NodeID(), scopeNodeID, includeRowHashes, filter, a.Engine.MakeBatchOwnerResolver(rule), hashVersion, consistent)
+		buckets, rows, err := reconcile.ComputeScopedBucketsForNodeVersioned(scanCtx, a.Engine.DB(), cfg.Topology, rule, a.Engine.NodeID(), scopeNodeID, includeRowHashes, filter, a.Engine.MakeBatchOwnerResolver(rule), hashVersion, consistent)
+		if err == nil && consistent {
+			if a.Engine.Config() != cfg || a.Engine.PersistedConfigVersion() > cfg.Version {
+				return nil, nil, 0, fmt.Errorf("config changed while computing consistent audit buckets")
+			}
+			if lease != nil && (a.LeaseGuard() != lease || !lease.IsLeader() || lease.FencingTerm() != leaseTerm) {
+				return nil, nil, 0, storage.ErrLeaseFenced
+			}
+		}
 		return buckets, rows, hashVersion, err
 	}
 	resp, err := a.fetchRemoteAuditBuckets(ctx, cfg.Topology, node, me, transport.AuditBucketsRequest{
@@ -1925,11 +2651,54 @@ func (a *NodeAgent) deliverRepairEvents(
 		}
 		return resp, nil
 	}
-	resp, err := a.Client.PushFrom(ctx, cfg.Topology, destNode, me, fromNodeID, events)
-	if err != nil {
-		return resp, fmt.Errorf("push repair batch to %s: %w", destNode.ID, err)
+	// Deliver in size-bounded chunks so persisted repair pages never permanently wedge on HTTP 413!
+	budget := a.maxBodyBytes()
+	if cm := a.Client.MaxBodyBytes(); cm > 0 && cm < budget {
+		budget = cm
 	}
-	return resp, nil
+	total := &model.PushResponse{NodeID: destNode.ID}
+	chunkMaxCount := len(events)
+	for idx := 0; idx < len(events); {
+		rem := len(events) - idx
+		if chunkMaxCount <= 0 || chunkMaxCount > rem {
+			chunkMaxCount = rem
+		}
+		chunk, _, ovErr, packErr := transport.PackPushRequestPrefix(fromNodeID, events[idx:], chunkMaxCount, budget)
+		if packErr != nil {
+			return total, fmt.Errorf("pack repair batch for %s: %w", destNode.ID, packErr)
+		}
+		if ovErr != nil {
+			return total, fmt.Errorf("repair event exceeds max body bytes for %s: %w", destNode.ID, ovErr)
+		}
+		resp, err := a.Client.PushFrom(ctx, cfg.Topology, destNode, me, fromNodeID, chunk)
+		if err != nil && transport.IsPayloadTooLargeError(err) {
+			if hint := transport.ExtractMaxBodyHint(err); hint > 0 && hint < budget {
+				budget = hint
+			} else {
+				budget = max(int64(4096), budget/2)
+			}
+			if len(chunk) > 1 {
+				chunkMaxCount = max(1, len(chunk)/2)
+				continue
+			}
+		}
+		if err != nil {
+			return total, fmt.Errorf("push repair batch to %s: %w", destNode.ID, err)
+		}
+		if resp != nil {
+			total.Applied += resp.Applied
+			total.SkippedIdemp += resp.SkippedIdemp
+			total.KeptLocal += resp.KeptLocal
+			total.ConcurrentSkipped += resp.ConcurrentSkipped
+			total.Relayed += resp.Relayed
+			total.ConflictsQueued += resp.ConflictsQueued
+			total.ConflictsAuto += resp.ConflictsAuto
+			total.DLQCount += resp.DLQCount
+		}
+		idx += len(chunk)
+		chunkMaxCount = len(events) - idx
+	}
+	return total, nil
 }
 
 func deterministicRepairEventID(repairID, tableName, op, originID, destID, pkVal string) string {
@@ -2189,6 +2958,19 @@ func (a *NodeAgent) resolveRepairOwner(
 	pkVal string,
 	row map[string]any,
 ) string {
+	return a.resolveRepairOwnerWithMeta(ctx, cfg, rule, origin, dest, pkVal, row, nil, false)
+}
+
+func (a *NodeAgent) resolveRepairOwnerWithMeta(
+	ctx context.Context,
+	cfg *model.ClusterConfig,
+	rule *rules.SyncRule,
+	origin, dest *topology.Node,
+	pkVal string,
+	row map[string]any,
+	prefetchedMeta *conflict.RowMeta,
+	hasPrefetchedMeta bool,
+) string {
 	if rule == nil || rule.ScopeType != rules.ScopeSubtreeRouted {
 		return ""
 	}
@@ -2197,15 +2979,20 @@ func (a *NodeAgent) resolveRepairOwner(
 		return rule.ResolveOwnerNodeWithTopo(row, cfg.Topology)
 	}
 	fallbackOwner := sharedAuditScopeNodeID(origin, dest)
-	localMeta, _ := a.Engine.DB().GetRowMeta(ctx, rule.TableName, pkVal)
+	var originMeta *conflict.RowMeta
+	if hasPrefetchedMeta {
+		originMeta = prefetchedMeta
+	} else {
+		originMeta, _ = a.Engine.DB().GetRowMeta(ctx, rule.TableName, pkVal)
+	}
 	if mode == rules.OwnerModeAutoOrigin {
-		if localMeta != nil && localMeta.OwnerNodeID != "" {
-			return localMeta.OwnerNodeID
+		if originMeta != nil && originMeta.OwnerNodeID != "" {
+			return originMeta.OwnerNodeID
 		}
 		return fallbackOwner
 	}
-	// OwnerModeLookup: prefer dimension lookup -> local sidecar owner -> sharedAuditScopeNodeID fallback
-	metaForFallback := localMeta
+	// OwnerModeLookup: prefer dimension lookup -> origin sidecar owner -> sharedAuditScopeNodeID fallback
+	metaForFallback := originMeta
 	if metaForFallback == nil || metaForFallback.OwnerNodeID == "" {
 		metaForFallback = &conflict.RowMeta{OwnerNodeID: fallbackOwner}
 	}
@@ -2221,7 +3008,21 @@ func (a *NodeAgent) buildRepairEvent(
 	pkVal string,
 	row map[string]any,
 ) model.SyncEvent {
-	owner := a.resolveRepairOwner(ctx, cfg, rule, origin, dest, pkVal, row)
+	return a.buildRepairEventWithMeta(ctx, cfg, rule, repairID, tableName, op, origin, dest, pkVal, row, nil, false)
+}
+
+func (a *NodeAgent) buildRepairEventWithMeta(
+	ctx context.Context,
+	cfg *model.ClusterConfig,
+	rule *rules.SyncRule,
+	repairID, tableName, op string,
+	origin, dest *topology.Node,
+	pkVal string,
+	row map[string]any,
+	prefetchedMeta *conflict.RowMeta,
+	hasPrefetchedMeta bool,
+) model.SyncEvent {
+	owner := a.resolveRepairOwnerWithMeta(ctx, cfg, rule, origin, dest, pkVal, row, prefetchedMeta, hasPrefetchedMeta)
 	var targets []string
 	effScope := rule.EffectiveTargetScope(cfg.Topology, owner, origin.ID)
 	if !effScope[dest.ID] {
@@ -2261,19 +3062,26 @@ func (a *NodeAgent) buildRepairEvent(
 // isUnassignedLegacyAutoOriginRow guards pre-existing business tables newly onboarded to AUTO_ORIGIN:
 // if a row physically exists on sourceNode WITHOUT a _sync_row_meta owner record, SOURCE_WINS must NOT
 // interpret the unassigned legacy row as "deleted from source" and wipe targetNode's business table!
-func (a *NodeAgent) isUnassignedLegacyAutoOriginRow(ctx context.Context, sourceNode *topology.Node, rule *rules.SyncRule, pkVal string) bool {
+// Fails closed by returning any DB error to the caller so transient DB faults never trigger accidental deletion.
+func (a *NodeAgent) isUnassignedLegacyAutoOriginRow(ctx context.Context, sourceNode *topology.Node, rule *rules.SyncRule, pkVal string) (bool, error) {
 	if rule == nil || sourceNode == nil || sourceNode.ID != a.Engine.NodeID() {
-		return false
+		return false, nil
 	}
 	if rule.ScopeType != rules.ScopeSubtreeRouted || rule.EffectiveOwnerMode() != rules.OwnerModeAutoOrigin {
-		return false
+		return false, nil
 	}
 	meta, err := a.Engine.DB().GetRowMeta(ctx, rule.TableName, pkVal)
-	if err != nil || (meta != nil && meta.OwnerNodeID != "") {
-		return false
+	if err != nil {
+		return false, fmt.Errorf("check AUTO_ORIGIN metadata for %s/%s: %w", rule.TableName, pkVal, err)
+	}
+	if meta != nil && meta.OwnerNodeID != "" {
+		return false, nil
 	}
 	row, err := a.Engine.DB().GetRowByPK(ctx, rule.TableName, rule.PrimaryKey, pkVal)
-	return err == nil && row != nil
+	if err != nil {
+		return false, fmt.Errorf("check AUTO_ORIGIN legacy row %s/%s: %w", rule.TableName, pkVal, err)
+	}
+	return row != nil, nil
 }
 
 // RepairNodes heals inconsistencies between sourceNode and targetNode according to repairMode:
@@ -2342,9 +3150,22 @@ func (a *NodeAgent) RegisterDataPlaneRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/sync/pull", a.guardOnline(a.guardLeader(a.handlePull)))
 	mux.HandleFunc("/api/v1/sync/push", a.guardOnline(a.guardLeader(a.handlePush)))
 	mux.HandleFunc("/api/v1/sync/tunnel", a.guardOnline(a.guardLeader(func(w http.ResponseWriter, r *http.Request) {
-		if a.verifyInbound(w, r, nil) {
-			a.Tunnel.HandleAccept(w, r)
+		if !a.verifyInbound(w, r, nil) {
+			return
 		}
+		if edgeID := r.URL.Query().Get("edge_id"); edgeID != "" {
+			cfg := a.Engine.Config()
+			if cfg == nil || !cfg.IsGraphMode() || cfg.Graph == nil {
+				http.Error(w, "edge_id tunnel is only valid in graph mode", http.StatusForbidden)
+				return
+			}
+			edge, ok := cfg.Graph.GetEdge(edgeID)
+			if !ok || edge == nil || !edge.Enabled || edge.SyncMode != topology.EdgeSyncRealtimeWS || edge.TransportMode == topology.TransportSSHBastion {
+				http.Error(w, "edge is disabled or not configured for realtime_ws tunnel", http.StatusForbidden)
+				return
+			}
+		}
+		a.Tunnel.HandleAccept(w, r)
 	})))
 	mux.HandleFunc("GET /api/v1/sync/snapshot", a.guardOnline(a.handleSnapshot))
 	mux.HandleFunc("DELETE /api/v1/sync/snapshot", a.guardOnline(a.handleSnapshot))
@@ -2355,10 +3176,10 @@ func (a *NodeAgent) RegisterDataPlaneRoutes(mux *http.ServeMux) {
 	mountAdmin("/api/v1/sync/schema/apply", a.handleApplySchema)
 	mountAdmin("/api/v1/sync/schema/discover", a.handleSchemaDiscover)
 	mux.HandleFunc("/api/v1/sync/audit/buckets", a.guardOnline(a.handleAuditBuckets))
-	mux.HandleFunc("POST "+transport.AuditRowsPath, a.guardOnline(a.handleAuditRows))
+	mux.HandleFunc("POST "+transport.AuditRowsPath, a.guardOnline(a.guardLeader(a.handleAuditRows)))
 	mux.HandleFunc("/api/v1/sync/row-meta/batch", a.guardOnline(a.handleRowMetaBatch))
 	mux.HandleFunc(transport.RepairProbePath, a.guardOnline(a.handleRepairProbe))
-	mux.HandleFunc(transport.RecoveryFencePath, a.guardOnline(a.handleRecoveryFence))
+	mux.HandleFunc(transport.RecoveryFencePath, a.guardOnline(a.guardLeader(a.handleRecoveryFence)))
 	mux.HandleFunc("/api/v1/sync/gaps", a.guardOnline(a.handleListNodeGaps))
 	mountAdmin("/api/v1/sync/gaps/resolve", a.handleResolveNodeGap)
 	mountAdmin("/api/v1/sync/config/apply", a.handleApplyConfig)
@@ -2377,6 +3198,10 @@ func (a *NodeAgent) RegisterDataPlaneRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/sync/events", a.guardOnline(a.handleRemoteListEvents))
 	mux.HandleFunc("/api/v1/sync/events/detail", a.guardOnline(a.handleRemoteGetEventDetail))
 	mountAdmin("/api/v1/sync/trigger", a.handleRemoteTriggerSync)
+	mux.HandleFunc("POST /api/v1/sync/probe-peer", a.guardOnline(a.handleRemoteProbePeer))
+	mux.HandleFunc("POST /api/v1/sync/edge/compare", a.guardOnline(a.handleRemoteEdgeCompare))
+	mountAdmin("/api/v1/sync/edge/repair", a.handleRemoteEdgeRepair)
+	mountAdmin("/api/v1/sync/edge/checkpoint", a.handleRemoteEdgeCheckpoint)
 	mux.HandleFunc("GET /api/v1/sync/table/rows", a.guardOnline(a.handleRemoteTableRows))
 	mountAdmin("/api/v1/sync/table/rows", a.handleRemoteTableRows)
 	mountAdmin("/api/v1/sync/ownership/assign", a.handleRemoteAssignOwner)
@@ -2425,6 +3250,11 @@ func (a *NodeAgent) readVerifiedBody(w http.ResponseWriter, r *http.Request) ([]
 			return nil, false
 		}
 	}
+	// Authorize caller against active topology/graph BEFORE decompressing r.Body so unauthenticated/unauthorized
+	// callers cannot trigger multi-megabyte GZIP decompression allocations!
+	if !a.authorizePrivilegedRequest(w, r) {
+		return nil, false
+	}
 	maxBytes := a.maxBodyBytes()
 	body, err := transport.ReadMaybeGzipLimited(r.Body, r.Header.Get("Content-Encoding"), maxBytes)
 	if err != nil {
@@ -2445,7 +3275,7 @@ func (a *NodeAgent) readVerifiedBody(w http.ResponseWriter, r *http.Request) ([]
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return nil, false
 	}
-	return body, a.authorizePrivilegedRequest(w, r)
+	return body, true
 }
 
 func (a *NodeAgent) guardOnline(next http.HandlerFunc) http.HandlerFunc {
@@ -2476,27 +3306,52 @@ func (a *NodeAgent) checkDBAlive(ctx context.Context) error {
 		a.dbPingMu.Unlock()
 		return err
 	}
-	a.dbPingMu.Unlock()
-
-	a.leaseMu.RLock()
-	pingTarget := a.effectiveLeaseDBLocked()
-	a.leaseMu.RUnlock()
-
-	var err error
-	if pingTarget != nil {
-		if pinger, ok := pingTarget.(storage.LeaseStoreAdapter); ok {
-			pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			err = pinger.PingDB(pCtx)
-			cancel()
+	if waitCh := a.dbPingInFlight; waitCh != nil {
+		a.dbPingMu.Unlock()
+		select {
+		case <-waitCh:
+			a.dbPingMu.Lock()
+			err := a.dbPingErr
+			a.dbPingMu.Unlock()
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-	if ctx.Err() == nil {
+	waitCh := make(chan struct{})
+	a.dbPingInFlight = waitCh
+	a.dbPingMu.Unlock()
+
+	go func() {
+		a.leaseMu.RLock()
+		pingTarget := a.effectiveLeaseDBLocked()
+		a.leaseMu.RUnlock()
+
+		var err error
+		if pingTarget != nil {
+			if pinger, ok := pingTarget.(storage.LeaseStoreAdapter); ok {
+				pCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+				err = pinger.PingDB(pCtx)
+				cancel()
+			}
+		}
 		a.dbPingMu.Lock()
 		a.dbPingAt = time.Now()
 		a.dbPingErr = err
+		a.dbPingInFlight = nil
 		a.dbPingMu.Unlock()
+		close(waitCh)
+	}()
+
+	select {
+	case <-waitCh:
+		a.dbPingMu.Lock()
+		err := a.dbPingErr
+		a.dbPingMu.Unlock()
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return err
 }
 
 func (a *NodeAgent) handleLiveness(w http.ResponseWriter, _ *http.Request) {
@@ -2589,7 +3444,39 @@ func (a *NodeAgent) handlePull(w http.ResponseWriter, r *http.Request) {
 		effectiveMaxBytes = reqMaxBytes
 	}
 
-	resp, err := a.Engine.PullForPeer(r.Context(), forNode, afterSeq, limit)
+	edgeID := r.URL.Query().Get("edge_id")
+	cfg := a.Engine.Config()
+	if cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+		if edgeID == "" {
+			http.Error(w, "edge_id is required in graph mode", http.StatusBadRequest)
+			return
+		}
+		edge, ok := cfg.Graph.GetEdge(edgeID)
+		if !ok || edge == nil || !edge.Enabled {
+			http.Error(w, "edge not found or disabled", http.StatusForbidden)
+			return
+		}
+		isCP := cfg.Graph.ControlPlaneNodeID != "" && forNode == cfg.Graph.ControlPlaneNodeID
+		canPull := (edge.SourceNodeID == a.Engine.NodeID() && edge.TargetNodeID == forNode) ||
+			(edge.Bidirectional && edge.TargetNodeID == a.Engine.NodeID() && edge.SourceNodeID == forNode)
+		if !canPull && !isCP {
+			http.Error(w, "caller is not permitted to pull in this direction on this edge", http.StatusForbidden)
+			return
+		}
+	}
+	var (
+		resp *model.PullResponse
+		err  error
+	)
+	ackPeerKey := forNode
+	tunnelKey := forNode
+	if edgeID != "" {
+		ackPeerKey = storage.EdgeCheckpointKey(edgeID)
+		tunnelKey = transport.EdgeTunnelKey(edgeID)
+		resp, err = a.Engine.PullForEdge(r.Context(), edgeID, forNode, afterSeq, limit)
+	} else {
+		resp, err = a.Engine.PullForPeer(r.Context(), forNode, afterSeq, limit)
+	}
 	if err != nil {
 		if writeCaptureUnavailable(w, err) || writeSyncCapacityUnavailable(w, err) {
 			return
@@ -2597,7 +3484,7 @@ func (a *NodeAgent) handlePull(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	gap, err := a.Engine.CheckOutboxReplay(r.Context(), forNode, afterSeq)
+	gap, err := a.Engine.CheckOutboxReplay(r.Context(), ackPeerKey, afterSeq)
 	if err != nil {
 		if !writeSyncCapacityUnavailable(w, err) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -2622,7 +3509,7 @@ func (a *NodeAgent) handlePull(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "verified replay position exceeds source history", http.StatusConflict)
 				return
 			}
-			resp = &model.PullResponse{FromNodeID: a.Engine.NodeID(), NodeEpoch: expectedEpoch, LastSeqID: afterSeq, MaxOutboxSeq: afterSeq}
+			resp = &model.PullResponse{FromNodeID: a.Engine.NodeID(), EdgeID: edgeID, NodeEpoch: expectedEpoch, LastSeqID: afterSeq, MaxOutboxSeq: afterSeq}
 		}
 	}
 	if gap != nil {
@@ -2630,28 +3517,28 @@ func (a *NodeAgent) handlePull(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, gap)
 		return
 	}
-	if forNode != "" {
+	if ackPeerKey != "" {
 		if resp.CursorReset {
 			// Clear any poisoned peer_pull_ack watermark & WS ACK cache when a peer sends a stale cursor > max_outbox_seq.
-			a.Engine.ResetPeerPullAck(r.Context(), forNode, 0)
-			a.clearWSAckedSeqs(forNode, 0)
+			a.Engine.ResetPeerPullAck(r.Context(), ackPeerKey, 0)
+			a.clearWSAckedSeqs(tunnelKey, 0)
 		} else {
 			if afterSeq > 0 && resp.MaxOutboxSeq > 0 && afterSeq <= resp.MaxOutboxSeq {
-				blocked, wasBlocked := a.peerCapacityBlocked.Load(forNode)
-				if a.Engine.RecordPeerPullAck(r.Context(), forNode, afterSeq) && wasBlocked && afterSeq == resp.MaxOutboxSeq {
-					a.peerCapacityBlocked.CompareAndDelete(forNode, blocked)
+				blocked, wasBlocked := a.peerCapacityBlocked.Load(ackPeerKey)
+				if a.Engine.RecordPeerPullAck(r.Context(), ackPeerKey, afterSeq) && wasBlocked && afterSeq == resp.MaxOutboxSeq {
+					a.peerCapacityBlocked.CompareAndDelete(ackPeerKey, blocked)
 				}
 			}
 			if len(resp.Events) > 0 {
-				// Omit events already confirmed applied by forNode over its CURRENT active Reverse WS Tunnel
+				// Omit events already confirmed applied over the CURRENT active Reverse WS Tunnel
 				// while preserving LastSeqID so the peer's pull cursor advances without 2x duplicate payloads!
-				resp.Events = a.filterWSAckedEvents(forNode, resp.Events, afterSeq)
+				resp.Events = a.filterWSAckedEvents(tunnelKey, resp.Events, afterSeq)
 			}
 		}
 	}
 	resp.UnreachablePeers = a.cb.OpenPeers()
 
-	packed, ovErr, packErr := transport.PackPullResponseByBytes(resp, effectiveMaxBytes)
+	packed, packedRaw, ovErr, packErr := transport.PackPullResponseBytes(resp, effectiveMaxBytes)
 	if packErr != nil {
 		http.Error(w, packErr.Error(), http.StatusInternalServerError)
 		return
@@ -2661,18 +3548,18 @@ func (a *NodeAgent) handlePull(w http.ResponseWriter, r *http.Request) {
 		ovCopy.NodeID = a.Engine.NodeID()
 		ovCopy.PeerID = forNode
 		ovCopy.Direction = "pull"
-		a.recordBlockedOversized("pull_serve", forNode, ovCopy)
+		a.recordBlockedOversized("pull_serve", ackPeerKey, ovCopy)
 		w.Header().Set("X-TreeSync-Error", "OVERSIZED_EVENT")
 		w.Header().Set("X-TreeSync-Max-Body-Bytes", strconv.FormatInt(effectiveMaxBytes, 10))
 		writeJSON(w, http.StatusRequestEntityTooLarge, ovCopy)
 		return
 	}
-	a.clearBlockedOversized("pull_serve", forNode)
-	if forNode != "" && !packed.CursorReset && !packed.HasMore && len(packed.Events) == 0 && a.Tunnel != nil {
+	a.clearBlockedOversized("pull_serve", ackPeerKey)
+	if tunnelKey != "" && !packed.CursorReset && !packed.HasMore && len(packed.Events) == 0 && a.Tunnel != nil {
 		// Peer pull cursor has caught up to tail: safe to resume real-time WS micro-batch push.
-		a.Tunnel.ResumePushIfCaughtUp(forNode, packed.LastSeqID)
+		a.Tunnel.ResumePushIfCaughtUp(tunnelKey, packed.LastSeqID)
 	}
-	writeJSONForReq(w, r, http.StatusOK, packed)
+	_ = writeJSONBytesForReq(w, r, http.StatusOK, packedRaw)
 }
 
 func (a *NodeAgent) handlePush(w http.ResponseWriter, r *http.Request) {
@@ -2689,8 +3576,76 @@ func (a *NodeAgent) handlePush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	caller := r.Header.Get(transport.HeaderNodeID)
+	cfg := a.Engine.Config()
+	if cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+		isCP := cfg.Graph.ControlPlaneNodeID != "" && caller == cfg.Graph.ControlPlaneNodeID
+		if strings.TrimSpace(req.EdgeID) == "" {
+			http.Error(w, "edge_id is required for push in graph mode", http.StatusBadRequest)
+			return
+		}
+		edge, ok := cfg.Graph.GetEdge(req.EdgeID)
+		if !ok || edge == nil {
+			http.Error(w, "edge not found", http.StatusForbidden)
+			return
+		}
+		if !edge.Enabled {
+			http.Error(w, "edge is disabled", http.StatusForbidden)
+			return
+		}
+		if !isCP {
+			canPush := (edge.SourceNodeID == caller && edge.TargetNodeID == a.Engine.NodeID()) ||
+				(edge.Bidirectional && edge.TargetNodeID == caller && edge.SourceNodeID == a.Engine.NodeID())
+			if !canPush {
+				http.Error(w, "caller is not permitted to push in this direction on this edge", http.StatusForbidden)
+				return
+			}
+			if req.FromNodeID != "" && req.FromNodeID != caller {
+				http.Error(w, "from_node_id does not match authenticated caller", http.StatusForbidden)
+				return
+			}
+			req.FromNodeID = caller
+		} else if req.FromNodeID == "" {
+			req.FromNodeID = caller
+		}
+		for i := range req.Events {
+			if req.Events[i].EdgeID != "" && req.Events[i].EdgeID != req.EdgeID {
+				http.Error(w, "event edge_id does not match request edge_id", http.StatusForbidden)
+				return
+			}
+			req.Events[i].EdgeID = req.EdgeID
+		}
+		if _, err := a.captureReadiness(r.Context()); writeCaptureUnavailable(w, err) {
+			return
+		}
+		resp, err := a.Engine.ApplyBatchForEdge(r.Context(), req.FromNodeID, req.EdgeID, req.Events)
+		if err != nil {
+			if writeCaptureUnavailable(w, err) || writeSyncCapacityUnavailable(w, err) || writeOutboxReplayBlocked(w, err) {
+				return
+			}
+			if errors.Is(err, engine.ErrLocalCaptureBacklog) {
+				w.Header().Set("X-TreeSync-Error", transport.LocalCaptureBacklogCode)
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			var staleErr *model.ConfigStaleError
+			if errors.As(err, &staleErr) {
+				writeConfigStaleError(w, staleErr)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		count := len(req.Events)
+		resp.ReceivedEvents = &count
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	if req.FromNodeID != caller {
-		topo := a.Engine.Config().Topology
+		if cfg == nil || cfg.Topology == nil {
+			http.Error(w, "tree topology unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		topo := cfg.Topology
 		if !topo.IsAncestor(caller, req.FromNodeID) ||
 			(caller != a.Engine.NodeID() && !topo.IsAncestor(caller, a.Engine.NodeID())) ||
 			len(req.Events) == 0 || slices.ContainsFunc(req.Events, func(e model.SyncEvent) bool {
@@ -2738,7 +3693,92 @@ func (a *NodeAgent) handleAuditBuckets(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if !a.authorizeInbound(w, r, "", false) {
+		return
+	}
+	if a.auditBucketsInFlight.Add(1) > maxConcurrentAuditStreams*2 {
+		a.auditBucketsInFlight.Add(-1)
+		http.Error(w, "too many concurrent audit bucket scans; retry shortly", http.StatusServiceUnavailable)
+		return
+	}
+	defer a.auditBucketsInFlight.Add(-1)
+	caller := r.Header.Get(transport.HeaderNodeID)
 	cfg := a.Engine.Config()
+	if cfg != nil && cfg.IsGraphMode() && req.EdgeID != "" {
+		if cfg.Graph == nil {
+			http.Error(w, "graph topology unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		isCP := cfg.Graph.ControlPlaneNodeID != "" && caller == cfg.Graph.ControlPlaneNodeID
+		edge, ok := cfg.Graph.GetEdge(req.EdgeID)
+		if !ok || edge == nil || !edge.Enabled {
+			http.Error(w, "edge not found or disabled", http.StatusNotFound)
+			return
+		}
+		if _, isPair := cfg.Graph.EdgeBetween(req.EdgeID, caller, a.Engine.NodeID()); !isPair && !isCP && caller != a.Engine.NodeID() {
+			http.Error(w, "caller is not authorized to audit this edge", http.StatusForbidden)
+			return
+		}
+		role := strings.ToLower(strings.TrimSpace(req.EdgeRole))
+		if role == "" {
+			if edge.SourceNodeID == a.Engine.NodeID() {
+				role = "source"
+			} else {
+				role = "target"
+			}
+		}
+		// Strictly bind requested EdgeRole to this node's actual endpoint role on the edge
+		// so a target node cannot request unmasked/unprojected raw source rows via role="target"!
+		if (role == "source" && edge.SourceNodeID != a.Engine.NodeID()) ||
+			(role == "target" && edge.TargetNodeID != a.Engine.NodeID()) ||
+			(role != "source" && role != "target") {
+			http.Error(w, "edge_role does not match this node's role on the edge", http.StatusForbidden)
+			return
+		}
+		var filter map[int]bool
+		if len(req.BucketIDs) > 0 {
+			filter = make(map[int]bool, len(req.BucketIDs))
+			for _, id := range req.BucketIDs {
+				filter[id] = true
+			}
+		}
+		hashVer := req.HashVersion
+		if hashVer <= 0 {
+			hashVer = reconcile.HashVersion2
+		}
+		buckets, rows, resolvedPK, projectedCols, err := a.ComputeEdgeAuditBucketsLocalDetailed(r.Context(), req.EdgeID, role, req.TableName, req.IncludeRowHashes, filter, hashVer, req.ExpectedColumns)
+		if err != nil {
+			var ptl *transport.PayloadTooLargeError
+			if errors.As(err, &ptl) {
+				w.Header().Set("X-TreeSync-Error", "PAYLOAD_TOO_LARGE")
+				w.Header().Set("X-TreeSync-Max-Body-Bytes", strconv.FormatInt(ptl.MaxBytes, 10))
+				http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		resp := transport.AuditBucketsResponse{
+			NodeID:           a.Engine.NodeID(),
+			HashVersion:      hashVer,
+			ResolvedPK:       resolvedPK,
+			ProjectedColumns: projectedCols,
+			Buckets:          buckets,
+		}
+		if req.IncludeRowHashes {
+			resp.Rows = rows
+		}
+		a.writeBoundedJSONForReq(w, r, http.StatusOK, resp)
+		return
+	}
+	if cfg == nil || cfg.Topology == nil {
+		http.Error(w, "tree audit unavailable in graph mode; specify edge_id", http.StatusBadRequest)
+		return
+	}
+	// Non-edge audit buckets (Tree mode or Graph mode without edge_id) require ancestor / Control Plane scope.
+	if !a.authorizeInbound(w, r, "", true) {
+		return
+	}
 	rule, ok := a.Engine.GetRule(req.TableName)
 	if !ok || cfg == nil {
 		http.Error(w, "rule not found", http.StatusNotFound)
@@ -2757,10 +3797,39 @@ func (a *NodeAgent) handleAuditBuckets(w http.ResponseWriter, r *http.Request) {
 	} else if hashVer > reconcile.HashVersion2 {
 		hashVer = reconcile.HashVersion2
 	}
-	buckets, rows, err := reconcile.ComputeScopedBucketsForNodeVersioned(r.Context(), a.Engine.DB(), cfg.Topology, rule, a.Engine.NodeID(), req.ScopeNodeID, req.IncludeRowHashes, filter, a.Engine.MakeBatchOwnerResolver(rule), hashVer, req.ConsistentSnapshot)
+	scanCtx := r.Context()
+	var lease *LeaseGuard
+	var leaseTerm int64
+	if req.ConsistentSnapshot {
+		var leader bool
+		scanCtx, leader = a.LeaderWriteContext(r.Context())
+		if !leader {
+			http.Error(w, "node is warm standby (not active leader)", http.StatusServiceUnavailable)
+			return
+		}
+		lease = a.LeaseGuard()
+		if lease != nil {
+			leaseTerm = lease.FencingTerm()
+		}
+	}
+	buckets, rows, err := reconcile.ComputeScopedBucketsForNodeVersioned(scanCtx, a.Engine.DB(), cfg.Topology, rule, a.Engine.NodeID(), req.ScopeNodeID, req.IncludeRowHashes, filter, a.Engine.MakeBatchOwnerResolver(rule), hashVer, req.ConsistentSnapshot)
 	if err != nil {
+		if errors.Is(err, storage.ErrLeaseFenced) {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
+	}
+	if req.ConsistentSnapshot {
+		if a.Engine.Config() != cfg || a.Engine.PersistedConfigVersion() > cfg.Version {
+			http.Error(w, "configuration changed while computing consistent audit buckets", http.StatusConflict)
+			return
+		}
+		if lease != nil && (a.LeaseGuard() != lease || !lease.IsLeader() || lease.FencingTerm() != leaseTerm) {
+			http.Error(w, "leadership changed while computing consistent audit buckets", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	resp := transport.AuditBucketsResponse{
 		NodeID:             a.Engine.NodeID(),
@@ -2771,8 +3840,37 @@ func (a *NodeAgent) handleAuditBuckets(w http.ResponseWriter, r *http.Request) {
 	if req.IncludeRowHashes {
 		resp.Rows = rows
 	}
-	writeJSONForReq(w, r, http.StatusOK, resp)
+	a.writeBoundedJSONForReq(w, r, http.StatusOK, resp)
 }
+
+func (a *NodeAgent) writeBoundedJSONForReq(w http.ResponseWriter, r *http.Request, status int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	maxBytes := a.maxBodyBytes()
+	if maxBytes > 0 && int64(len(raw)) > maxBytes {
+		w.Header().Set("X-TreeSync-Error", "PAYLOAD_TOO_LARGE")
+		w.Header().Set("X-TreeSync-Max-Body-Bytes", strconv.FormatInt(maxBytes, 10))
+		http.Error(w, fmt.Sprintf("response payload (%d bytes) exceeds max allowed body size (%d bytes)", len(raw), maxBytes), http.StatusRequestEntityTooLarge)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if len(raw) >= 1024 && strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
+		if gz, gErr := transport.GzipCompress(raw); gErr == nil && len(gz) < len(raw) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Add("Vary", "Accept-Encoding")
+			w.WriteHeader(status)
+			_, _ = w.Write(gz)
+			return
+		}
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(raw)
+}
+
+const maxRowMetaBatchPKs = 10000
 
 func (a *NodeAgent) handleRowMetaBatch(w http.ResponseWriter, r *http.Request) {
 	body, ok := a.readVerifiedBody(w, r)
@@ -2784,9 +3882,66 @@ func (a *NodeAgent) handleRowMetaBatch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if _, exists := a.Engine.GetRule(req.TableName); !exists {
-		http.Error(w, "rule not found", http.StatusNotFound)
+	if len(req.PKValues) > maxRowMetaBatchPKs {
+		http.Error(w, fmt.Sprintf("pk_values count %d exceeds maximum batch limit %d", len(req.PKValues), maxRowMetaBatchPKs), http.StatusBadRequest)
 		return
+	}
+	if !a.authorizeInbound(w, r, "", false) {
+		return
+	}
+	cfg := a.Engine.Config()
+	if cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+		caller := strings.TrimSpace(r.Header.Get(transport.HeaderNodeID))
+		if caller != "" && caller != a.Engine.NodeID() && caller != cfg.Graph.ControlPlaneNodeID {
+			// Scope row-meta inspection strictly to tables synced on an enabled edge shared with caller
+			// so a peer connected only on public tables cannot probe metadata/tombstones of unrelated edges.
+			sharedMatched := false
+			for _, inView := range cfg.Graph.LogicalInEdges(a.Engine.NodeID()) {
+				if inView.Edge == nil || !inView.Edge.Enabled || inView.FromNodeID != caller {
+					continue
+				}
+				eff := rules.ResolveEffectiveEdgeRules(inView.Edge, cfg.RuleTemplates, cfg.EdgeBindings)
+				if er, ok := rules.MatchEdgeTargetRule(eff, req.TableName); ok && er != nil {
+					sharedMatched = true
+					break
+				}
+			}
+			if !sharedMatched {
+				for _, outView := range cfg.Graph.LogicalOutEdges(a.Engine.NodeID()) {
+					if outView.Edge == nil || !outView.Edge.Enabled || outView.ToNodeID != caller {
+						continue
+					}
+					eff := rules.ResolveEffectiveEdgeRules(outView.Edge, cfg.RuleTemplates, cfg.EdgeBindings)
+					if er, ok := rules.MatchEdgeTableRule(eff, req.TableName); ok && er != nil {
+						sharedMatched = true
+						break
+					}
+				}
+			}
+			if !sharedMatched {
+				http.Error(w, "forbidden: table is not synced on any enabled edge with caller", http.StatusForbidden)
+				return
+			}
+		}
+	}
+	if _, exists := a.Engine.GetRule(req.TableName); !exists {
+		inMatched := false
+		if cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+			for _, inView := range cfg.Graph.LogicalInEdges(a.Engine.NodeID()) {
+				if inView.Edge == nil || !inView.Edge.Enabled {
+					continue
+				}
+				eff := rules.ResolveEffectiveEdgeRules(inView.Edge, cfg.RuleTemplates, cfg.EdgeBindings)
+				if er, ok := rules.MatchEdgeTargetRule(eff, req.TableName); ok && er != nil {
+					inMatched = true
+					break
+				}
+			}
+		}
+		if !inMatched {
+			http.Error(w, "rule not found", http.StatusNotFound)
+			return
+		}
 	}
 	metas := make(map[string]*conflict.RowMeta, len(req.PKValues))
 	if batchDB, ok := a.Engine.DB().(storage.BatchCapableAdapter); ok {
@@ -2808,7 +3963,7 @@ func (a *NodeAgent) handleRowMetaBatch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSONForReq(w, r, http.StatusOK, transport.RowMetaBatchResponse{
+	a.writeBoundedJSONForReq(w, r, http.StatusOK, transport.RowMetaBatchResponse{
 		NodeID: a.Engine.NodeID(),
 		Metas:  metas,
 	})
@@ -2880,6 +4035,11 @@ func (a *NodeAgent) handleApplyConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if cfg := a.Engine.Config(); cfg != nil && cfg.IsGraphMode() {
+		a.ReconcileGraphTunnels(cfg)
+	} else {
+		a.ReconcileTreeTunnels(cfg)
+	}
 	dig, actAt := a.Engine.ConfigActivationMeta()
 	var actPtr *time.Time
 	if !actAt.IsZero() {
@@ -2906,6 +4066,16 @@ func (a *NodeAgent) handleHealth(w http.ResponseWriter, r *http.Request) {
 	stats.LeaderActive = a.IsLeader()
 	capture, _ := a.captureReadiness(r.Context())
 	stats.Capture = &capture
+	if cfg := a.Engine.Config(); cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+		localID := a.Engine.NodeID()
+		var snaps []model.EdgeRuntimeSnapshot
+		for _, e := range cfg.Graph.AllEdgesSorted() {
+			if e != nil && cfg.Graph.ShouldNodeDialEdge(localID, e) {
+				snaps = append(snaps, a.EdgeRuntimeSnapshotFor(r.Context(), e))
+			}
+		}
+		stats.EdgeSnapshots = snaps
+	}
 	writeJSON(w, http.StatusOK, stats)
 }
 
@@ -3024,6 +4194,10 @@ func (a *NodeAgent) handleSnapshotBootstrap(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	cfg := a.Engine.Config()
+	if cfg == nil || cfg.IsGraphMode() || cfg.Topology == nil {
+		http.Error(w, "tree snapshot bootstrap is not supported in graph mode; use edge bootstrap", http.StatusBadRequest)
+		return
+	}
 	src, ok := cfg.Topology.Get(req.SourceNodeID)
 	if !ok {
 		http.Error(w, "source node not found", http.StatusNotFound)
@@ -3226,6 +4400,19 @@ func (a *NodeAgent) handleRemoteTriggerSync(w http.ResponseWriter, r *http.Reque
 	if a.Engine.HasPendingCaptureTables() {
 		_, _ = a.Engine.HealPendingCaptureTables(r.Context())
 	}
+	if edgeID := strings.TrimSpace(r.URL.Query().Get("edge_id")); edgeID != "" {
+		if cfg := a.Engine.Config(); cfg != nil && cfg.IsGraphMode() {
+			if err := a.TriggerEdgeSync(r.Context(), edgeID); err != nil {
+				if writeCaptureUnavailable(w, err) {
+					return
+				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "synced", "edge_id": edgeID})
+			return
+		}
+	}
 	if err := a.SyncOnce(r.Context()); err != nil {
 		if writeCaptureUnavailable(w, err) {
 			return
@@ -3234,6 +4421,232 @@ func (a *NodeAgent) handleRemoteTriggerSync(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "synced"})
+}
+
+func (a *NodeAgent) handleRemoteProbePeer(w http.ResponseWriter, r *http.Request) {
+	body, ok := a.readVerifiedBody(w, r)
+	if !ok {
+		return
+	}
+	var req transport.RemotePeerProbeRequest
+	if err := json.Unmarshal(body, &req); err != nil || strings.TrimSpace(req.TargetNodeID) == "" {
+		http.Error(w, "target_node_id is required", http.StatusBadRequest)
+		return
+	}
+	cfg := a.Engine.Config()
+	if cfg == nil || !cfg.IsGraphMode() || cfg.Graph == nil {
+		http.Error(w, "node is not in graph mode", http.StatusBadRequest)
+		return
+	}
+	me, _ := cfg.Graph.GetNode(a.Engine.NodeID())
+	target, ok := cfg.Graph.GetNode(req.TargetNodeID)
+	if !ok || target == nil {
+		ep := strings.TrimSpace(req.TargetEndpoint)
+		if ep == "" {
+			writeJSON(w, http.StatusOK, transport.RemotePeerProbeResponse{
+				Reachable: false,
+				Error:     fmt.Sprintf("target node %q not found in local graph config", req.TargetNodeID),
+			})
+			return
+		}
+		// Strictly validate ad-hoc probe TargetEndpoint (http/https, non-empty hostname, valid port, no userinfo/query/fragment/non-root path)
+		validEp := !strings.ContainsAny(ep, "?#")
+		if validEp {
+			u, uErr := url.Parse(ep)
+			if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" ||
+				u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+				validEp = false
+			} else if p := u.Port(); p != "" {
+				if portNum, pErr := strconv.Atoi(p); pErr != nil || portNum < 1 || portNum > 65535 {
+					validEp = false
+				}
+			}
+		}
+		if !validEp {
+			http.Error(w, "invalid target_endpoint URL", http.StatusBadRequest)
+			return
+		}
+		target = &topology.GraphNode{
+			ID:       req.TargetNodeID,
+			Endpoint: ep,
+			Online:   true,
+		}
+	} else if !target.Online {
+		writeJSON(w, http.StatusOK, transport.RemotePeerProbeResponse{
+			Reachable: false,
+			Error:     fmt.Sprintf("target node %q is paused (configured offline)", target.ID),
+		})
+		return
+	}
+	var edge *topology.SyncEdge
+	viaBastion := false
+	if req.EdgeID != "" {
+		if e, exists := cfg.Graph.GetEdge(req.EdgeID); exists && e != nil {
+			edge = e
+			if e.TransportMode == topology.TransportSSHBastion && e.Bastion.Enabled {
+				viaBastion = true
+			}
+		}
+	}
+	start := time.Now()
+	_, err := a.Client.HealthGraph(r.Context(), cfg.Graph, edge, target, me)
+	rtt := max(int64(1), time.Since(start).Milliseconds())
+	if err != nil {
+		writeJSON(w, http.StatusOK, transport.RemotePeerProbeResponse{
+			Reachable:  false,
+			ViaBastion: viaBastion,
+			RTTMS:      rtt,
+			Error:      err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, transport.RemotePeerProbeResponse{
+		Reachable:  true,
+		ViaBastion: viaBastion,
+		RTTMS:      rtt,
+	})
+}
+
+func writeEdgeOpError(w http.ResponseWriter, err error) {
+	if err == nil {
+		return
+	}
+	var ptl *transport.PayloadTooLargeError
+	if errors.As(err, &ptl) {
+		w.Header().Set("X-TreeSync-Error", "PAYLOAD_TOO_LARGE")
+		if ptl.MaxBytes > 0 {
+			w.Header().Set("X-TreeSync-Max-Body-Bytes", strconv.FormatInt(ptl.MaxBytes, 10))
+		}
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case errors.Is(err, storage.ErrRepairQuota):
+		w.Header().Set("X-TreeSync-Error", "REPAIR_QUOTA_EXCEEDED")
+		http.Error(w, err.Error(), http.StatusInsufficientStorage)
+	case errors.Is(err, ErrSidecarCapacity) || storage.IsCapacityError(err):
+		w.Header().Set("X-TreeSync-Error", "SIDECAR_CAPACITY")
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	case errors.Is(err, storage.ErrLeaseFenced) || strings.Contains(lower, "concurrent audit limit"):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	case strings.Contains(lower, "already in progress"):
+		http.Error(w, err.Error(), http.StatusConflict)
+	case strings.Contains(lower, "not found"):
+		http.Error(w, err.Error(), http.StatusNotFound)
+	case strings.Contains(lower, "disabled") ||
+		strings.Contains(lower, "only supports") ||
+		strings.Contains(lower, "invalid") ||
+		strings.Contains(lower, "no matching rule") ||
+		strings.Contains(lower, "graph mode is not active") ||
+		strings.Contains(lower, "required"):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	default:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (a *NodeAgent) handleRemoteEdgeCompare(w http.ResponseWriter, r *http.Request) {
+	body, ok := a.readVerifiedBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		EdgeID    string `json:"edge_id"`
+		TableName string `json:"table_name"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || strings.TrimSpace(req.EdgeID) == "" || strings.TrimSpace(req.TableName) == "" {
+		http.Error(w, "edge_id and table_name are required", http.StatusBadRequest)
+		return
+	}
+	rep, err := a.CompareEdge(r.Context(), req.EdgeID, req.TableName)
+	if err != nil {
+		writeEdgeOpError(w, err)
+		return
+	}
+	writeJSONForReq(w, r, http.StatusOK, rep)
+}
+
+func (a *NodeAgent) handleRemoteEdgeRepair(w http.ResponseWriter, r *http.Request) {
+	body, ok := a.readVerifiedBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		EdgeID      string                    `json:"edge_id"`
+		TableName   string                    `json:"table_name"`
+		RepairMode  model.ReconcileRepairMode `json:"repair_mode"`
+		GapRecovery bool                      `json:"gap_recovery,omitempty"`
+		Reverse     bool                      `json:"reverse,omitempty"`
+		Phase       string                    `json:"phase,omitempty"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || strings.TrimSpace(req.EdgeID) == "" || strings.TrimSpace(req.TableName) == "" {
+		http.Error(w, "edge_id and table_name are required", http.StatusBadRequest)
+		return
+	}
+	rep, bd, err := a.RepairEdgeWithOptions(r.Context(), req.EdgeID, req.TableName, req.RepairMode, EdgeRepairOptions{
+		GapRecovery: req.GapRecovery,
+		Reverse:     req.Reverse,
+		Phase:       req.Phase,
+	})
+	if err != nil {
+		writeEdgeOpError(w, err)
+		return
+	}
+	writeJSONForReq(w, r, http.StatusOK, map[string]any{"report": rep, "breakdown": bd})
+}
+
+func (a *NodeAgent) handleRemoteEdgeCheckpoint(w http.ResponseWriter, r *http.Request) {
+	body, ok := a.readVerifiedBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		EdgeID    string `json:"edge_id"`
+		Direction string `json:"direction"`
+		Seq       int64  `json:"seq"`
+		Force     bool   `json:"force,omitempty"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || strings.TrimSpace(req.EdgeID) == "" || strings.TrimSpace(req.Direction) == "" {
+		http.Error(w, "edge_id and direction are required", http.StatusBadRequest)
+		return
+	}
+	if req.Seq < 0 {
+		http.Error(w, "seq must be non-negative", http.StatusBadRequest)
+		return
+	}
+	cfg := a.Engine.Config()
+	if cfg == nil || !cfg.IsGraphMode() || cfg.Graph == nil {
+		http.Error(w, "node is not in graph mode", http.StatusBadRequest)
+		return
+	}
+	if _, ok := cfg.Graph.GetEdge(req.EdgeID); !ok {
+		http.Error(w, "edge not found", http.StatusNotFound)
+		return
+	}
+	switch req.Direction {
+	case "push", "pull", "pull_floor":
+	default:
+		http.Error(w, "invalid checkpoint direction", http.StatusBadRequest)
+		return
+	}
+	ck := storage.EdgeCheckpointKey(req.EdgeID)
+	if !req.Force {
+		cur, err := a.Engine.DB().GetCheckpoint(r.Context(), ck, req.Direction)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("read existing checkpoint: %v", err), http.StatusInternalServerError)
+			return
+		}
+		if req.Seq <= cur {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "unchanged", "edge_id": req.EdgeID, "direction": req.Direction, "seq": cur})
+			return
+		}
+	}
+	if err := a.Engine.SetSyncCheckpoint(r.Context(), ck, req.Direction, req.Seq); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "updated", "edge_id": req.EdgeID, "direction": req.Direction, "seq": req.Seq})
 }
 
 func (a *NodeAgent) handleRemoteTableRows(w http.ResponseWriter, r *http.Request) {
@@ -3276,8 +4689,32 @@ func (a *NodeAgent) handleRemoteTableRows(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// Restrict remote workbench table access exclusively to tables explicitly configured in sync rules
+	// (including incoming target tables on pure-sink nodes in Graph mode).
 	rule, ok := a.Engine.GetRule(table)
 	if !ok {
+		if cfg := a.Engine.Config(); cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+			for _, inView := range cfg.Graph.LogicalInEdges(a.Engine.NodeID()) {
+				if inView.Edge == nil || !inView.Edge.Enabled {
+					continue
+				}
+				eff := rules.ResolveEffectiveEdgeRules(inView.Edge, cfg.RuleTemplates, cfg.EdgeBindings)
+				if er, matched := rules.MatchEdgeTargetRule(eff, table); matched && er != nil {
+					resolvedPK := er.EffectiveTargetPKFor("")
+					if resolvedPK == "" {
+						if intro, has := a.Engine.DB().(storage.SchemaIntrospectAdapter); has {
+							if pks, pErr := intro.GetTablePrimaryKeys(r.Context(), table); pErr == nil && len(pks) > 0 {
+								resolvedPK = strings.Join(pks, ",")
+							}
+						}
+					}
+					rule = er.ToSyncRule(table, resolvedPK)
+					ok = true
+					break
+				}
+			}
+		}
+	}
+	if !ok || rule == nil {
 		http.Error(w, "table is not configured in sync rules", http.StatusForbidden)
 		return
 	}
@@ -3318,7 +4755,7 @@ func (a *NodeAgent) handleRemoteTableRows(w http.ResponseWriter, r *http.Request
 			}
 			rowOwners = a.Engine.GetRowOwners(r.Context(), table, page.Rows, pkVals)
 		}
-		writeJSONForReq(w, r, http.StatusOK, transport.RemoteTableRowsResponse{
+		a.writeBoundedJSONForReq(w, r, http.StatusOK, transport.RemoteTableRowsResponse{
 			NodeID:        a.Engine.NodeID(),
 			Table:         table,
 			PKCol:         pkCol,
@@ -3414,17 +4851,18 @@ func writeJSONForReq(w http.ResponseWriter, r *http.Request, status int, v any) 
 	writeJSONBytesForReq(w, r, status, raw)
 }
 
-func writeJSONBytesForReq(w http.ResponseWriter, r *http.Request, status int, raw []byte) {
+func writeJSONBytesForReq(w http.ResponseWriter, r *http.Request, status int, raw []byte) error {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if len(raw) > 1024 && r != nil && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-		if gz, gzErr := transport.GzipCompress(raw); gzErr == nil {
+		if gz, gzErr := transport.GzipCompress(raw); gzErr == nil && len(gz) < len(raw) {
 			w.Header().Set("Content-Encoding", "gzip")
 			w.Header().Set("Vary", "Accept-Encoding")
 			w.WriteHeader(status)
-			_, _ = w.Write(gz)
-			return
+			_, err := w.Write(gz)
+			return err
 		}
 	}
 	w.WriteHeader(status)
-	_, _ = w.Write(raw)
+	_, err := w.Write(raw)
+	return err
 }

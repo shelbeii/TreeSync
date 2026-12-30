@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/singleflight"
 	"github.com/treesync/treesync/internal/engine"
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/rules"
@@ -224,6 +225,7 @@ type NodeProbeResult struct {
 // or a single standalone production node connected to remote peers.
 type Manager struct {
 	gapRebuildMu    sync.Mutex
+	publishOpMu     sync.Mutex
 	mu              sync.RWMutex
 	dataDir         string
 	secret          string
@@ -234,13 +236,21 @@ type Manager struct {
 	cfg             *model.ClusterConfig
 	ctx             context.Context
 	cancel          context.CancelFunc
+	bgWG            sync.WaitGroup
 
 	probeMu    sync.RWMutex
 	probeCache map[string]nodeProbeSnapshot
 
-	ovCacheMu sync.Mutex
-	ovCacheAt time.Time
-	ovCache   *ClusterOverview
+	ovCacheMu      sync.Mutex
+	ovCacheAt      time.Time
+	ovCache        *ClusterOverview
+	graphOvCacheAt time.Time
+	graphOvCache   *GraphOverview
+	ovSF           singleflight.Group
+
+	// In-memory store for newly entered SSH Bastion credentials in unpublished Graph drafts
+	// (so BastionConfig.MarshalJSON redaction on DB persistence never wipes operator-supplied secrets).
+	draftBastionSecrets map[string]topology.BastionConfig
 
 	publishMu   sync.RWMutex
 	lastPublish *model.ConfigPublishResult
@@ -332,6 +342,31 @@ func NewDemoClusterManager(dataDir, secret string, syncInterval time.Duration) (
 		}
 	}
 
+	// Advance m.cfg.Version past the highest persisted version so restarting `treesync demo --mode tree --data-dir ...`
+	// cleanly activates the newly bound ephemeral endpoints without tripping ConfigConflictError!
+	var maxPersisted int64
+	needBump := false
+	targetDigest := model.ComputeConfigDigest(m.cfg)
+	for _, agent := range m.agents {
+		pv := agent.Engine.PersistedConfigVersion()
+		if pv > maxPersisted {
+			maxPersisted = pv
+		}
+		if pv > m.cfg.Version {
+			needBump = true
+		} else if pv == m.cfg.Version {
+			if curDigest, _ := agent.Engine.ConfigActivationMeta(); curDigest != "" && curDigest != targetDigest {
+				needBump = true
+			}
+		}
+	}
+	if needBump {
+		m.cfg.Version = maxPersisted + 1
+		if m.cfg.Topology != nil {
+			m.cfg.Topology.Version = m.cfg.Version
+		}
+	}
+
 	// Reload final config (with bound real endpoints) across all agents
 	for _, agent := range m.agents {
 		if err := agent.Engine.HotReloadConfig(ctx, m.cfg); err != nil {
@@ -365,8 +400,37 @@ func NewStandaloneManager(agent *server.NodeAgent, cfg *model.ClusterConfig) *Ma
 		cancel:     cancel,
 		probeCache: make(map[string]nodeProbeSnapshot),
 	}
+	if cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+		m.applySavedLayoutLocked(ctx, cfg.Graph)
+	}
 	agent.StartBackgroundLoop(ctx)
 	return m
+}
+
+func lookupLegacyNodePair(cfg *model.ClusterConfig, rootID, targetID string) (*topology.Topology, *topology.Node, *topology.Node, bool) {
+	if cfg == nil {
+		return nil, nil, nil, false
+	}
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		tgt, ok := cfg.Graph.GetNode(targetID)
+		if !ok || tgt == nil {
+			return nil, nil, nil, false
+		}
+		var me *topology.Node
+		if rn, ok := cfg.Graph.GetNode(rootID); ok && rn != nil {
+			me = rn.ToLegacyNode()
+		}
+		return nil, tgt.ToLegacyNode(), me, true
+	}
+	if cfg.Topology == nil {
+		return nil, nil, nil, false
+	}
+	tgt, ok := cfg.Topology.Get(targetID)
+	if !ok {
+		return nil, nil, nil, false
+	}
+	me, _ := cfg.Topology.Get(rootID)
+	return cfg.Topology, tgt, me, true
 }
 
 func (m *Manager) spawnLocalAgentLocked(n *topology.Node, createDemoTables bool) error {
@@ -482,9 +546,13 @@ func (m *Manager) Close() {
 	wg.Wait()
 
 	m.cancel()
+	m.bgWG.Wait()
 	for _, a := range agents {
-		if a.Engine != nil && a.Engine.DB() != nil {
-			_ = a.Engine.DB().Close()
+		if a.Engine != nil {
+			_ = a.Engine.Close()
+			if a.Engine.DB() != nil {
+				_ = a.Engine.DB().Close()
+			}
 		}
 	}
 }
@@ -517,10 +585,36 @@ func cloneClusterConfig(src *model.ClusterConfig) *model.ClusterConfig {
 	if src.Topology != nil {
 		topoCopy = src.Topology.Clone()
 	}
+	var graphCopy *topology.GraphTopology
+	if src.Graph != nil {
+		graphCopy = src.Graph.Clone()
+	}
+	var tplCopy []*rules.RuleTemplate
+	if len(src.RuleTemplates) > 0 {
+		tplCopy = make([]*rules.RuleTemplate, len(src.RuleTemplates))
+		for i, t := range src.RuleTemplates {
+			if t != nil {
+				tplCopy[i] = t.DeepCopy()
+			}
+		}
+	}
+	var bindCopy map[string]*rules.EdgeRuleBinding
+	if len(src.EdgeBindings) > 0 {
+		bindCopy = make(map[string]*rules.EdgeRuleBinding, len(src.EdgeBindings))
+		for k, b := range src.EdgeBindings {
+			if b != nil {
+				bindCopy[k] = b.DeepCopy()
+			}
+		}
+	}
 	return &model.ClusterConfig{
-		Version:  src.Version,
-		Topology: topoCopy,
-		Rules:    rulesCopy,
+		Version:       src.Version,
+		Mode:          src.Mode,
+		Topology:      topoCopy,
+		Rules:         rulesCopy,
+		Graph:         graphCopy,
+		RuleTemplates: tplCopy,
+		EdgeBindings:  bindCopy,
 	}
 }
 
@@ -539,6 +633,8 @@ func (m *Manager) invalidateOverviewCache() {
 	m.ovCacheMu.Lock()
 	m.ovCache = nil
 	m.ovCacheAt = time.Time{}
+	m.graphOvCache = nil
+	m.graphOvCacheAt = time.Time{}
 	m.ovCacheMu.Unlock()
 }
 
@@ -751,8 +847,14 @@ func (m *Manager) TriggerFullSyncReport(ctx context.Context, rounds int) map[str
 	for r := 0; r < rounds; r++ {
 		m.mu.RLock()
 		effCfg := m.effectiveCfgLocked()
-		topo := effCfg.Topology.Clone()
-		nodes := topo.AllSorted()
+		isGraph := effCfg != nil && effCfg.IsGraphMode() && effCfg.Graph != nil
+		var topo *topology.Topology
+		var graph *topology.GraphTopology
+		if isGraph {
+			graph = effCfg.Graph.Clone()
+		} else if effCfg != nil && effCfg.Topology != nil {
+			topo = effCfg.Topology.Clone()
+		}
 		agents := make(map[string]*server.NodeAgent, len(m.agents))
 		for k, v := range m.agents {
 			agents[k] = v
@@ -760,6 +862,37 @@ func (m *Manager) TriggerFullSyncReport(ctx context.Context, rounds int) map[str
 		root := m.agents[m.rootID]
 		m.mu.RUnlock()
 
+		if isGraph {
+			gNodes := graph.AllNodesSorted()
+			var rootGNode *topology.GraphNode
+			if root != nil {
+				rootGNode, _ = graph.GetNode(root.Engine.NodeID())
+			}
+			for _, gn := range gNodes {
+				if a, ok := agents[gn.ID]; ok && a.IsOnline() {
+					_, _ = a.Engine.CaptureLocalChanges(ctx, 500)
+				}
+			}
+			for _, gn := range gNodes {
+				if a, ok := agents[gn.ID]; ok {
+					syncLocal(a, gn.ID)
+				} else if root != nil && rootGNode != nil && gn.Online && gn.Endpoint != "" {
+					if _, failed := syncErrors[gn.ID]; !failed {
+						reqCtx, cancel := context.WithTimeout(ctx, perRemoteTimeout)
+						err := root.Client.TriggerRemoteSyncGraph(reqCtx, graph, gn, rootGNode)
+						cancel()
+						if err != nil {
+							syncErrors[gn.ID] = err.Error()
+						}
+					}
+				}
+			}
+			continue
+		}
+		if topo == nil {
+			continue
+		}
+		nodes := topo.AllSorted()
 		var rootNode *topology.Node
 		if root != nil {
 			rootNode, _ = topo.Get(root.Engine.NodeID())
@@ -789,6 +922,7 @@ func (m *Manager) TriggerFullSyncReport(ctx context.Context, rounds int) map[str
 			}
 		}
 	}
+	m.invalidateOverviewCache()
 	return syncErrors
 }
 
@@ -811,8 +945,14 @@ func (m *Manager) AddNode(ctx context.Context, node *topology.Node) (*topology.N
 // AddNodeWithReport mounts a new node, propagates config outside the manager lock, records
 // per-node publish receipts, and reports immediate reachability for the new node.
 func (m *Manager) AddNodeWithReport(ctx context.Context, node *topology.Node) (*TopologyNodeView, *model.ConfigPublishResult, error) {
+	m.publishOpMu.Lock()
+	defer m.publishOpMu.Unlock()
 	m.mu.Lock()
 	m.syncCfgFromRootWriteLocked()
+	if m.cfg == nil || m.cfg.IsGraphMode() || m.cfg.Topology == nil {
+		m.mu.Unlock()
+		return nil, nil, fmt.Errorf("legacy tree node add is not supported in graph mode; edit nodes in GraphSync Studio")
+	}
 
 	node.ID = strings.TrimSpace(node.ID)
 	node.Name = strings.TrimSpace(node.Name)
@@ -865,6 +1005,20 @@ func (m *Manager) AddNodeWithReport(ctx context.Context, node *topology.Node) (*
 	if node.DB.CaptureMode == "" {
 		node.DB.CaptureMode = topology.CaptureTriggerOutbox
 	}
+	if sc := strings.TrimSpace(node.DB.Schema); sc != "" {
+		if err := storage.ValidateIdentifier(sc); err != nil {
+			m.mu.Unlock()
+			return nil, nil, fmt.Errorf("invalid db.schema %q: %w", sc, err)
+		}
+		node.DB.Schema = sc
+	}
+	if md := strings.TrimSpace(node.DB.MetaDB); md != "" {
+		if err := storage.ValidateIdentifier(md); err != nil {
+			m.mu.Unlock()
+			return nil, nil, fmt.Errorf("invalid db.meta_db %q: %w", md, err)
+		}
+		node.DB.MetaDB = md
+	}
 
 	nextCfg := m.cloneConfigLocked()
 	nextCfg.Version++
@@ -895,7 +1049,12 @@ func (m *Manager) AddNodeWithReport(ctx context.Context, node *topology.Node) (*
 			if spawnedLocal {
 				if spawned, ok := m.agents[node.ID]; ok {
 					spawned.Stop()
-					_ = spawned.Engine.DB().Close()
+					if spawned.Engine != nil {
+						_ = spawned.Engine.Close()
+						if spawned.Engine.DB() != nil {
+							_ = spawned.Engine.DB().Close()
+						}
+					}
 					delete(m.agents, node.ID)
 				}
 			}
@@ -999,8 +1158,14 @@ func (m *Manager) UpdateNodeMasked(ctx context.Context, nodeID string, patch *to
 // UpdateNodeMaskedWithReport applies a node update, hot-reloads local agents, propagates the new config
 // version to all surviving remote nodes, and returns the persisted per-node ConfigPublishResult.
 func (m *Manager) UpdateNodeMaskedWithReport(ctx context.Context, nodeID string, patch *topology.Node, mask NodeUpdateMask) (*topology.Node, *model.ConfigPublishResult, error) {
+	m.publishOpMu.Lock()
+	defer m.publishOpMu.Unlock()
 	m.mu.Lock()
 	m.syncCfgFromRootWriteLocked()
+	if m.cfg == nil || m.cfg.IsGraphMode() || m.cfg.Topology == nil {
+		m.mu.Unlock()
+		return nil, nil, fmt.Errorf("legacy tree node update is not supported in graph mode; edit nodes in GraphSync Studio")
+	}
 
 	nextCfg := m.cloneConfigLocked()
 	cur, ok := nextCfg.Topology.Get(nodeID)
@@ -1030,26 +1195,11 @@ func (m *Manager) UpdateNodeMaskedWithReport(ctx context.Context, nodeID string,
 		cur.AllowDirectFailover = patch.AllowDirectFailover
 	}
 	if mask.HasBastion {
-		// Preserve existing redacted Bastion secrets when caller edits other fields without re-entering credentials!
+		// Preserve existing redacted Bastion secrets ONLY when the jump-host target identity is unchanged
+		// (prevents confused-deputy exfiltration via host/port/username swap).
 		prevBastion := cur.Bastion
 		nextBastion := patch.Bastion
-		if nextBastion.Enabled {
-			if nextBastion.Password == "" {
-				nextBastion.Password = prevBastion.Password
-			}
-			if nextBastion.PrivateKeyPEM == "" {
-				nextBastion.PrivateKeyPEM = prevBastion.PrivateKeyPEM
-			}
-			if nextBastion.PrivateKeyPath == "" {
-				nextBastion.PrivateKeyPath = prevBastion.PrivateKeyPath
-			}
-			if nextBastion.KnownHostsPath == "" {
-				nextBastion.KnownHostsPath = prevBastion.KnownHostsPath
-			}
-			if nextBastion.HostKeyFingerprint == "" {
-				nextBastion.HostKeyFingerprint = prevBastion.HostKeyFingerprint
-			}
-		}
+		topology.PreserveBastionSecretsIfSameTarget(&nextBastion, &prevBastion)
 		cur.Bastion = nextBastion
 	}
 	if patch.DB.Driver != "" {
@@ -1123,8 +1273,14 @@ func (m *Manager) DeleteNode(ctx context.Context, nodeID string) error {
 // DeleteNodeWithReport removes a leaf node from topology, propagates the updated config to all
 // surviving nodes, and returns the persisted per-node ConfigPublishResult.
 func (m *Manager) DeleteNodeWithReport(ctx context.Context, nodeID string) (*model.ConfigPublishResult, error) {
+	m.publishOpMu.Lock()
+	defer m.publishOpMu.Unlock()
 	m.mu.Lock()
 	m.syncCfgFromRootWriteLocked()
+	if m.cfg == nil || m.cfg.IsGraphMode() || m.cfg.Topology == nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("legacy tree node delete is not supported in graph mode; edit nodes in GraphSync Studio")
+	}
 
 	if nodeID == m.rootID {
 		m.mu.Unlock()
@@ -1191,10 +1347,92 @@ func (m *Manager) ToggleNodeOnline(ctx context.Context, nodeID string, online bo
 // ToggleNodeOnlineWithReport toggles a node's configured online flag, propagates config in parallel
 // outside the manager lock, and verifies live reachability so callers never report false online success.
 func (m *Manager) ToggleNodeOnlineWithReport(ctx context.Context, nodeID string, online bool) (*NodeToggleResult, error) {
+	m.publishOpMu.Lock()
+	defer m.publishOpMu.Unlock()
 	m.mu.Lock()
 	m.syncCfgFromRootWriteLocked()
 
 	nextCfg := m.cloneConfigLocked()
+	if nextCfg != nil && nextCfg.IsGraphMode() && nextCfg.Graph != nil {
+		gn, ok := nextCfg.Graph.GetNode(nodeID)
+		if !ok {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("node %q not found", nodeID)
+		}
+		gn.Online = online
+		nextCfg.Version++
+		nextCfg.Graph.Version = nextCfg.Version
+		agent, isLocal := m.agents[nodeID]
+		if isLocal {
+			agent.SetOnline(online)
+		}
+		for _, a := range m.agents {
+			if err := a.Engine.HotReloadConfig(ctx, nextCfg); err != nil {
+				if isLocal {
+					agent.SetOnline(!online)
+				}
+				m.mu.Unlock()
+				return nil, fmt.Errorf("hot-reload node %s failed: %w", a.Engine.NodeID(), err)
+			}
+		}
+		m.cfg = nextCfg
+		m.invalidateOverviewCache()
+		cfgSnap := m.cloneConfigLocked()
+		root := m.agents[m.rootID]
+		localAgents := make(map[string]*server.NodeAgent, len(m.agents))
+		for k, v := range m.agents {
+			localAgents[k] = v
+		}
+		m.mu.Unlock()
+		for _, a := range localAgents {
+			a.ReconcileGraphTunnels(cfgSnap)
+			for _, inc := range cfgSnap.Graph.IncidentEdges(nodeID) {
+				if inc != nil {
+					a.CircuitBreaker().MarkForcedOffline(storage.EdgeCheckpointKey(inc.ID), !online)
+				}
+			}
+		}
+		pub := m.propagateAndBuildPublishResult(ctx, root, cfgSnap, localAgents)
+		status := model.NodeStatusPaused
+		reachable := false
+		probeErr := ""
+		if online {
+			if isLocal {
+				reachable = agent.IsOnline()
+				if reachable {
+					status = model.NodeStatusOnline
+				} else {
+					status = model.NodeStatusUnreachable
+				}
+			} else if root != nil && gn.Endpoint != "" {
+				me, _ := cfgSnap.Graph.GetNode(root.Engine.NodeID())
+				if _, hErr := root.Client.HealthGraph(ctx, cfgSnap.Graph, nil, gn, me); hErr != nil {
+					if _, blocked := transport.IsPolicyBlockedError(hErr); blocked {
+						status = model.NodeStatusPolicyRestricted
+					} else {
+						status = model.NodeStatusUnreachable
+					}
+					probeErr = hErr.Error()
+				} else {
+					reachable = true
+					status = model.NodeStatusOnline
+				}
+			} else {
+				status = model.NodeStatusUnreachable
+				probeErr = "endpoint 未配置"
+			}
+		}
+		return &NodeToggleResult{
+			NodeID:           nodeID,
+			Online:           online && reachable,
+			ConfiguredOnline: online,
+			Reachable:        reachable,
+			Status:           status,
+			ProbeError:       probeErr,
+			ConfigVersion:    cfgSnap.Version,
+			PropagateErrors:  pub.PropagateErrors,
+		}, nil
+	}
 	n, ok := nextCfg.Topology.Get(nodeID)
 	if !ok {
 		m.mu.Unlock()
@@ -1236,6 +1474,10 @@ func (m *Manager) ToggleNodeOnlineWithReport(ctx context.Context, nodeID string,
 
 	targetCopy := *n
 	cfgSnap := m.cloneConfigLocked()
+	localAgents := make(map[string]*server.NodeAgent, len(m.agents))
+	for id, a := range m.agents {
+		localAgents[id] = a
+	}
 	root := m.agents[m.rootID]
 	m.mu.Unlock()
 
@@ -1246,11 +1488,10 @@ func (m *Manager) ToggleNodeOnlineWithReport(ctx context.Context, nodeID string,
 	propErrs := make(map[string]string)
 	var rawPropErrs map[string]error
 	if root != nil {
-		rawPropErrs = root.PropagateConfigDown(ctx, cfgSnap)
-		for nid, err := range rawPropErrs {
-			if err != nil {
-				propErrs[nid] = err.Error()
-			}
+		var pub *model.ConfigPublishResult
+		pub, rawPropErrs = m.propagateAndBuildPublishResultWithRaw(ctx, root, cfgSnap, localAgents)
+		for nid, errStr := range pub.PropagateErrors {
+			propErrs[nid] = errStr
 		}
 	}
 
@@ -1330,6 +1571,41 @@ func (m *Manager) ToggleNodeOnlineWithReport(ctx context.Context, nodeID string,
 func (m *Manager) ListNodesWithStatus(ctx context.Context) (int64, []TopologyNodeView) {
 	m.mu.RLock()
 	effCfg := m.effectiveCfgLocked()
+	if effCfg != nil && effCfg.IsGraphMode() && effCfg.Graph != nil {
+		m.mu.RUnlock()
+		gov := m.GraphOverview(ctx)
+		cfg := m.Config()
+		out := make([]TopologyNodeView, 0, len(gov.Nodes))
+		for _, st := range gov.Nodes {
+			var gn *topology.GraphNode
+			if cfg != nil && cfg.Graph != nil {
+				gn, _ = cfg.Graph.GetNode(st.NodeID)
+			}
+			var dbCfg topology.DBConfig
+			var tags, bizCodes []string
+			if gn != nil {
+				dbCfg = gn.DB
+				tags = append([]string(nil), gn.Tags...)
+				bizCodes = append([]string(nil), gn.BizCodes...)
+			}
+			out = append(out, TopologyNodeView{
+				ID:               st.NodeID,
+				Name:             st.Name,
+				Role:             st.Role,
+				Path:             "/" + st.NodeID,
+				Endpoint:         st.Endpoint,
+				DB:               dbCfg,
+				Online:           st.Online,
+				ConfiguredOnline: st.ConfiguredOnline,
+				Reachable:        st.Reachable,
+				Status:           st.Status,
+				ProbeError:       st.ProbeError,
+				Tags:             tags,
+				BizCodes:         bizCodes,
+			})
+		}
+		return gov.ConfigVersion, out
+	}
 	topo := effCfg.Topology.Clone()
 	ver := effCfg.Version
 	agents := make(map[string]*server.NodeAgent, len(m.agents))
@@ -1394,12 +1670,33 @@ func (m *Manager) ListNodesWithStatus(ctx context.Context) (int64, []TopologyNod
 	}
 
 	if len(toProbe) > 0 {
+		for _, target := range toProbe {
+			snapshots[target.ID] = nodeProbeSnapshot{
+				ConfiguredOnline: target.Online,
+				Reachable:        false,
+				Online:           false,
+				Status:           model.NodeStatusUnreachable,
+				ProbeError:       "probe cancelled before completion",
+			}
+		}
 		var rmu sync.Mutex
 		var wg sync.WaitGroup
+		sem := make(chan struct{}, 16)
+	probeLoop:
 		for _, target := range toProbe {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break probeLoop
+			}
+			if ctx.Err() != nil {
+				<-sem
+				break probeLoop
+			}
 			wg.Add(1)
 			go func(t *topology.Node) {
 				defer wg.Done()
+				defer func() { <-sem }()
 				st := m.probeRemoteStats(ctx, root, topo, t, rootNode)
 				snap := nodeProbeSnapshot{
 					ConfiguredOnline: st.ConfiguredOnline,
@@ -1409,7 +1706,10 @@ func (m *Manager) ListNodesWithStatus(ctx context.Context) (int64, []TopologyNod
 					ProbeError:       st.ProbeError,
 					ProbedAt:         time.Now(),
 				}
-				m.setProbeSnapshot(t.ID, snap)
+				// Never poison shared probeCache with transient caller cancellation!
+				if ctx.Err() == nil {
+					m.setProbeSnapshot(t.ID, snap)
+				}
 				rmu.Lock()
 				snapshots[t.ID] = snap
 				rmu.Unlock()
@@ -1435,7 +1735,65 @@ func (m *Manager) ProbeNode(ctx context.Context, nodeID string) (*NodeProbeResul
 	root := m.agents[m.rootID]
 	m.mu.RUnlock()
 
-	if cfgSnap == nil || cfgSnap.Topology == nil {
+	if cfgSnap == nil {
+		return nil, fmt.Errorf("cluster config unavailable")
+	}
+	if cfgSnap.IsGraphMode() && cfgSnap.Graph != nil {
+		gn, ok := cfgSnap.Graph.GetNode(nodeID)
+		if !ok {
+			return nil, fmt.Errorf("node %q not found", nodeID)
+		}
+		res := &NodeProbeResult{
+			NodeID:           nodeID,
+			ConfiguredOnline: gn.Online,
+			ConfigVersion:    cfgSnap.Version,
+		}
+		if !gn.Online {
+			res.Status = model.NodeStatusPaused
+			return res, nil
+		}
+		if isLocal {
+			live := agent.IsOnline()
+			res.Online = live
+			res.Reachable = live
+			res.ConfigSynced = live
+			if live {
+				res.Status = model.NodeStatusOnline
+			} else {
+				res.Status = model.NodeStatusUnreachable
+			}
+			return res, nil
+		}
+		if root == nil || gn.Endpoint == "" {
+			res.Status = model.NodeStatusUnreachable
+			res.ProbeError = "endpoint 未配置"
+			return res, nil
+		}
+		me, _ := cfgSnap.Graph.GetNode(root.Engine.NodeID())
+		if _, err := root.Client.HealthGraph(ctx, cfgSnap.Graph, nil, gn, me); err != nil {
+			if _, blocked := transport.IsPolicyBlockedError(err); blocked {
+				res.Status = model.NodeStatusPolicyRestricted
+			} else {
+				res.Status = model.NodeStatusUnreachable
+			}
+			res.ProbeError = err.Error()
+			return res, nil
+		}
+		res.Online = true
+		res.Reachable = true
+		res.Status = model.NodeStatusOnline
+		for _, inc := range cfgSnap.Graph.IncidentEdges(nodeID) {
+			if inc != nil {
+				root.CircuitBreaker().RecordSuccess(storage.EdgeCheckpointKey(inc.ID))
+			}
+		}
+		if _, err := root.Client.PushConfigGraph(ctx, cfgSnap.Graph, gn, me, cfgSnap); err == nil {
+			res.ConfigSynced = true
+		}
+		_ = root.Client.TriggerRemoteSyncGraph(ctx, cfgSnap.Graph, gn, me)
+		return res, nil
+	}
+	if cfgSnap.Topology == nil {
 		return nil, fmt.Errorf("cluster config unavailable")
 	}
 	target, ok := cfgSnap.Topology.Get(nodeID)
@@ -1537,18 +1895,25 @@ func computeConfigDigest(cfg *model.ClusterConfig) string {
 }
 
 // LatestPublishReport returns a copy of the most recent cluster-wide config publish report,
-// loading the persisted copy from root's _sync_config_store after Control Plane restarts.
+// loading or refreshing the persisted copy from root's _sync_config_store after restarts or HA failovers.
 func (m *Manager) LatestPublishReport() *model.ConfigPublishResult {
+	var activeVer int64
+	if cfg := m.Config(); cfg != nil {
+		activeVer = cfg.Version
+	}
 	m.publishMu.RLock()
 	lp := m.lastPublish
 	m.publishMu.RUnlock()
-	if lp == nil {
+	if lp == nil || (activeVer > 0 && lp.ConfigVersion < activeVer) {
 		if root := m.RootAgent(); root != nil && root.Engine != nil && root.Engine.DB() != nil {
-			if _, raw, found, err := root.Engine.DB().LoadConfig(context.Background(), lastConfigPublishKey); err == nil && found && len(raw) > 0 {
+			loadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, raw, found, err := root.Engine.DB().LoadConfig(loadCtx, lastConfigPublishKey)
+			cancel()
+			if err == nil && found && len(raw) > 0 {
 				var loaded model.ConfigPublishResult
 				if json.Unmarshal(raw, &loaded) == nil && loaded.ConfigVersion > 0 {
 					m.publishMu.Lock()
-					if m.lastPublish == nil {
+					if m.lastPublish == nil || loaded.ConfigVersion > m.lastPublish.ConfigVersion {
 						m.lastPublish = &loaded
 					}
 					lp = m.lastPublish
@@ -1573,37 +1938,119 @@ func (m *Manager) LatestPublishReport() *model.ConfigPublishResult {
 	return &cp
 }
 
-func (m *Manager) recordPublishReport(res *model.ConfigPublishResult) {
+func (m *Manager) recordPublishReport(ctx context.Context, res *model.ConfigPublishResult) {
 	if res == nil {
 		return
 	}
-	root := m.RootAgent()
-	m.publishMu.Lock()
-	defer m.publishMu.Unlock()
-	if m.lastPublish != nil && m.lastPublish.ConfigVersion > res.ConfigVersion {
+	m.publishMu.RLock()
+	stale := m.lastPublish != nil && m.lastPublish.ConfigVersion > res.ConfigVersion
+	m.publishMu.RUnlock()
+	if stale {
 		return
 	}
+	// Perform DB persistence OUTSIDE publishMu so slow/stalled DB writes never block concurrent readers!
+	root := m.RootAgent()
 	if root != nil && root.Engine != nil && root.Engine.DB() != nil {
 		raw, err := json.Marshal(res)
 		if err == nil {
-			err = root.Engine.DB().SaveConfig(context.Background(), lastConfigPublishKey, res.ConfigVersion, raw)
+			baseCtx := ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+			if fencedCtx, isLeader := root.LeaderWriteContext(writeCtx); !isLeader {
+				err = fmt.Errorf("local node is standby (HA leader lease not held)")
+			} else {
+				err = root.Engine.DB().SaveConfig(fencedCtx, lastConfigPublishKey, res.ConfigVersion, raw)
+			}
+			cancel()
 		}
 		if err != nil {
 			res.PersistError = err.Error()
 		}
 	}
-	m.lastPublish = res
+	m.publishMu.Lock()
+	if m.lastPublish == nil || m.lastPublish.ConfigVersion <= res.ConfigVersion {
+		m.lastPublish = res
+	}
+	m.publishMu.Unlock()
 }
 
 func (m *Manager) propagateAndBuildPublishResult(ctx context.Context, root *server.NodeAgent, cfg *model.ClusterConfig, localAgents map[string]*server.NodeAgent) *model.ConfigPublishResult {
+	res, _ := m.propagateAndBuildPublishResultWithRaw(ctx, root, cfg, localAgents)
+	return res
+}
+
+func (m *Manager) propagateAndBuildPublishResultWithRaw(ctx context.Context, root *server.NodeAgent, cfg *model.ClusterConfig, localAgents map[string]*server.NodeAgent) (*model.ConfigPublishResult, map[string]error) {
 	res := &model.ConfigPublishResult{
 		ConfigVersion:   0,
 		ConfigDigest:    computeConfigDigest(cfg),
 		PublishedAt:     time.Now(),
 		PropagateErrors: make(map[string]string),
 	}
-	if cfg == nil || cfg.Topology == nil {
-		return res
+	if cfg == nil {
+		return res, nil
+	}
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		res.ConfigVersion = cfg.Version
+		var rawErrs map[string]error
+		var receipts map[string]*model.ApplyConfigReceipt
+		if root != nil {
+			rawErrs, receipts = root.PropagateGraphConfigWithReceipts(ctx, cfg)
+		}
+		for nid, err := range rawErrs {
+			if err != nil {
+				res.PropagateErrors[nid] = err.Error()
+			}
+		}
+		allNodes := cfg.Graph.AllNodesSorted()
+		res.TotalNodes = len(allNodes)
+		res.Nodes = make([]model.NodePublishStatus, 0, len(allNodes))
+		for _, gn := range allNodes {
+			st := model.NodePublishStatus{NodeID: gn.ID, NodeName: gn.Name}
+			rec := receipts[gn.ID]
+			if a := localAgents[gn.ID]; a != nil {
+				if active := a.Engine.Config(); active != nil {
+					st.ActiveVersion = active.Version
+				}
+				st.PersistedVersion = a.Engine.PersistedConfigVersion()
+				digest, activatedAt := a.Engine.ConfigActivationMeta()
+				st.ConfigDigest = digest
+				if !activatedAt.IsZero() {
+					st.ActivatedAt = &activatedAt
+				}
+			} else if rec != nil {
+				st.ActiveVersion = rec.Version
+				st.PersistedVersion = rec.PersistedVersion
+				st.ConfigDigest = rec.ConfigDigest
+				st.ActivatedAt = rec.ActivatedAt
+			}
+			switch {
+			case res.PropagateErrors[gn.ID] != "":
+				st.Status = "failed"
+				st.Error = res.PropagateErrors[gn.ID]
+				res.FailedNodes++
+			case st.ActiveVersion == cfg.Version && st.PersistedVersion == cfg.Version &&
+				st.ConfigDigest == res.ConfigDigest && st.ActivatedAt != nil:
+				st.Status = "applied"
+				res.AppliedNodes++
+			case !gn.Online || (gn.Endpoint == "" && localAgents[gn.ID] == nil):
+				st.Status = "offline"
+				st.Error = "节点已暂停或未配置访问地址，等待恢复后确认"
+			default:
+				st.Status = "pending"
+				st.Error = "尚未收到与本次发布匹配的生效回执"
+			}
+			res.Nodes = append(res.Nodes, st)
+		}
+		if len(res.PropagateErrors) == 0 {
+			res.PropagateErrors = nil
+		}
+		m.recordPublishReport(ctx, res)
+		return res, rawErrs
+	}
+	if cfg.Topology == nil {
+		return res, nil
 	}
 	res.ConfigVersion = cfg.Version
 
@@ -1664,8 +2111,8 @@ func (m *Manager) propagateAndBuildPublishResult(ctx context.Context, root *serv
 	if len(res.PropagateErrors) == 0 {
 		res.PropagateErrors = nil
 	}
-	m.recordPublishReport(res)
-	return res
+	m.recordPublishReport(ctx, res)
+	return res, rawErrs
 }
 
 // PropagateConfigWithReport pushes the current cluster configuration down to all reachable descendants
@@ -1708,8 +2155,14 @@ func (m *Manager) UpsertRuleWithReport(ctx context.Context, rule *rules.SyncRule
 
 // UpsertRuleAtVersion applies a draft only if the authoritative configuration still has the previewed version.
 func (m *Manager) UpsertRuleAtVersion(ctx context.Context, rule *rules.SyncRule, expectedVersion int64) (*rules.SyncRule, *model.ConfigPublishResult, error) {
+	m.publishOpMu.Lock()
+	defer m.publishOpMu.Unlock()
 	m.mu.Lock()
 	m.syncCfgFromRootWriteLocked()
+	if m.cfg == nil || m.cfg.IsGraphMode() || m.cfg.Topology == nil {
+		m.mu.Unlock()
+		return nil, nil, fmt.Errorf("legacy global rule upsert is not supported in graph mode; configure edge rules or templates in GraphSync Studio")
+	}
 	nextCfg := m.cloneConfigLocked()
 	if expectedVersion > 0 && nextCfg.Version != expectedVersion {
 		m.mu.Unlock()
@@ -1719,7 +2172,12 @@ func (m *Manager) UpsertRuleAtVersion(ctx context.Context, rule *rules.SyncRule,
 		m.mu.Unlock()
 		return nil, nil, err
 	}
-	nextCfg.Rules, _ = stageRuleDraft(nextCfg.Rules, rule)
+	stagedRules, _, err := stageRuleDraft(nextCfg.Rules, rule)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, nil, err
+	}
+	nextCfg.Rules = stagedRules
 	nextCfg.Version++
 
 	root := m.agents[m.rootID]
@@ -1752,8 +2210,14 @@ func (m *Manager) DeleteRule(ctx context.Context, ruleID string) error {
 
 // DeleteRuleWithReport removes a SyncRule by ID and returns the per-node config rollout report.
 func (m *Manager) DeleteRuleWithReport(ctx context.Context, ruleID string) (*model.ConfigPublishResult, error) {
+	m.publishOpMu.Lock()
+	defer m.publishOpMu.Unlock()
 	m.mu.Lock()
 	m.syncCfgFromRootWriteLocked()
+	if m.cfg == nil || m.cfg.IsGraphMode() || m.cfg.Topology == nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("legacy global rule delete is not supported in graph mode; edit edge rules or templates in GraphSync Studio")
+	}
 
 	nextCfg := m.cloneConfigLocked()
 	next := make([]*rules.SyncRule, 0, len(nextCfg.Rules))
@@ -1797,6 +2261,7 @@ func (m *Manager) DeleteRuleWithReport(ctx context.Context, ruleID string) (*mod
 // ClusterOverview aggregates real-time status, links, and KPIs across all nodes
 // from the observing console node's network perspective.
 type ClusterOverview struct {
+	Mode                  string                   `json:"mode,omitempty"`
 	ConfigVersion         int64                    `json:"config_version"`
 	ObserverNodeID        string                   `json:"observer_node_id,omitempty"`
 	ObserverNodeName      string                   `json:"observer_node_name,omitempty"`
@@ -1831,6 +2296,40 @@ type TopologyLink struct {
 func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 	m.mu.RLock()
 	effCfg := m.effectiveCfgLocked()
+	if effCfg != nil && effCfg.IsGraphMode() && effCfg.Graph != nil {
+		m.mu.RUnlock()
+		gov := m.GraphOverview(ctx)
+		ov := ClusterOverview{
+			Mode:             "graph",
+			ConfigVersion:    gov.ConfigVersion,
+			Nodes:            gov.Nodes,
+			TotalOutbox:      gov.TotalOutbox,
+			TotalApplied:     gov.TotalApplied,
+			PendingConflicts: gov.PendingConflicts,
+			PendingDLQ:       gov.PendingDLQ,
+			OpenHistoryGaps:  gov.OpenHistoryGaps,
+			OnlineNodes:      gov.OnlineNodes,
+			TotalNodes:       gov.TotalNodes,
+			ObservableNodes:  gov.TotalNodes,
+			PausedNodes:      gov.PausedNodes,
+			UnreachableNodes: gov.UnreachableNodes,
+		}
+		for _, ev := range gov.Edges {
+			if ev.Edge == nil {
+				continue
+			}
+			ov.Links = append(ov.Links, TopologyLink{
+				FromID:        ev.Edge.SourceNodeID,
+				ToID:          ev.Edge.TargetNodeID,
+				TransportMode: string(ev.Edge.TransportMode),
+				DialDirection: string(ev.Edge.DialDirection),
+				Active:        ev.Status == "active",
+				Status:        ev.Status,
+				PolicyNote:    ev.Edge.Name,
+			})
+		}
+		return ov
+	}
 	topo := effCfg.Topology.Clone()
 	ver := effCfg.Version
 	agents := make(map[string]*server.NodeAgent, len(m.agents))
@@ -1839,19 +2338,69 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 	}
 	m.mu.RUnlock()
 
-	// Brief 1.5s cache for multi-node deployments so concurrent /metrics scrapes and UI polls
-	// never trigger redundant cluster-wide remote health probe storms.
-	if m.dataDir == "" && len(topo.Nodes) > len(agents) {
+	// Brief 1.5s cache + singleflight coalescing for multi-node deployments so concurrent /metrics scrapes
+	// and UI polls never trigger redundant cluster-wide remote health probe storms or poison cache on caller cancel!
+	useCache := m.dataDir == "" && len(topo.Nodes) > len(agents)
+	if useCache {
 		m.ovCacheMu.Lock()
 		if m.ovCache != nil && m.ovCache.ConfigVersion == ver && time.Since(m.ovCacheAt) < 1500*time.Millisecond {
-			cached := *m.ovCache
+			cached := cloneClusterOverview(*m.ovCache)
 			m.ovCacheMu.Unlock()
 			return cached
 		}
 		m.ovCacheMu.Unlock()
+
+		sfKey := fmt.Sprintf("tree-ov:%d", ver)
+		ch := m.ovSF.DoChan(sfKey, func() (any, error) {
+			m.ovCacheMu.Lock()
+			if m.ovCache != nil && m.ovCache.ConfigVersion == ver && time.Since(m.ovCacheAt) < 1500*time.Millisecond {
+				cached := cloneClusterOverview(*m.ovCache)
+				m.ovCacheMu.Unlock()
+				return cached, nil
+			}
+			m.ovCacheMu.Unlock()
+
+			baseCtx := m.ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			probeCtx, cancel := context.WithTimeout(baseCtx, 4*time.Second)
+			defer cancel()
+			ov := m.buildTreeOverview(probeCtx, topo, ver, agents)
+			if probeCtx.Err() == nil {
+				m.ovCacheMu.Lock()
+				cp := cloneClusterOverview(ov)
+				m.ovCache = &cp
+				m.ovCacheAt = time.Now()
+				m.ovCacheMu.Unlock()
+			}
+			return ov, nil
+		})
+		select {
+		case res := <-ch:
+			return cloneClusterOverview(res.Val.(ClusterOverview))
+		case <-ctx.Done():
+			return ClusterOverview{Mode: "tree", ConfigVersion: ver, TotalNodes: len(topo.Nodes)}
+		}
 	}
+	return m.buildTreeOverview(ctx, topo, ver, agents)
+}
+
+func cloneClusterOverview(ov ClusterOverview) ClusterOverview {
+	cp := ov
+	if len(ov.Nodes) > 0 {
+		cp.Nodes = append([]model.NodeRuntimeStats(nil), ov.Nodes...)
+	}
+	if len(ov.Links) > 0 {
+		cp.Links = append([]TopologyLink(nil), ov.Links...)
+	}
+	return cp
+}
+
+func (m *Manager) buildTreeOverview(ctx context.Context, topo *topology.Topology, ver int64, agents map[string]*server.NodeAgent) ClusterOverview {
 
 	ov := ClusterOverview{
+		Mode:          "tree",
 		ConfigVersion: ver,
 		TotalNodes:    len(topo.Nodes),
 	}
@@ -1882,19 +2431,39 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 		}
 		toProbe = append(toProbe, n)
 	}
+	inToProbe := make(map[string]bool, len(toProbe))
+	for _, target := range toProbe {
+		inToProbe[target.ID] = true
+	}
 	if len(toProbe) > 0 {
 		probed := make([]model.NodeRuntimeStats, len(toProbe))
+		probedDone := make([]bool, len(toProbe))
 		var wg sync.WaitGroup
+		sem := make(chan struct{}, 16)
+	treeProbeLoop:
 		for i, target := range toProbe {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break treeProbeLoop
+			}
+			if ctx.Err() != nil {
+				<-sem
+				break treeProbeLoop
+			}
 			wg.Add(1)
 			go func(idx int, t *topology.Node) {
 				defer wg.Done()
+				defer func() { <-sem }()
 				probed[idx] = m.probeRemoteStats(ctx, root, topo, t, rootNode)
+				probedDone[idx] = true
 			}(i, target)
 		}
 		wg.Wait()
 		for i, target := range toProbe {
-			remoteStats[target.ID] = probed[i]
+			if probedDone[i] {
+				remoteStats[target.ID] = probed[i]
+			}
 		}
 	}
 
@@ -1905,7 +2474,9 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 	reportedDown := make(map[[2]string]bool)
 	for _, n := range topo.AllSorted() {
 		var st model.NodeRuntimeStats
+		wasProbed := false
 		if a, ok := agents[n.ID]; ok {
+			wasProbed = true
 			st = a.Engine.RuntimeStats(ctx)
 			st.ConfiguredOnline = n.Online
 			st.LeaderActive = a.IsLeader()
@@ -1927,8 +2498,34 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 				st.ProbeError = "本地节点实例未运行"
 			}
 		} else if rs, ok := remoteStats[n.ID]; ok {
+			wasProbed = true
 			st = rs
+		} else if inToProbe[n.ID] {
+			// Probe budget/context expired before this remote node could be polled:
+			// NEVER fabricate "online" or poison probeCache!
+			errMsg := "probe timed out before reaching node"
+			if ctx.Err() != nil {
+				errMsg = ctx.Err().Error()
+			}
+			st = model.NodeRuntimeStats{
+				NodeID:           n.ID,
+				Name:             n.Name,
+				Role:             n.Role,
+				Level:            n.Level,
+				ParentID:         n.ParentID,
+				Path:             n.Path,
+				Endpoint:         n.Endpoint,
+				Driver:           n.DB.Driver,
+				CaptureMode:      string(n.DB.CaptureMode),
+				TransportMode:    string(n.TransportMode),
+				Online:           false,
+				ConfiguredOnline: n.Online,
+				Reachable:        false,
+				Status:           model.NodeStatusUnreachable,
+				ProbeError:       errMsg,
+			}
 		} else {
+			wasProbed = true
 			status := model.NodeStatusPaused
 			if n.Online {
 				status = model.NodeStatusOnline
@@ -1950,14 +2547,16 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 				Status:           status,
 			}
 		}
-		m.setProbeSnapshot(n.ID, nodeProbeSnapshot{
-			ConfiguredOnline: st.ConfiguredOnline,
-			Reachable:        st.Reachable,
-			Online:           st.Online,
-			Status:           st.Status,
-			ProbeError:       st.ProbeError,
-			ProbedAt:         now,
-		})
+		if wasProbed && ctx.Err() == nil {
+			m.setProbeSnapshot(n.ID, nodeProbeSnapshot{
+				ConfiguredOnline: st.ConfiguredOnline,
+				Reachable:        st.Reachable,
+				Online:           st.Online,
+				Status:           st.Status,
+				ProbeError:       st.ProbeError,
+				ProbedAt:         now,
+			})
+		}
 		if ln, ok := liveTopo.Nodes[n.ID]; ok {
 			ln.Online = st.Online
 		}
@@ -2087,13 +2686,6 @@ func (m *Manager) Overview(ctx context.Context) ClusterOverview {
 		}
 	}
 
-	if m.dataDir == "" && len(topo.Nodes) > len(agents) {
-		m.ovCacheMu.Lock()
-		cp := ov
-		m.ovCache = &cp
-		m.ovCacheAt = time.Now()
-		m.ovCacheMu.Unlock()
-	}
 	return ov
 }
 
@@ -2219,6 +2811,11 @@ func normalizeClusterPage(page, pageSize, defaultSize, maxSize int) (int, int) {
 	} else if pageSize > maxSize {
 		pageSize = maxSize
 	}
+	// Overflow-safe upper bound on page so (page - 1) * pageSize can NEVER wrap signed int negative and panic!
+	maxPage := storage.MaxAuditOffset/pageSize + 1
+	if page > maxPage {
+		page = maxPage
+	}
 	return page, pageSize
 }
 
@@ -2294,13 +2891,39 @@ func (m *Manager) snapshotQueryTargets(nodeID string) (
 ) {
 	m.mu.RLock()
 	effCfg := m.effectiveCfgLocked()
-	topo := effCfg.Topology.Clone()
 	agents := make(map[string]*server.NodeAgent, len(m.agents))
 	for k, v := range m.agents {
 		agents[k] = v
 	}
 	root := m.agents[m.rootID]
 	rootID := m.rootID
+	if effCfg != nil && effCfg.IsGraphMode() && effCfg.Graph != nil {
+		gNodes := effCfg.Graph.AllNodesSorted()
+		m.mu.RUnlock()
+		legacyNodes := make([]*topology.Node, 0, len(gNodes))
+		var rootNode *topology.Node
+		for _, gn := range gNodes {
+			ln := gn.ToLegacyNode()
+			legacyNodes = append(legacyNodes, ln)
+			if root != nil && gn.ID == root.Engine.NodeID() {
+				rootNode = ln
+			}
+		}
+		filterNode := strings.TrimSpace(nodeID)
+		scope := "all"
+		if filterNode != "" && !strings.EqualFold(filterNode, "ALL") {
+			scope = "single"
+		}
+		var requested []*topology.Node
+		for _, n := range legacyNodes {
+			if scope == "single" && n.ID != filterNode {
+				continue
+			}
+			requested = append(requested, n)
+		}
+		return nil, agents, root, rootNode, requested, scope, rootID
+	}
+	topo := effCfg.Topology.Clone()
 	m.mu.RUnlock()
 
 	var rootNode *topology.Node
@@ -2346,6 +2969,18 @@ func (m *Manager) QueryConflictsPaged(ctx context.Context, nodeID, status, searc
 	}
 
 	directSingle := scope == "single" && len(requested) == 1
+	if !directSingle && offset >= storage.MaxAuditQueryWindow {
+		statuses := make([]NodeQueryStatus, 0, len(requested))
+		for _, n := range requested {
+			statuses = append(statuses, NodeQueryStatus{NodeID: n.ID, NodeName: n.Name, Status: NodeQueryOK})
+		}
+		return ClusterConflictPage{
+			Conflicts: []ClusterConflictItem{},
+			Page:      page,
+			PageSize:  pageSize,
+			Coverage:  finalizeQueryCoverage(scope, statuses),
+		}
+	}
 
 	nodeLimit := pageSize
 	nodeOffset := offset
@@ -2408,8 +3043,14 @@ func (m *Manager) QueryConflictsPaged(ctx context.Context, nodeID, status, searc
 			statuses[i].Error = "node endpoint or root proxy unavailable"
 			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			statuses[i].Status = classifyNodeQueryError(ctx.Err())
+			statuses[i].Error = ctx.Err().Error()
+			continue
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -2504,6 +3145,18 @@ func (m *Manager) QueryDLQPaged(ctx context.Context, nodeID, status, search stri
 	}
 
 	directSingle := scope == "single" && len(requested) == 1
+	if !directSingle && offset >= storage.MaxAuditQueryWindow {
+		statuses := make([]NodeQueryStatus, 0, len(requested))
+		for _, n := range requested {
+			statuses = append(statuses, NodeQueryStatus{NodeID: n.ID, NodeName: n.Name, Status: NodeQueryOK})
+		}
+		return ClusterDLQPage{
+			Items:    []ClusterDLQItem{},
+			Page:     page,
+			PageSize: pageSize,
+			Coverage: finalizeQueryCoverage(scope, statuses),
+		}
+	}
 
 	nodeLimit := pageSize
 	nodeOffset := offset
@@ -2567,8 +3220,14 @@ func (m *Manager) QueryDLQPaged(ctx context.Context, nodeID, status, search stri
 			statuses[i].Error = "node endpoint or root proxy unavailable"
 			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			statuses[i].Status = classifyNodeQueryError(ctx.Err())
+			statuses[i].Error = ctx.Err().Error()
+			continue
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -2653,12 +3312,11 @@ func (m *Manager) GetDLQDetail(ctx context.Context, nodeID, dlqID string) (*Clus
 	if root == nil || cfg == nil {
 		return nil, fmt.Errorf("root agent unavailable")
 	}
-	tgt, ok := cfg.Topology.Get(nodeID)
+	topo, tgt, localNode, ok := lookupLegacyNodePair(cfg, root.Engine.NodeID(), nodeID)
 	if !ok {
 		return nil, fmt.Errorf("node %q not found", nodeID)
 	}
-	localNode, _ := cfg.Topology.Get(root.Engine.NodeID())
-	rec, err := root.Client.FetchDLQDetail(ctx, cfg.Topology, tgt, localNode, dlqID)
+	rec, err := root.Client.FetchDLQDetail(ctx, topo, tgt, localNode, dlqID)
 	if err != nil {
 		return nil, err
 	}
@@ -2695,6 +3353,18 @@ func (m *Manager) QueryEventsPaged(ctx context.Context, nodeID, op, search strin
 	}
 
 	directSingle := scope == "single" && len(requested) == 1
+	if !directSingle && offset >= storage.MaxAuditQueryWindow {
+		statuses := make([]NodeQueryStatus, 0, len(requested))
+		for _, n := range requested {
+			statuses = append(statuses, NodeQueryStatus{NodeID: n.ID, NodeName: n.Name, Status: NodeQueryOK})
+		}
+		return ClusterEventPage{
+			Events:   []ClusterEventItem{},
+			Page:     page,
+			PageSize: pageSize,
+			Coverage: finalizeQueryCoverage(scope, statuses),
+		}
+	}
 
 	nodeLimit := pageSize
 	nodeOffset := offset
@@ -2757,8 +3427,14 @@ func (m *Manager) QueryEventsPaged(ctx context.Context, nodeID, op, search strin
 			statuses[i].Error = "node endpoint or root proxy unavailable"
 			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			statuses[i].Status = classifyNodeQueryError(ctx.Err())
+			statuses[i].Error = ctx.Err().Error()
+			continue
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -2846,12 +3522,11 @@ func (m *Manager) GetEventDetail(ctx context.Context, nodeID, eventID string) (*
 	if root == nil || cfg == nil {
 		return nil, fmt.Errorf("root agent unavailable")
 	}
-	tgt, ok := cfg.Topology.Get(nodeID)
+	topo, tgt, localNode, ok := lookupLegacyNodePair(cfg, root.Engine.NodeID(), nodeID)
 	if !ok {
 		return nil, fmt.Errorf("node %q not found", nodeID)
 	}
-	localNode, _ := cfg.Topology.Get(root.Engine.NodeID())
-	evt, err := root.Client.FetchEventDetail(ctx, cfg.Topology, tgt, localNode, eventID)
+	evt, err := root.Client.FetchEventDetail(ctx, topo, tgt, localNode, eventID)
 	if err != nil {
 		return nil, err
 	}
@@ -2881,12 +3556,11 @@ func (m *Manager) ResolveConflict(ctx context.Context, nodeID, conflictID, choic
 	if root == nil || cfg == nil {
 		return nil, fmt.Errorf("root agent unavailable")
 	}
-	tgt, ok := cfg.Topology.Get(nodeID)
+	topo, tgt, me, ok := lookupLegacyNodePair(cfg, root.Engine.NodeID(), nodeID)
 	if !ok {
 		return nil, fmt.Errorf("node %q not found", nodeID)
 	}
-	me, _ := cfg.Topology.Get(root.Engine.NodeID())
-	return root.Client.ResolveRemoteConflict(ctx, cfg.Topology, tgt, me, conflictID, choice, customData)
+	return root.Client.ResolveRemoteConflict(ctx, topo, tgt, me, conflictID, choice, customData)
 }
 
 // RetryDLQ retries a quarantined DLQ event on either a local or remote node.
@@ -2896,12 +3570,14 @@ func (m *Manager) RetryDLQ(ctx context.Context, nodeID, dlqID string) error {
 	}
 	root := m.RootAgent()
 	cfg := m.Config()
-	tgt, ok := cfg.Topology.Get(nodeID)
+	if root == nil || cfg == nil {
+		return fmt.Errorf("root agent unavailable")
+	}
+	topo, tgt, me, ok := lookupLegacyNodePair(cfg, root.Engine.NodeID(), nodeID)
 	if !ok {
 		return fmt.Errorf("node %q not found", nodeID)
 	}
-	me, _ := cfg.Topology.Get(root.Engine.NodeID())
-	return root.Client.RetryRemoteDLQ(ctx, cfg.Topology, tgt, me, dlqID)
+	return root.Client.RetryRemoteDLQ(ctx, topo, tgt, me, dlqID)
 }
 
 // DismissDLQ dismisses a DLQ event on either a local or remote node.
@@ -2911,18 +3587,23 @@ func (m *Manager) DismissDLQ(ctx context.Context, nodeID, dlqID string) error {
 	}
 	root := m.RootAgent()
 	cfg := m.Config()
-	tgt, ok := cfg.Topology.Get(nodeID)
+	if root == nil || cfg == nil {
+		return fmt.Errorf("root agent unavailable")
+	}
+	topo, tgt, me, ok := lookupLegacyNodePair(cfg, root.Engine.NodeID(), nodeID)
 	if !ok {
 		return fmt.Errorf("node %q not found", nodeID)
 	}
-	me, _ := cfg.Topology.Get(root.Engine.NodeID())
-	return root.Client.DismissRemoteDLQ(ctx, cfg.Topology, tgt, me, dlqID)
+	return root.Client.DismissRemoteDLQ(ctx, topo, tgt, me, dlqID)
 }
 
 // BootstrapSnapshot runs scoped snapshot bootstrap using firewall-compliant top-down push whenever
 // sourceNodeID is locally managed (e.g., Group HQ pushing down to Branch/Station/L3 Sub-Station).
 func (m *Manager) BootstrapSnapshot(ctx context.Context, tableName, sourceNodeID, targetNodeID string) (int, error) {
 	cfg := m.Config()
+	if cfg == nil || cfg.IsGraphMode() || cfg.Topology == nil {
+		return 0, fmt.Errorf("tree snapshot bootstrap is not supported in graph mode; use POST /api/v1/graph/edges/{edgeId}/bootstrap")
+	}
 	tgtNode, ok := cfg.Topology.Get(targetNodeID)
 	if !ok {
 		return 0, fmt.Errorf("target node %q not found", targetNodeID)
@@ -2938,6 +3619,9 @@ func (m *Manager) BootstrapSnapshot(ctx context.Context, tableName, sourceNodeID
 		return tgtAgent.BootstrapTableSnapshot(ctx, tableName, srcNode)
 	}
 	root := m.RootAgent()
+	if root == nil || root.Engine == nil {
+		return 0, fmt.Errorf("cluster manager has no active root agent")
+	}
 	me, _ := cfg.Topology.Get(root.Engine.NodeID())
 	return root.Client.TriggerRemoteSnapshot(ctx, cfg.Topology, tgtNode, me, tableName, sourceNodeID)
 }
@@ -3000,11 +3684,15 @@ func (m *Manager) ListHistoryGaps(ctx context.Context, nodeID string) []model.Hi
 			}
 			continue
 		}
-		if root == nil || rootNode == nil || n.Endpoint == "" || !n.Online || root.CircuitBreaker().IsOffline(n.ID) {
+		if root == nil || rootNode == nil || n.Endpoint == "" || !n.Online || (topo != nil && root.CircuitBreaker().IsOffline(n.ID)) {
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
 			continue
 		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -3055,7 +3743,11 @@ func (m *Manager) ResolveHistoryGapWithNote(ctx context.Context, nodeID, gapID, 
 		return fmt.Errorf("node_id and gap_id are required")
 	}
 	if a, ok := m.GetAgent(nodeID); ok {
-		resolved, err := a.Engine.ResolveHistoryGapWithNote(ctx, gapID, note, historyComplete, expectedRevision...)
+		writeCtx, isLeader := a.LeaderWriteContext(ctx)
+		if !isLeader {
+			return storage.ErrLeaseFenced
+		}
+		resolved, err := a.Engine.ResolveHistoryGapWithNote(writeCtx, gapID, note, historyComplete, expectedRevision...)
 		if err != nil {
 			return err
 		}
@@ -3067,15 +3759,14 @@ func (m *Manager) ResolveHistoryGapWithNote(ctx context.Context, nodeID, gapID, 
 	}
 	root := m.RootAgent()
 	cfg := m.Config()
-	if root == nil || cfg == nil || cfg.Topology == nil {
+	if root == nil || cfg == nil {
 		return fmt.Errorf("root agent unavailable")
 	}
-	tgt, ok := cfg.Topology.Get(nodeID)
+	topo, tgt, me, ok := lookupLegacyNodePair(cfg, root.Engine.NodeID(), nodeID)
 	if !ok {
 		return fmt.Errorf("node %q not found", nodeID)
 	}
-	me, _ := cfg.Topology.Get(root.Engine.NodeID())
-	if err := root.Client.ResolveHistoryGapWithNote(ctx, cfg.Topology, tgt, me, gapID, note, historyComplete, expectedRevision...); err != nil {
+	if err := root.Client.ResolveHistoryGapWithNote(ctx, topo, tgt, me, gapID, note, historyComplete, expectedRevision...); err != nil {
 		return err
 	}
 	m.invalidateOverviewCache()
@@ -3113,7 +3804,13 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 	defer m.gapRebuildMu.Unlock()
 	root := m.RootAgent()
 	cfg := m.Config()
-	if root == nil || root.Engine == nil || cfg == nil || cfg.Topology == nil {
+	if root == nil || root.Engine == nil || cfg == nil {
+		return nil, fmt.Errorf("root agent or cluster config unavailable")
+	}
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		return m.rebuildGraphHistoryGapLocked(ctx, root, cfg, nodeID, gapID, opts)
+	}
+	if cfg.Topology == nil {
 		return nil, fmt.Errorf("root agent or cluster config unavailable")
 	}
 	nodeID = strings.TrimSpace(nodeID)
@@ -3256,11 +3953,74 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 		completedSet[t] = true
 	}
 
+	writeCtx, isLeader := root.LeaderWriteContext(ctx)
+	if !isLeader {
+		return nil, storage.ErrLeaseFenced
+	}
 	job.Status = model.GapJobRunning
 	job.Error = ""
 	job.CurrentStateVerified = false
-	if err := storage.SaveGapRecoveryJob(ctx, storeDB, job); err != nil {
+	if err := storage.SaveGapRecoveryJob(writeCtx, storeDB, job); err != nil {
 		return &job, err
+	}
+
+	// When repairing multiple tables with SOURCE_WINS in an unbounded pass, execute FK-safe 2-phase
+	// ordering (Phase 1 Parent->Child upserts, Phase 2 Child->Parent deletes) if any inter-table FK
+	// exists among pending tables, preventing MySQL 1451 / PG 23503 parent-before-child delete failures!
+	if job.RepairMode == model.RepairModeSourceWins && len(job.Tables) > 1 && opts.MaxTablesPerRun == 0 && opts.MaxPagesPerRun == 0 {
+		var pending []string
+		pendingSet := make(map[string]bool)
+		for _, tbl := range job.Tables {
+			if !completedSet[tbl] {
+				pending = append(pending, tbl)
+				pendingSet[tbl] = true
+			}
+		}
+		hasInterFK := false
+		if len(pending) > 1 {
+			if intro, ok := root.Engine.DB().(storage.SchemaIntrospectAdapter); ok {
+				if deps, dErr := intro.GetForeignKeyDeps(ctx); dErr == nil {
+					for _, tbl := range pending {
+						for _, ref := range deps[tbl] {
+							if ref != tbl && pendingSet[ref] {
+								hasInterFK = true
+								break
+							}
+						}
+						if hasInterFK {
+							break
+						}
+					}
+					if hasInterFK {
+						pending, _ = storage.SortTablesByFKDeps(pending, deps)
+					}
+				}
+			}
+		}
+		if hasInterFK {
+			for _, phase := range []string{"upserts", "deletes"} {
+				for i := range pending {
+					tbl := pending[i]
+					if phase == "deletes" {
+						tbl = pending[len(pending)-1-i]
+					}
+					phaseID := fmt.Sprintf("gap-%s-%s-%s-%d", job.JobID, phase, tbl, job.Checkpoints[tbl])
+					_, bd, rErr := root.RepairRecoveryTablePhase(ctx, tbl, srcNode, tgtNode, job.RepairMode, phaseID, 0, phase)
+					if rErr != nil {
+						job.Status = model.GapJobPaused
+						job.CurrentTable = tbl
+						job.Error = fmt.Sprintf("table %s (%s): %v", tbl, phase, rErr)
+						saveCtx, cancel := context.WithTimeout(context.WithoutCancel(writeCtx), 3*time.Second)
+						_ = storage.SaveGapRecoveryJob(saveCtx, storeDB, job)
+						cancel()
+						return &job, rErr
+					}
+					job.RowsRepaired += bd.AppliedCount
+					job.RowsConcurrentSkipped += bd.ConcurrentSkippedCount
+					job.RowsTombstoneProtected += bd.TombstoneProtectedCount
+				}
+			}
+		}
 	}
 
 	processedThisRun := 0
@@ -3273,7 +4033,7 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 			job.Status = model.GapJobPaused
 			job.CurrentTable = tbl
 			job.Error = ctx.Err().Error()
-			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(writeCtx), 3*time.Second)
 			defer cancel()
 			if err := storage.SaveGapRecoveryJob(saveCtx, storeDB, job); err != nil {
 				return &job, err
@@ -3283,14 +4043,14 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 		if opts.MaxTablesPerRun > 0 && processedThisRun >= opts.MaxTablesPerRun || opts.MaxPagesPerRun > 0 && pagesRemaining <= 0 {
 			job.Status = model.GapJobPaused
 			job.CurrentTable = tbl
-			if err := storage.SaveGapRecoveryJob(ctx, storeDB, job); err != nil {
+			if err := storage.SaveGapRecoveryJob(writeCtx, storeDB, job); err != nil {
 				return &job, err
 			}
 			return &job, nil
 		}
 
 		job.CurrentTable = tbl
-		if err := storage.SaveGapRecoveryJob(ctx, storeDB, job); err != nil {
+		if err := storage.SaveGapRecoveryJob(writeCtx, storeDB, job); err != nil {
 			return &job, err
 		}
 
@@ -3299,7 +4059,7 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 		if rErr != nil {
 			job.Status = model.GapJobPaused
 			job.Error = fmt.Sprintf("table %s: %v", tbl, rErr)
-			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(writeCtx), 3*time.Second)
 			defer cancel()
 			if err := storage.SaveGapRecoveryJob(saveCtx, storeDB, job); err != nil {
 				return &job, err
@@ -3310,7 +4070,7 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 		job.TableAppliedRows, job.TablePendingRows = bd.AppliedCount, bd.PendingCount
 		if bd.PendingCount > 0 {
 			job.Status = model.GapJobPaused
-			if err := storage.SaveGapRecoveryJob(ctx, storeDB, job); err != nil {
+			if err := storage.SaveGapRecoveryJob(writeCtx, storeDB, job); err != nil {
 				return &job, err
 			}
 			return &job, nil
@@ -3345,7 +4105,7 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 			} else {
 				job.Error = fmt.Sprintf("table %s 复核仍有差异，请续跑重试", tbl)
 			}
-			if err := storage.SaveGapRecoveryJob(ctx, storeDB, job); err != nil {
+			if err := storage.SaveGapRecoveryJob(writeCtx, storeDB, job); err != nil {
 				return &job, err
 			}
 			return &job, nil
@@ -3354,7 +4114,7 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 		completedSet[tbl] = true
 		job.CompletedTables = append(job.CompletedTables, tbl)
 		job.CurrentTable = ""
-		if err := storage.SaveGapRecoveryJob(ctx, storeDB, job); err != nil {
+		if err := storage.SaveGapRecoveryJob(writeCtx, storeDB, job); err != nil {
 			return &job, err
 		}
 	}
@@ -3365,7 +4125,7 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 	if err := m.verifyGapRecovery(ctx, root, srcNode, tgtNode, targetGap, &job); err != nil {
 		job.Status = model.GapJobPaused
 		job.Error = err.Error()
-		if saveErr := storage.SaveGapRecoveryJob(ctx, storeDB, job); saveErr != nil {
+		if saveErr := storage.SaveGapRecoveryJob(writeCtx, storeDB, job); saveErr != nil {
 			return &job, errors.Join(err, saveErr)
 		}
 		return &job, nil
@@ -3375,7 +4135,7 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 	if err := m.ResolveHistoryGapWithNote(ctx, nodeID, gapID, note, &histComplete, &targetGap.Revision); err != nil {
 		job.Status, job.CurrentStateVerified, job.CompletedAt = model.GapJobPaused, false, nil
 		job.Error = err.Error()
-		if saveErr := storage.SaveGapRecoveryJob(ctx, storeDB, job); saveErr != nil {
+		if saveErr := storage.SaveGapRecoveryJob(writeCtx, storeDB, job); saveErr != nil {
 			return &job, errors.Join(err, saveErr)
 		}
 		return &job, err
@@ -3383,7 +4143,7 @@ func (m *Manager) RebuildHistoryGap(ctx context.Context, nodeID, gapID string, o
 	now := time.Now()
 	job.Status, job.CurrentTable, job.Error = model.GapJobVerified, "", ""
 	job.CurrentStateVerified, job.HistoryComplete, job.CompletedAt = true, false, &now
-	if err := storage.SaveGapRecoveryJob(ctx, storeDB, job); err != nil {
+	if err := storage.SaveGapRecoveryJob(writeCtx, storeDB, job); err != nil {
 		return &job, err
 	}
 	return &job, nil

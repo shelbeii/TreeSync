@@ -5,8 +5,10 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,19 +73,28 @@ type TunnelHub struct {
 
 	upgrader websocket.Upgrader
 
-	mu      sync.RWMutex
-	conns   map[string]*tunnelConn // peerNodeID -> active duplex WS connection
-	closing atomic.Bool
-	wg      sync.WaitGroup
+	mu       sync.RWMutex
+	conns    map[string]*tunnelConn // peerNodeID -> active duplex WS connection
+	dialing  map[string]*dialHandle // in-flight outbound dial deduplication & cancellation
+	hubEpoch uint64                 // incremented on Close/Shutdown to invalidate racing in-flight dials
+	closing  atomic.Bool
+	wg       sync.WaitGroup
 
 	acksReceived  atomic.Int64
 	framesSent    atomic.Int64
 	droppedEvents atomic.Int64
 }
 
+type dialHandle struct {
+	cancel   context.CancelFunc
+	canceled bool
+}
+
 type tunnelConn struct {
-	peerID    string
-	connGen   uint64
+	peerID       string // Connection key: peerNodeID in Tree mode, "edge:<edgeID>" in Graph mode
+	remoteNodeID string // Actual remote node ID
+	edgeID       string // Optional graph SyncEdge ID
+	connGen      uint64
 	ws        *websocket.Conn
 	wmu       sync.Mutex
 	closeOnce sync.Once
@@ -91,12 +102,14 @@ type tunnelConn struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	applyCh   chan []model.SyncEvent
+	pongCh    chan struct{}
 
 	batchMu         sync.Mutex
 	pending         []model.SyncEvent
 	notify          chan struct{}
 	pausedUntilSync atomic.Bool  // Set after queue saturation drop so later events never jump ahead of dropped FK/DDL predecessors
 	pausedAtSeq     atomic.Int64 // Max dropped SeqID; ResumePushIfCaughtUp only unpauses once syncedSeq >= pausedAtSeq
+	readLimit       atomic.Int64 // Pending SetReadLimit value applied exclusively inside readLoop (zero data race)
 }
 
 func (tc *tunnelConn) close() {
@@ -105,7 +118,9 @@ func (tc *tunnelConn) close() {
 			tc.cancel()
 		}
 		close(tc.closed)
-		_ = tc.ws.Close()
+		if tc.ws != nil {
+			_ = tc.ws.Close()
+		}
 	})
 }
 
@@ -114,7 +129,9 @@ func (tc *tunnelConn) close() {
 func (tc *tunnelConn) closeGraceful() {
 	tc.closeOnce.Do(func() {
 		close(tc.closed)
-		_ = tc.ws.Close()
+		if tc.ws != nil {
+			_ = tc.ws.Close()
+		}
 	})
 }
 
@@ -133,7 +150,27 @@ func NewTunnelHub(localNodeID, secret string, applyFn TunnelApplyFunc) *TunnelHu
 			CheckOrigin:       func(r *http.Request) bool { return true },
 			EnableCompression: true,
 		},
-		conns: make(map[string]*tunnelConn),
+		conns:   make(map[string]*tunnelConn),
+		dialing: make(map[string]*dialHandle),
+	}
+}
+
+// SetMaxMsgBytes aligns the WebSocket maximum frame read limit with the configured HTTP max body size.
+// Stores the new limit atomically on each connection so readLoop applies ws.SetReadLimit on its own goroutine
+// without racing concurrent ReadMessage() calls!
+func (h *TunnelHub) SetMaxMsgBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	h.mu.Lock()
+	h.maxMsgBytes = n
+	conns := make([]*tunnelConn, 0, len(h.conns))
+	for _, tc := range h.conns {
+		conns = append(conns, tc)
+	}
+	h.mu.Unlock()
+	for _, tc := range conns {
+		tc.readLimit.Store(n)
 	}
 }
 
@@ -253,11 +290,105 @@ func (h *TunnelHub) AcksReceived() int64 {
 	return h.acksReceived.Load()
 }
 
-// HandleAccept is the HTTP handler for GET /api/v1/sync/tunnel on a child node.
-// The parent dials this endpoint; once upgraded, the child can push real-time upstream events
-// back to the parent WITHOUT initiating any outbound TCP connection toward the parent!
+// EdgeTunnelKey returns the TunnelHub connection key for an edge-scoped duplex WS tunnel.
+func EdgeTunnelKey(edgeID string) string {
+	return "edge:" + edgeID
+}
+
+// ClosePeer gracefully closes and removes a single active peer/edge tunnel connection (if present)
+// and cancels any in-flight outbound dial for that key.
+func (h *TunnelHub) ClosePeer(connKey string) {
+	if h == nil || connKey == "" {
+		return
+	}
+	h.mu.Lock()
+	tc := h.conns[connKey]
+	if tc != nil {
+		delete(h.conns, connKey)
+	}
+	var dialCancel context.CancelFunc
+	if dh := h.dialing[connKey]; dh != nil {
+		dh.canceled = true
+		dialCancel = dh.cancel
+	}
+	h.mu.Unlock()
+	if dialCancel != nil {
+		dialCancel()
+	}
+	if tc != nil {
+		tc.close()
+	}
+}
+
+// SyncActiveEdgeKeys closes any open graph edge tunnels ("edge:*") and cancels in-flight edge dials
+// whose key is no longer present in activeEdgeKeys.
+func (h *TunnelHub) SyncActiveEdgeKeys(activeEdgeKeys map[string]bool) {
+	if h == nil {
+		return
+	}
+	var stale []*tunnelConn
+	var cancels []context.CancelFunc
+	h.mu.Lock()
+	for k, tc := range h.conns {
+		if strings.HasPrefix(k, "edge:") && !activeEdgeKeys[k] {
+			stale = append(stale, tc)
+			delete(h.conns, k)
+		}
+	}
+	for k, dh := range h.dialing {
+		if strings.HasPrefix(k, "edge:") && !activeEdgeKeys[k] && dh != nil {
+			dh.canceled = true
+			if dh.cancel != nil {
+				cancels = append(cancels, dh.cancel)
+			}
+		}
+	}
+	h.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, tc := range stale {
+		tc.close()
+	}
+}
+
+// SyncActiveKeys closes ANY open WebSocket tunnel (both Tree peer keys and Graph "edge:*" keys)
+// and cancels in-flight dials whose key is not present in activeKeys.
+func (h *TunnelHub) SyncActiveKeys(activeKeys map[string]bool) {
+	if h == nil {
+		return
+	}
+	var stale []*tunnelConn
+	var cancels []context.CancelFunc
+	h.mu.Lock()
+	for k, tc := range h.conns {
+		if !activeKeys[k] {
+			stale = append(stale, tc)
+			delete(h.conns, k)
+		}
+	}
+	for k, dh := range h.dialing {
+		if !activeKeys[k] && dh != nil {
+			dh.canceled = true
+			if dh.cancel != nil {
+				cancels = append(cancels, dh.cancel)
+			}
+		}
+	}
+	h.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, tc := range stale {
+		tc.close()
+	}
+}
+
+// HandleAccept is the HTTP handler for GET /api/v1/sync/tunnel on a child or graph peer node.
+// Supports optional `edge_id` query param for graph-mode per-edge duplex streams.
 func (h *TunnelHub) HandleAccept(w http.ResponseWriter, r *http.Request) {
 	peerID := r.URL.Query().Get("peer_id")
+	edgeID := r.URL.Query().Get("edge_id")
 	if peerID == "" {
 		http.Error(w, "missing peer_id", http.StatusBadRequest)
 		return
@@ -294,60 +425,123 @@ func (h *TunnelHub) HandleAccept(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	if !h.registerAndStart(peerID, ws) {
+	connKey := peerID
+	if edgeID != "" {
+		connKey = EdgeTunnelKey(edgeID)
+	}
+	if !h.registerAndStartWithEdge(connKey, peerID, edgeID, ws) {
 		_ = ws.Close()
 	}
 }
 
 // DialChild initiates a Reverse WebSocket Tunnel from parent -> child.
 func (h *TunnelHub) DialChild(ctx context.Context, childID, childEndpoint string) error {
+	return h.dialPeerInternal(ctx, childID, childID, "", childEndpoint)
+}
+
+// DialPeerForEdge initiates an edge-scoped duplex WebSocket tunnel to peerEndpoint.
+func (h *TunnelHub) DialPeerForEdge(ctx context.Context, edgeID, peerID, peerEndpoint string) error {
+	return h.dialPeerInternal(ctx, EdgeTunnelKey(edgeID), peerID, edgeID, peerEndpoint)
+}
+
+func (h *TunnelHub) dialPeerInternal(ctx context.Context, connKey, remoteNodeID, edgeID, peerEndpoint string) error {
 	if h.closing.Load() {
 		return fmt.Errorf("tunnel hub shutting down")
 	}
-	h.mu.RLock()
-	if existing, ok := h.conns[childID]; ok {
+	h.mu.Lock()
+	if existing, ok := h.conns[connKey]; ok {
 		select {
 		case <-existing.closed:
 		default:
-			h.mu.RUnlock()
+			h.mu.Unlock()
 			return nil // already connected
 		}
 	}
+	if _, inFlight := h.dialing[connKey]; inFlight {
+		h.mu.Unlock()
+		return nil // another goroutine is already dialing this peer/edge
+	}
+	if h.dialing == nil {
+		h.dialing = make(map[string]*dialHandle)
+	}
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	dh := &dialHandle{cancel: dialCancel}
+	h.dialing[connKey] = dh
+	dialEpoch := h.hubEpoch
 	var tlsCfg *tls.Config
 	if h.tlsConfig != nil {
 		tlsCfg = h.tlsConfig.Clone()
 	}
-	h.mu.RUnlock()
+	h.mu.Unlock()
+	defer func() {
+		dialCancel()
+		h.mu.Lock()
+		if h.dialing[connKey] == dh {
+			delete(h.dialing, connKey)
+		}
+		h.mu.Unlock()
+	}()
 
-	wsURL := strings.TrimRight(childEndpoint, "/") + "/api/v1/sync/tunnel?peer_id=" + h.localNodeID
-	wsURL = strings.Replace(wsURL, "https://", "wss://", 1)
-	wsURL = strings.Replace(wsURL, "http://", "ws://", 1)
+	parsedEP, err := url.Parse(strings.TrimSpace(peerEndpoint))
+	if err != nil {
+		return fmt.Errorf("invalid reverse ws endpoint %q: %w", peerEndpoint, err)
+	}
+	switch strings.ToLower(parsedEP.Scheme) {
+	case "https", "wss":
+		parsedEP.Scheme = "wss"
+	case "http", "ws":
+		parsedEP.Scheme = "ws"
+	default:
+		return fmt.Errorf("unsupported reverse ws endpoint scheme %q", parsedEP.Scheme)
+	}
+	parsedEP.Path = strings.TrimRight(parsedEP.Path, "/") + "/api/v1/sync/tunnel"
+	q := url.Values{}
+	q.Set("peer_id", h.localNodeID)
+	if edgeID != "" {
+		q.Set("edge_id", edgeID)
+	}
+	parsedEP.RawQuery = q.Encode()
+	wsURL := parsedEP.String()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wsURL, nil)
+	req, err := http.NewRequestWithContext(dialCtx, http.MethodGet, wsURL, nil)
 	if err != nil {
 		return err
 	}
 	SignRequest(req, h.secret, h.localNodeID, nil)
 
 	dialer := websocket.Dialer{
+		Proxy:             http.ProxyFromEnvironment,
 		HandshakeTimeout:  4 * time.Second,
 		TLSClientConfig:   tlsCfg,
 		EnableCompression: true,
 	}
-	ws, _, err := dialer.DialContext(ctx, wsURL, req.Header)
-	if err != nil {
-		return fmt.Errorf("dial reverse ws tunnel to %s: %w", childID, err)
+	ws, resp, err := dialer.DialContext(dialCtx, wsURL, req.Header)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
 	}
-	if !h.registerAndStart(childID, ws) {
+	if err != nil {
+		return fmt.Errorf("dial reverse ws tunnel to %s: %w", connKey, err)
+	}
+	if !h.registerAndStartWithCheck(connKey, remoteNodeID, edgeID, ws, func() bool {
+		return !dh.canceled && h.hubEpoch == dialEpoch
+	}) {
 		_ = ws.Close()
-		return fmt.Errorf("tunnel hub shutting down")
+		return fmt.Errorf("tunnel dial for %s cancelled during hub transition", connKey)
 	}
 	return nil
 }
 
 func (h *TunnelHub) registerAndStart(peerID string, ws *websocket.Conn) bool {
+	return h.registerAndStartWithEdge(peerID, peerID, "", ws)
+}
+
+func (h *TunnelHub) registerAndStartWithEdge(connKey, remoteNodeID, edgeID string, ws *websocket.Conn) bool {
+	return h.registerAndStartWithCheck(connKey, remoteNodeID, edgeID, ws, nil)
+}
+
+func (h *TunnelHub) registerAndStartWithCheck(connKey, remoteNodeID, edgeID string, ws *websocket.Conn, allowLocked func() bool) bool {
 	h.mu.Lock()
-	if h.closing.Load() {
+	if h.closing.Load() || (allowLocked != nil && !allowLocked()) {
 		h.mu.Unlock()
 		return false
 	}
@@ -362,14 +556,17 @@ func (h *TunnelHub) registerAndStart(peerID string, ws *websocket.Conn) bool {
 
 	connCtx, connCancel := context.WithCancel(context.Background())
 	tc := &tunnelConn{
-		peerID:  peerID,
-		connGen: h.connGenSeq.Add(1),
-		ws:      ws,
-		closed:  make(chan struct{}),
-		ctx:     connCtx,
-		cancel:  connCancel,
-		applyCh: make(chan []model.SyncEvent, 8),
-		notify:  make(chan struct{}, 1),
+		peerID:       connKey,
+		remoteNodeID: remoteNodeID,
+		edgeID:       edgeID,
+		connGen:      h.connGenSeq.Add(1),
+		ws:           ws,
+		closed:       make(chan struct{}),
+		ctx:          connCtx,
+		cancel:       connCancel,
+		applyCh:      make(chan []model.SyncEvent, 8),
+		pongCh:       make(chan struct{}, 1),
+		notify:       make(chan struct{}, 1),
 	}
 	ws.SetReadLimit(maxMsgBytes)
 	_ = ws.SetReadDeadline(time.Now().Add(pongWait))
@@ -378,13 +575,13 @@ func (h *TunnelHub) registerAndStart(peerID string, ws *websocket.Conn) bool {
 	})
 	ws.SetPingHandler(func(appData string) error {
 		_ = ws.SetReadDeadline(time.Now().Add(pongWait))
-		tc.wmu.Lock()
-		defer tc.wmu.Unlock()
+		// gorilla/websocket WriteControl is explicitly concurrency-safe; never acquire tc.wmu here
+		// so a slow outbound data frame in flushLoop cannot stall control-frame Pong responses.
 		return ws.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(defaultTunnelWriteWait))
 	})
 
-	old := h.conns[peerID]
-	h.conns[peerID] = tc
+	old := h.conns[connKey]
+	h.conns[connKey] = tc
 	h.wg.Add(4)
 	h.mu.Unlock()
 
@@ -412,10 +609,14 @@ func (h *TunnelHub) pingLoop(tc *tunnelConn) {
 		select {
 		case <-tc.closed:
 			return
+		case <-tc.pongCh:
+			if err := h.sendFrame(tc, TunnelMessage{Type: "pong", FromNodeID: h.localNodeID}); err != nil {
+				tc.close()
+				return
+			}
 		case <-ticker.C:
-			tc.wmu.Lock()
+			// WriteControl is concurrency-safe in gorilla/websocket (no tc.wmu needed).
 			err := tc.ws.WriteControl(websocket.PingMessage, []byte("ts-ping"), time.Now().Add(defaultTunnelWriteWait))
-			tc.wmu.Unlock()
 			if err != nil {
 				tc.close()
 				return
@@ -431,38 +632,73 @@ func (h *TunnelHub) applyLoop(tc *tunnelConn) {
 		}
 	}()
 	for {
+		// Prioritized shutdown check so closeGraceful() never starts new 20s DB commits from buffered applyCh.
+		select {
+		case <-tc.closed:
+			return
+		default:
+		}
 		select {
 		case <-tc.closed:
 			return
 		case events := <-tc.applyCh:
+			select {
+			case <-tc.closed:
+				return
+			default:
+			}
 			if h.applyFn == nil || len(events) == 0 {
 				continue
 			}
+			fromID := tc.remoteNodeID
+			if fromID == "" {
+				fromID = tc.peerID
+			}
+			if tc.edgeID != "" {
+				// Reject cross-edge spoofing on edge-scoped tunnels; stamp tc.edgeID unconditionally.
+				for i := range events {
+					if events[i].EdgeID != "" && events[i].EdgeID != tc.edgeID {
+						log.Printf("[TreeSync Tunnel] peer=%s rejected spoofed EdgeID %q on edge tunnel %q", tc.peerID, events[i].EdgeID, tc.edgeID)
+						tc.close()
+						return
+					}
+					events[i].EdgeID = tc.edgeID
+				}
+			}
 			applyCtx, cancel := context.WithTimeout(tc.ctx, 20*time.Second)
-			_, applyErr := h.applyFn(applyCtx, tc.peerID, events)
+			_, applyErr := h.applyFn(applyCtx, fromID, events)
 			cancel()
-			// Only acknowledge frames that applied cleanly (never ACK transient or CONFIG_STALE rejections).
+			// Only acknowledge frames that applied cleanly; on apply failure close this WS session
+			// immediately so later frames already queued in applyCh are NEVER applied out-of-order!
+			// Exception: ConfigStaleError defers unacknowledged future-version frames while preserving
+			// the tunnel (and durable cursor) until HTTP config propagation catches up (doc10 contract).
 			if applyErr != nil {
 				if IsConfigStaleError(applyErr) {
 					log.Printf("[TreeSync Tunnel] peer=%s frame deferred until config catches up: %v", tc.peerID, applyErr)
+					continue
 				}
-			} else {
-				var maxSeq int64
-				ackSeqs := make([]int64, 0, len(events))
-				for _, e := range events {
-					if e.SeqID > 0 {
-						ackSeqs = append(ackSeqs, e.SeqID)
-						if e.SeqID > maxSeq {
-							maxSeq = e.SeqID
-						}
+				log.Printf("[TreeSync Tunnel] peer=%s apply error (closing tunnel to preserve strict causal order): %v", tc.peerID, applyErr)
+				tc.close()
+				return
+			}
+			var maxSeq int64
+			ackSeqs := make([]int64, 0, len(events))
+			for _, e := range events {
+				if e.SeqID > 0 {
+					ackSeqs = append(ackSeqs, e.SeqID)
+					if e.SeqID > maxSeq {
+						maxSeq = e.SeqID
 					}
 				}
-				_ = h.sendFrame(tc, TunnelMessage{
-					Type:       "ack",
-					FromNodeID: h.localNodeID,
-					AckSeq:     maxSeq,
-					AckSeqs:    ackSeqs,
-				})
+			}
+			if err := h.sendFrame(tc, TunnelMessage{
+				Type:       "ack",
+				FromNodeID: h.localNodeID,
+				AckSeq:     maxSeq,
+				AckSeqs:    ackSeqs,
+			}); err != nil {
+				tc.close()
+				return
 			}
 		}
 	}
@@ -492,16 +728,47 @@ func (h *TunnelHub) readLoop(tc *tunnelConn) {
 		pongWait = defaultTunnelPongWait
 	}
 
+	var appliedReadLimit int64
 	for {
-		_, data, err := tc.ws.ReadMessage()
+		if wantLimit := tc.readLimit.Load(); wantLimit > 0 && wantLimit != appliedReadLimit {
+			tc.ws.SetReadLimit(wantLimit)
+			appliedReadLimit = wantLimit
+		}
+		effectiveLimit := appliedReadLimit
+		if effectiveLimit <= 0 {
+			h.mu.RLock()
+			effectiveLimit = h.maxMsgBytes
+			h.mu.RUnlock()
+			if effectiveLimit <= 0 {
+				effectiveLimit = defaultTunnelMaxMsgBytes
+			}
+		}
+		// Enforce effectiveLimit on DECOMPRESSED message bytes too so RFC 7692 permessage-deflate
+		// bombs cannot expand a small compressed frame into gigabytes in RAM!
+		_, reader, err := tc.ws.NextReader()
 		if err != nil {
+			return
+		}
+		data, err := io.ReadAll(io.LimitReader(reader, effectiveLimit+1))
+		if err != nil {
+			return
+		}
+		if int64(len(data)) > effectiveLimit {
+			tc.wmu.Lock()
+			_ = tc.ws.SetWriteDeadline(time.Now().Add(defaultTunnelWriteWait))
+			_ = tc.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseMessageTooBig, "message exceeds max decompressed size"))
+			tc.wmu.Unlock()
 			return
 		}
 		_ = tc.ws.SetReadDeadline(time.Now().Add(pongWait))
 
 		var msg TunnelMessage
-		if err := json.Unmarshal(data, &msg); err != nil {
+		if err := model.DecodeJSONPreserveNumbers(data, &msg); err != nil {
 			continue
+		}
+		for i := range msg.Events {
+			model.NormalizeJSONMap(msg.Events[i].BeforeData)
+			model.NormalizeJSONMap(msg.Events[i].AfterData)
 		}
 		switch msg.Type {
 		case "push":
@@ -536,7 +803,10 @@ func (h *TunnelHub) readLoop(tc *tunnelConn) {
 				}
 			}
 		case "ping":
-			_ = h.sendFrame(tc, TunnelMessage{Type: "pong", FromNodeID: h.localNodeID})
+			select {
+			case tc.pongCh <- struct{}{}:
+			default:
+			}
 		case "pong":
 			// ReadDeadline already refreshed above
 		}
@@ -554,21 +824,64 @@ func (h *TunnelHub) sendFrame(tc *tunnelConn, msg TunnelMessage) error {
 	return err
 }
 
+func (h *TunnelHub) sendRawPushFrame(tc *tunnelConn, payload []byte) error {
+	tc.wmu.Lock()
+	defer tc.wmu.Unlock()
+	select {
+	case <-tc.closed:
+		return fmt.Errorf("tunnel closed")
+	default:
+	}
+	_ = tc.ws.SetWriteDeadline(time.Now().Add(defaultTunnelWriteWait))
+	err := tc.ws.WriteMessage(websocket.TextMessage, payload)
+	if err == nil {
+		h.framesSent.Add(1)
+	}
+	return err
+}
+
+func buildRawPushFramePrefix(fromNodeID string) []byte {
+	nodeJSON, _ := json.Marshal(fromNodeID)
+	buf := make([]byte, 0, len(nodeJSON)+40)
+	buf = append(buf, `{"type":"push","from_node_id":`...)
+	buf = append(buf, nodeJSON...)
+	buf = append(buf, `,"events":[`...)
+	return buf
+}
+
+func estimateValueJSONBytes(v any, depth int) int {
+	if v == nil || depth > 8 {
+		return 8
+	}
+	switch x := v.(type) {
+	case string:
+		return len(x) + 4
+	case []byte:
+		return (len(x)*4)/3 + 8
+	case map[string]any:
+		n := 2
+		for k, val := range x {
+			n += len(k) + 4 + estimateValueJSONBytes(val, depth+1)
+		}
+		return n
+	case []any:
+		n := 2
+		for _, elem := range x {
+			n += 1 + estimateValueJSONBytes(elem, depth+1)
+		}
+		return n
+	case json.Number:
+		return len(x) + 2
+	default:
+		return 20
+	}
+}
+
 func estimateEventJSONBytes(e model.SyncEvent) int {
-	// Cheap approximate size estimation so large BLOB/TEXT rows split frames cleanly under maxMsgBytes.
-	size := 256 + len(e.TableName) + len(e.PKValue) + len(e.EventID)
-	for k, v := range e.AfterData {
-		size += len(k) + 16
-		if s, ok := v.(string); ok {
-			size += len(s)
-		}
-	}
-	for k, v := range e.BeforeData {
-		size += len(k) + 16
-		if s, ok := v.(string); ok {
-			size += len(s)
-		}
-	}
+	// Approximate JSON wire size so large BLOB/TEXT/JSON rows split frames cleanly under maxMsgBytes.
+	size := 256 + len(e.TableName) + len(e.PKValue) + len(e.EventID) + len(e.EdgeID)
+	size += estimateValueJSONBytes(e.AfterData, 0)
+	size += estimateValueJSONBytes(e.BeforeData, 0)
 	return size
 }
 
@@ -576,12 +889,20 @@ func (h *TunnelHub) flushLoop(tc *tunnelConn) {
 	h.mu.RLock()
 	maxEvents := h.microBatchMax
 	window := h.microBatchWindow
+	maxMsg := h.maxMsgBytes
 	h.mu.RUnlock()
 	if maxEvents <= 0 {
 		maxEvents = defaultMicroBatchMaxEvents
 	}
 	if window <= 0 {
 		window = defaultMicroBatchFlushWindow
+	}
+	if maxMsg <= 0 {
+		maxMsg = defaultTunnelMaxMsgBytes
+	}
+	frameBudget := defaultTunnelMaxFrameBytes
+	if half := int(maxMsg / 2); half > 0 && half < frameBudget {
+		frameBudget = half
 	}
 
 	flush := func() bool {
@@ -590,27 +911,88 @@ func (h *TunnelHub) flushLoop(tc *tunnelConn) {
 			tc.batchMu.Unlock()
 			return true
 		}
+		// Any events remaining in tc.pending are guaranteed to be a contiguous pre-gap prefix:
+		// once pausedUntilSync becomes true, EnqueuePush never appends post-gap events, and
+		// oversize detection below atomically drains tc.pending under batchMu.
 		batch := tc.pending
 		tc.pending = nil
 		tc.batchMu.Unlock()
 
+		// Dynamically observe runtime SetMaxMsgBytes changes on live connections.
+		curMaxMsg := tc.readLimit.Load()
+		if curMaxMsg <= 0 {
+			curMaxMsg = maxMsg
+		}
+		curFrameBudget := frameBudget
+		if half := int(curMaxMsg / 2); half > 0 && half < curFrameBudget {
+			curFrameBudget = half
+		}
+
+		// Pre-marshal each event ONCE to exact wire JSON bytes so deeply nested/escaped payloads
+		// NEVER under-estimate and trigger CloseMessageTooBig thrashing (and avoid double marshaling!).
+		prefix := buildRawPushFramePrefix(h.localNodeID)
+		const suffixLen = 2 // "]}"
+		encoded := make([][]byte, len(batch))
+		for i := range batch {
+			raw, mErr := json.Marshal(batch[i])
+			if mErr != nil {
+				tc.close()
+				return false
+			}
+			encoded[i] = raw
+		}
+
 		start := 0
 		for start < len(batch) {
 			end := start
-			bytesBudget := 0
+			frameLen := len(prefix) + suffixLen
 			for end < len(batch) && (end-start) < maxEvents {
-				sz := estimateEventJSONBytes(batch[end])
-				if end > start && bytesBudget+sz > defaultTunnelMaxFrameBytes {
+				add := len(encoded[end])
+				if end > start {
+					add++ // comma separator
+				}
+				if end > start && (frameLen+add > curFrameBudget || int64(frameLen+add) > curMaxMsg) {
 					break
 				}
-				bytesBudget += sz
+				frameLen += add
 				end++
 			}
-			if err := h.sendFrame(tc, TunnelMessage{
-				Type:       "push",
-				FromNodeID: h.localNodeID,
-				Events:     batch[start:end],
-			}); err != nil {
+			// Guard against a single oversized event (> curMaxMsg) thrashing the WS connection:
+			// pause real-time push from this SeqID onward AND atomically drain any concurrently
+			// buffered post-oversize tc.pending events so they cannot be sent out-of-order later!
+			if int64(frameLen) > curMaxMsg {
+				var maxSeq int64
+				for i := start; i < len(batch); i++ {
+					if batch[i].SeqID > maxSeq {
+						maxSeq = batch[i].SeqID
+					}
+				}
+				tc.batchMu.Lock()
+				tc.pausedUntilSync.Store(true)
+				extraDropped := len(tc.pending)
+				for _, e := range tc.pending {
+					if e.SeqID > maxSeq {
+						maxSeq = e.SeqID
+					}
+				}
+				tc.pending = nil
+				if maxSeq > tc.pausedAtSeq.Load() {
+					tc.pausedAtSeq.Store(maxSeq)
+				}
+				tc.batchMu.Unlock()
+				h.droppedEvents.Add(int64(len(batch)-start) + int64(extraDropped))
+				return true
+			}
+			buf := make([]byte, 0, frameLen)
+			buf = append(buf, prefix...)
+			for i := start; i < end; i++ {
+				if i > start {
+					buf = append(buf, ',')
+				}
+				buf = append(buf, encoded[i]...)
+			}
+			buf = append(buf, ']', '}')
+			if err := h.sendRawPushFrame(tc, buf); err != nil {
 				tc.close()
 				return false
 			}
@@ -809,33 +1191,59 @@ func (h *TunnelHub) IsConnected(peerID string) bool {
 	}
 }
 
-// Close closes all active WebSocket tunnels cleanly while allowing future reconnections
-// (e.g. when a node transitions offline -> online or standby -> leader).
+// Close closes all active WebSocket tunnels and cancels all in-flight dials cleanly while allowing
+// future reconnections (e.g. when a node transitions offline -> online or standby -> leader).
 func (h *TunnelHub) Close() {
 	h.mu.Lock()
+	h.hubEpoch++
 	toClose := make([]*tunnelConn, 0, len(h.conns))
 	for id, tc := range h.conns {
 		toClose = append(toClose, tc)
 		delete(h.conns, id)
 	}
+	cancels := make([]context.CancelFunc, 0, len(h.dialing))
+	for _, dh := range h.dialing {
+		if dh != nil {
+			dh.canceled = true
+			if dh.cancel != nil {
+				cancels = append(cancels, dh.cancel)
+			}
+		}
+	}
 	h.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, tc := range toClose {
 		tc.close()
 	}
 }
 
 // Shutdown permanently stops accepting new WebSocket tunnels, closes active connections,
-// and waits up to timeout for all readLoop/applyLoop/flushLoop/pingLoop goroutines to exit cleanly.
+// cancels in-flight dials, and waits up to timeout for all readLoop/applyLoop/flushLoop/pingLoop goroutines to exit cleanly.
 // Returns true if every tunnel goroutine drained within timeout.
 func (h *TunnelHub) Shutdown(timeout time.Duration) bool {
 	h.mu.Lock()
 	h.closing.Store(true)
+	h.hubEpoch++
 	toClose := make([]*tunnelConn, 0, len(h.conns))
 	for id, tc := range h.conns {
 		toClose = append(toClose, tc)
 		delete(h.conns, id)
 	}
+	cancels := make([]context.CancelFunc, 0, len(h.dialing))
+	for _, dh := range h.dialing {
+		if dh != nil {
+			dh.canceled = true
+			if dh.cancel != nil {
+				cancels = append(cancels, dh.cancel)
+			}
+		}
+	}
 	h.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, tc := range toClose {
 		tc.closeGraceful()
 	}

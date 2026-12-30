@@ -49,6 +49,9 @@ func (e *NodeEngine) observeSidecarWrite(start *SidecarWriteStatus, committed bo
 func (e *NodeEngine) SetSyncCheckpoint(ctx context.Context, peerID, direction string, seq int64) error {
 	err := e.db.SetCheckpoint(ctx, peerID, direction, seq)
 	e.RecordSidecarCapacityError(err)
+	if err == nil && direction == "pull_floor" {
+		e.setCachedPullFloor(peerID, seq)
+	}
 	return err
 }
 
@@ -57,8 +60,24 @@ type OutboxBacklog struct {
 	SlowestPeer string
 }
 
-// outboxConfirmation uses durable push and pull acknowledgments from every configured neighbor.
+// outboxConfirmation uses durable push and pull acknowledgments from every configured neighbor or outgoing graph edge.
 func (e *NodeEngine) outboxConfirmation(ctx context.Context, cfg *model.ClusterConfig, confirmed map[string]int64) (int64, string, error) {
+	if cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+		_, slowest, allMin, allSlowest, totalTracked, _, err := e.outboxConfirmationGraph(ctx, cfg, confirmed)
+		if err != nil {
+			return 0, "", err
+		}
+		if totalTracked == 0 {
+			return 0, "", nil
+		}
+		if allSlowest != "" {
+			return allMin, allSlowest, nil
+		}
+		if slowest == "" {
+			return allMin, "lagging-edge", nil
+		}
+		return allMin, slowest, nil
+	}
 	if cfg == nil || cfg.Topology == nil {
 		return 0, "", errors.New("missing topology for outbox confirmation")
 	}

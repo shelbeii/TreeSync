@@ -33,17 +33,52 @@ type MySQLServerInfo struct {
 	AutoIncrementIncrement         int64       `json:"auto_increment_increment"`           // @@auto_increment_increment (default 1)
 }
 
-// ColumnInfo holds a table column's name and normalized SQL data type.
+// ColumnInfo holds a table column's name, normalized SQL data type, and optional identity generation mode.
 type ColumnInfo struct {
-	Name     string
-	DataType string
+	Name               string
+	DataType           string
+	IdentityGeneration string // PostgreSQL information_schema.columns.identity_generation ("ALWAYS", "BY DEFAULT", or "")
 }
 
 // IsNumeric reports whether the SQL data type represents a numeric column.
 func (c ColumnInfo) IsNumeric() bool {
-	switch strings.ToLower(strings.TrimSpace(c.DataType)) {
+	base := strings.ToLower(strings.TrimSpace(c.DataType))
+	if idx := strings.IndexAny(base, "( "); idx > 0 {
+		base = base[:idx]
+	}
+	switch base {
 	case "tinyint", "smallint", "mediumint", "int", "integer", "bigint",
-		"decimal", "dec", "numeric", "fixed", "float", "double", "double precision", "real":
+		"decimal", "dec", "numeric", "fixed", "float", "double", "real":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsBinary reports whether the SQL data type stores raw bytes/bits/geometry that must be
+// base64-encoded inside JSON trigger payloads to prevent utf8mb4 Error 1366 or invalid JSON control bytes.
+func (c ColumnInfo) IsBinary() bool {
+	base := strings.ToLower(strings.TrimSpace(c.DataType))
+	if idx := strings.IndexAny(base, "( "); idx > 0 {
+		base = base[:idx]
+	}
+	switch base {
+	case "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob", "bit",
+		"geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geometrycollection":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTemporalNoEscape reports whether the SQL data type emits only safe ASCII characters when cast to CHAR.
+func (c ColumnInfo) IsTemporalNoEscape() bool {
+	base := strings.ToLower(strings.TrimSpace(c.DataType))
+	if idx := strings.IndexAny(base, "( "); idx > 0 {
+		base = base[:idx]
+	}
+	switch base {
+	case "date", "datetime", "time", "year", "timestamp":
 		return true
 	default:
 		return false
@@ -173,29 +208,45 @@ func detectMySQLServerInfo(ctx context.Context, db *sql.DB) MySQLServerInfo {
 }
 
 // buildMySQLJSONExpr generates the SQL expression inside a trigger to serialize NEW/OLD row columns as JSON.
-// - On MySQL >= 5.7.8 and MariaDB >= 10.2.3: uses native JSON_OBJECT(...).
-// - On MySQL 5.6 / 5.7.0~5.7.7 / MariaDB < 10.2.3: falls back to safe CONCAT(...) with full JSON string escaping.
-func buildMySQLJSONExpr(prefix string, colInfos []ColumnInfo, useNativeJSONObject bool) string {
+// - On MySQL >= 5.7.8 and MariaDB >= 10.2.3: uses native JSON_OBJECT(...), explicitly base64-encoding
+//   binary/blob/bit columns on MariaDB where JSON_OBJECT emits raw bytes instead of MySQL's base64:type<N> wire tag.
+// - On MySQL 5.6 / 5.7.0~5.7.7 / MariaDB < 10.2.3: falls back to safe CONCAT(...) with NO_BACKSLASH_ESCAPES-immune
+//   CHAR(... USING ascii) escaping and TO_BASE64 for binary/bit columns.
+func buildMySQLJSONExpr(prefix string, colInfos []ColumnInfo, info MySQLServerInfo) string {
+	quoteBacktick := func(name string) string {
+		return strings.ReplaceAll(name, "`", "``")
+	}
+	quoteSQLStr := func(s string) string {
+		s = strings.ReplaceAll(s, "\\", "\\\\")
+		return strings.ReplaceAll(s, "'", "''")
+	}
+	b64Expr := func(ref string) string {
+		// TO_BASE64 inserts LF every 76 chars; strip CR/LF with ascii charset so utf8mb4 collations never clash.
+		return fmt.Sprintf("REPLACE(REPLACE(TO_BASE64(%s), CHAR(13 USING ascii), ''), CHAR(10 USING ascii), '')", ref)
+	}
 	columnValue := func(c ColumnInfo) string {
-		ref := fmt.Sprintf("%s.`%s`", prefix, c.Name)
+		ref := fmt.Sprintf("%s.`%s`", prefix, quoteBacktick(c.Name))
 		if strings.EqualFold(c.DataType, "timestamp") {
 			// UNIX_TIMESTAMP on the native column reads its instant. Format via DATETIME arithmetic
 			// so the resulting UTC value does not pass through the current session time zone.
 			// Preserve the legacy zero-date sentinel on servers that permit it.
 			return fmt.Sprintf("IF(UNIX_TIMESTAMP(%[1]s) = 0, CAST(%[1]s AS CHAR), DATE_FORMAT(TIMESTAMPADD(MICROSECOND, UNIX_TIMESTAMP(%[1]s) * 1000000, '1970-01-01 00:00:00'), '%%Y-%%m-%%dT%%H:%%i:%%s.%%fZ'))", ref)
 		}
+		if info.SupportsJSONObject && info.Flavor == FlavorMariaDB && c.IsBinary() {
+			return fmt.Sprintf("IF(%[1]s IS NULL, NULL, CONCAT('base64:type252:', %s))", ref, b64Expr(ref))
+		}
 		return ref
 	}
-	if useNativeJSONObject {
+	if info.SupportsJSONObject {
 		parts := make([]string, 0, len(colInfos)*2)
 		for _, c := range colInfos {
-			parts = append(parts, fmt.Sprintf("'%s', %s", c.Name, columnValue(c)))
+			parts = append(parts, fmt.Sprintf("'%s', %s", quoteSQLStr(c.Name), columnValue(c)))
 		}
 		return fmt.Sprintf("JSON_OBJECT(%s)", strings.Join(parts, ", "))
 	}
 
 	// Legacy MySQL 5.6 / 5.7.0~5.7.7 / MariaDB < 10.2.3 safe JSON builder via CONCAT & REPLACE.
-	// Escapes \, ", CR, LF, TAB and emits unquoted numbers for numeric columns, matching JSON_OBJECT types.
+	// Uses CHAR(n USING ascii) instead of SQL backslash escapes so NO_BACKSLASH_ESCAPES cannot corrupt JSON.
 	if len(colInfos) == 0 {
 		return "'{}'"
 	}
@@ -205,13 +256,22 @@ func buildMySQLJSONExpr(prefix string, colInfos []ColumnInfo, useNativeJSONObjec
 		if i > 0 {
 			parts = append(parts, "','")
 		}
-		parts = append(parts, fmt.Sprintf("'\"%s\":'", c.Name))
+		parts = append(parts, fmt.Sprintf("'\"%s\":'", quoteSQLStr(c.Name)))
 		ref := columnValue(c)
-		if c.IsNumeric() {
-			parts = append(parts, fmt.Sprintf("IF(%s IS NULL, 'null', CAST(%s AS CHAR))", ref, ref))
-		} else {
+		switch {
+		case c.IsBinary():
+			parts = append(parts, fmt.Sprintf("IF(%s IS NULL, 'null', CONCAT('\"base64:type252:', %s, '\"'))", ref, b64Expr(ref)))
+		case c.IsNumeric():
+			if strings.Contains(strings.ToLower(c.DataType), "zerofill") {
+				parts = append(parts, fmt.Sprintf("IF(%s IS NULL, 'null', CAST((%s + 0) AS CHAR))", ref, ref))
+			} else {
+				parts = append(parts, fmt.Sprintf("IF(%s IS NULL, 'null', CAST(%s AS CHAR))", ref, ref))
+			}
+		case c.IsTemporalNoEscape():
+			parts = append(parts, fmt.Sprintf("IF(%s IS NULL, 'null', CONCAT('\"', CAST(%s AS CHAR), '\"'))", ref, ref))
+		default:
 			escaped := fmt.Sprintf(
-				"REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(CAST(%s AS CHAR), '\\\\', '\\\\\\\\'), '\"', '\\\\\"'), CHAR(13), '\\\\r'), CHAR(10), '\\\\n'), CHAR(9), '\\\\t')",
+				"REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(CAST(%s AS CHAR), CHAR(92 USING ascii), CONCAT(CHAR(92 USING ascii), CHAR(92 USING ascii))), CHAR(34 USING ascii), CONCAT(CHAR(92 USING ascii), CHAR(34 USING ascii))), CHAR(0 USING ascii), CONCAT(CHAR(92 USING ascii), 'u0000')), CHAR(8 USING ascii), CONCAT(CHAR(92 USING ascii), 'b')), CHAR(12 USING ascii), CONCAT(CHAR(92 USING ascii), 'f')), CHAR(13 USING ascii), CONCAT(CHAR(92 USING ascii), 'r')), CHAR(10 USING ascii), CONCAT(CHAR(92 USING ascii), 'n')), CHAR(9 USING ascii), CONCAT(CHAR(92 USING ascii), 't'))",
 				ref,
 			)
 			parts = append(parts, fmt.Sprintf("IF(%s IS NULL, 'null', CONCAT('\"', %s, '\"'))", ref, escaped))

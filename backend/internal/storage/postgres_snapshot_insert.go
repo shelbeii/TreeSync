@@ -76,7 +76,7 @@ func (a *PostgresAdapter) pgSnapshotInsertKey(ctx context.Context, tx *sql.Tx, e
 		    WHERE tr.tgrelid=rel.oid AND NOT tr.tgisinternal AND tr.tgenabled<>'D' AND (tr.tgtype & 4)<>0
 		      AND NOT (tr.tgtype=29 AND tr.tgname=$2 AND ns.nspname=$3 AND fn.proname=$4
 		        AND btrim(fn.prosrc, E' \r\n\t')=$5))
-		ORDER BY k.ord`, table, "_sync_trg_"+event.TableName+"_aiud", a.effectiveMetaSchema(), "_sync_fn_"+event.TableName,
+		ORDER BY k.ord`, table, pgTriggerName(event.TableName), a.effectiveMetaSchema(), pgTriggerFuncName(event.TableName),
 		strings.TrimSpace(buildPostgresTriggerFuncBody(event.TableName, event.PKColumn, a.effectiveMetaSchema())))
 	if err != nil {
 		return key, err

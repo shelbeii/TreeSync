@@ -25,6 +25,7 @@ import (
 
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
+	"golang.org/x/sync/singleflight"
 )
 
 // MySQLAdapter implements DBAdapter for MySQL 5.6 / 5.7 / 8.0 / 8.4 / 9.x, Percona Server,
@@ -52,8 +53,66 @@ type MySQLAdapter struct {
 	timeLoc             *time.Location
 	markerSlot          atomic.Uint32
 	binlogMarkerEnabled atomic.Bool // Enabled only for mysql_binlog CDC (default true for standalone safety)
-	pkTypeCache         sync.Map    // tableName -> map[string]LogicalType
-	writeMetaCache      sync.Map    // tableName -> mysqlTableWriteMeta
+	pkTypeCache         sync.Map      // tableName -> cachedPKTypesEntry
+	writeMetaCache      sync.Map      // tableName -> mysqlTableWriteMeta
+	writeMetaSF         singleflight.Group
+	ddlSemOnce          sync.Once
+	ddlSem              chan struct{}
+}
+
+func (a *MySQLAdapter) acquireDDLSem(ctx context.Context) error {
+	a.ddlSemOnce.Do(func() {
+		a.ddlSem = make(chan struct{}, 1)
+	})
+	select {
+	case a.ddlSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *MySQLAdapter) releaseDDLSem() {
+	if a.ddlSem != nil {
+		<-a.ddlSem
+	}
+}
+
+func boundedMySQLLockWaitSeconds(ctx context.Context) int {
+	sec := 5
+	if dl, ok := ctx.Deadline(); ok {
+		rem := int(time.Until(dl).Seconds())
+		if rem < 1 {
+			rem = 1
+		}
+		if rem < sec {
+			sec = rem
+		}
+	}
+	if sec < 1 {
+		sec = 1
+	}
+	if sec > 10 {
+		sec = 10
+	}
+	return sec
+}
+
+// setMySQLBoundedLockWaitTimeout pins a short session lock_wait_timeout on conn so DDL/MDL
+// waits cannot stall for MySQL's default 1-year timeout and pile up business traffic.
+func setMySQLBoundedLockWaitTimeout(ctx context.Context, conn *sql.Conn) func() {
+	sec := boundedMySQLLockWaitSeconds(ctx)
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("SET SESSION lock_wait_timeout = %d", sec)); err != nil {
+		// Older/restricted MySQL configs may disallow changing lock_wait_timeout; continue without mutating session.
+		return func() {}
+	}
+	return func() {
+		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := conn.ExecContext(resetCtx, "SET SESSION lock_wait_timeout = DEFAULT"); err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}
 }
 
 func init() {
@@ -122,12 +181,12 @@ func NewMySQLAdapterWithAdapterOptions(opts AdapterOptions) (*MySQLAdapter, erro
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxLifetime(maxLife)
-	if err := db.Ping(); err != nil {
+	probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := db.PingContext(probeCtx); err != nil {
+		cancel()
 		_ = db.Close()
 		return nil, fmt.Errorf("ping mysql: %w", err)
 	}
-
-	probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	info := detectMySQLServerInfo(probeCtx, db)
 	cancel()
 
@@ -234,7 +293,7 @@ func BuildMySQLSystemTableDDLsForInfo(metaDB string, info MySQLServerInfo) ([]st
 
 	stmts = append(stmts,
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-			id TINYINT PRIMARY KEY COMMENT '固定主键（恒为 1）',
+			id TINYINT PRIMARY KEY COMMENT '32 槽位条带化主键（1..32，并发分片无热点锁）',
 			last_event_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT '当前回放事务对应的同步事件 ID',
 			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最后更新时间'
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 同步回放事务标记表（用于 MySQL Binlog CDC 识别并跳过回放事务防止循环同步）'`, q("_sync_tx_marker")),
@@ -264,7 +323,9 @@ func BuildMySQLSystemTableDDLsForInfo(metaDB string, info MySQLServerInfo) ([]st
 			target_nodes_json TEXT COMMENT '显式目标节点列表 JSON（用于撤回/定向修复）',
 			origin_node_id VARCHAR(128) NOT NULL COMMENT '事件最初产生的源头节点 ID',
 			origin_level INT NOT NULL DEFAULT 0 COMMENT '源头节点树层级（L0 集团 / L1 分公司 / L2 站级 / L3+ 子站）',
+			origin_priority INT NOT NULL DEFAULT 0 COMMENT '源头节点图优先级权重（用于 NODE_PRIORITY_WINS 冲突仲裁）',
 			received_from VARCHAR(128) DEFAULT '' COMMENT '中继接收来源邻居节点 ID（用于防回传防环）',
+			source_edge_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT '图模式中继事件的入边 ID（用于防折返与白名单中继）',
 			hops_json TEXT COMMENT '事件传播跳点路径 JSON 数组',
 			hlc_ts BIGINT NOT NULL COMMENT '混合逻辑时钟物理毫秒时间戳',
 			hlc_logical INT UNSIGNED NOT NULL COMMENT '混合逻辑时钟逻辑计数器',
@@ -276,7 +337,9 @@ func BuildMySQLSystemTableDDLsForInfo(metaDB string, info MySQLServerInfo) ([]st
 			config_version BIGINT NOT NULL DEFAULT 0 COMMENT '产生该事件时的集群配置版本号',
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '事件入队时间',
 			INDEX idx_outbox_table (table_name),
-			INDEX idx_outbox_created (created_at)
+			INDEX idx_outbox_created (created_at),
+			INDEX idx_outbox_created_seq (created_at, seq_id),
+			INDEX idx_outbox_op_seq (op, seq_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 数据同步流水与发件箱账本表（持久化本节点产生及中继的事件，支撑断网续传与链路审计）'`, q("_sync_outbox")),
 
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
@@ -296,12 +359,15 @@ func BuildMySQLSystemTableDDLsForInfo(metaDB string, info MySQLServerInfo) ([]st
 			last_hlc VARCHAR(191) NOT NULL COMMENT '该行最新胜出的混合逻辑时钟（HLC）',
 			last_origin_node VARCHAR(128) NOT NULL COMMENT '该行最新写入来源节点 ID',
 			last_origin_level INT NOT NULL DEFAULT 0 COMMENT '该行最新写入来源节点层级',
+			last_origin_priority INT NOT NULL DEFAULT 0 COMMENT '该行最新写入来源节点图优先级权重',
 			last_event_id VARCHAR(128) NOT NULL COMMENT '该行最新应用的同步事件 ID',
 			col_stamps_json LONGTEXT COMMENT '列级 HLC 版本映射 JSON（支撑 FIELD_MERGE 字段级无损 CRDT 合并）',
+			is_deleted TINYINT NOT NULL DEFAULT 0 COMMENT '是否已删除墓碑标记（1=已删墓碑，加速有界 GC 索引扫描）',
 			owner_node_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT 'TreeSync 边车托管的记录归属节点 ID（零侵入业务表路由）',
 			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '元数据最后更新时间',
 			PRIMARY KEY (table_name, pk_value),
 			INDEX idx_row_meta_updated (updated_at),
+			INDEX idx_row_meta_deleted_updated (is_deleted, updated_at),
 			INDEX idx_row_meta_owner %s
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 业务行与列级版本元数据表（记录每行每列最新 HLC 与边车归属节点，用于冲突检测、字段级合并与零侵入路由）'`, q("_sync_row_meta"), rowMetaTableLen, rowMetaPKLen, rowMetaOwnerIdx),
 
@@ -319,6 +385,7 @@ func BuildMySQLSystemTableDDLsForInfo(metaDB string, info MySQLServerInfo) ([]st
 			table_name VARCHAR(128) NOT NULL COMMENT '业务表名',
 			pk_column VARCHAR(128) NOT NULL COMMENT '业务主键列名',
 			pk_value VARCHAR(255) NOT NULL COMMENT '业务记录主键值',
+			remote_op VARCHAR(32) NOT NULL DEFAULT '' COMMENT '触发冲突的远端操作类型（INSERT / UPDATE / DELETE）',
 			owner_node_id VARCHAR(128) DEFAULT '' COMMENT '记录归属节点 ID',
 			strategy VARCHAR(64) NOT NULL COMMENT '命中的冲突解决策略（FIELD_MERGE / HLC_LWW / HIGHER_LEVEL_WINS / LOWER_LEVEL_WINS / MANUAL_REVIEW）',
 			status VARCHAR(32) NOT NULL COMMENT '冲突处理状态（PENDING 待人工仲裁 / AUTO_RESOLVED 已自动解决 / RESOLVED 已人工裁决）',
@@ -334,7 +401,8 @@ func BuildMySQLSystemTableDDLsForInfo(metaDB string, info MySQLServerInfo) ([]st
 			summary TEXT COMMENT '冲突差异与仲裁结果摘要说明',
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '冲突发现时间',
 			resolved_at TIMESTAMP NULL COMMENT '冲突解决时间',
-			INDEX idx_conflicts_status_time (status, resolved_at, created_at)
+			INDEX idx_conflicts_status_time (status, resolved_at, created_at),
+			INDEX idx_conflicts_status_created (status, created_at, conflict_id)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 数据并发冲突与人工仲裁队列表（记录自动合并审计与待人工 Diff 裁决的高敏冲突）'`, q("_sync_conflicts")),
 
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
@@ -384,6 +452,20 @@ func BuildMySQLSystemTableDDLsForInfo(metaDB string, info MySQLServerInfo) ([]st
 			INDEX idx_sync_sessions_user (user_id),
 			INDEX idx_sync_sessions_expires (expires_at_ms)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 控制面服务端持久化登录会话表'`, q("_sync_sessions")),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+			lease_key VARCHAR(128) PRIMARY KEY COMMENT '主备租约键（leader_lease_<node_id>）',
+			holder_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT '当前持有主节点租约的实例 ID',
+			fencing_term BIGINT NOT NULL DEFAULT 0 COMMENT '单调递增防脑裂 Fencing Term 纪元号',
+			expires_at_ms BIGINT NOT NULL DEFAULT 0 COMMENT '基于数据库 UTC 时钟的租约过期毫秒时间戳',
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '租约最后续期时间'
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 双机主备 HA 原子租约表（基于数据库服务器 UTC 时钟防 NTP 漂移脑裂）'`, q("_sync_leader_lease")),
+
+		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+			version INT PRIMARY KEY COMMENT '边车库 Schema 自动迁移版本号',
+			name VARCHAR(128) NOT NULL COMMENT '迁移项名称',
+			applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '执行时间'
+		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 边车元数据库自动迁移记录表'`, q("_sync_schema_migrations")),
 	)
 
 	return stmts, nil
@@ -430,13 +512,92 @@ func (a *MySQLAdapter) InitSystemTables(ctx context.Context) error {
 	return nil
 }
 
+func isMySQLDuplicateSchemaErr(err error) bool {
+	var myErr *mysqldriver.MySQLError
+	// 1060 = ER_DUP_FIELDNAME (column already exists), 1061 = ER_DUP_KEYNAME (index already exists)
+	return errors.As(err, &myErr) && (myErr.Number == 1060 || myErr.Number == 1061)
+}
+
+func mysqlTimestampCutoffArg(t time.Time) string {
+	u := t.UTC()
+	return fmt.Sprintf("%d.%06d", u.Unix(), u.Nanosecond()/1000)
+}
+
 // runMySQLMigrations executes automatic, idempotent versioned schema upgrades on startup so
 // existing v1.0~v1.3 MySQL nodes seamlessly gain missing GC indexes, indexed is_deleted tombstones,
 // and atomic DB-clock leader leases with zero manual DBA intervention.
 func (a *MySQLAdapter) runMySQLMigrations(ctx context.Context, session mysqlSourceReader) error {
+	// Pin a dedicated *sql.Conn when session is the pool (*sql.DB) so session-scoped MySQL GET_LOCK
+	// and RELEASE_LOCK always execute on the exact same TCP connection (never leaking locks in pool!).
+	if _, isConn := session.(*sql.Conn); !isConn {
+		pinned, err := a.db.Conn(ctx)
+		if err != nil {
+			return fmt.Errorf("acquire pinned mysql migration connection: %w", err)
+		}
+		badConn := false
+		defer func() {
+			if badConn {
+				_ = pinned.Raw(func(any) error { return driver.ErrBadConn })
+			}
+			_ = pinned.Close()
+		}()
+		session = pinned
+		metaSchema := a.metaDB
+		if metaSchema == "" {
+			_ = session.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&metaSchema)
+		}
+		migLockKey := fmt.Sprintf("treesync:mig:%x", sha256.Sum256([]byte(metaSchema)))
+		if len(migLockKey) > 64 {
+			migLockKey = migLockKey[:64]
+		}
+		var migAcquired sql.NullInt64
+		if err := session.QueryRowContext(ctx, "SELECT GET_LOCK(?, 15)", migLockKey).Scan(&migAcquired); err != nil {
+			badConn = true
+			return fmt.Errorf("acquire mysql migration lock %q: %w", migLockKey, err)
+		}
+		if !migAcquired.Valid || migAcquired.Int64 != 1 {
+			return fmt.Errorf("timed out waiting for mysql migration lock %q", migLockKey)
+		}
+		defer func() {
+			relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			var released sql.NullInt64
+			if err := session.QueryRowContext(relCtx, "SELECT RELEASE_LOCK(?)", migLockKey).Scan(&released); err != nil || !released.Valid || released.Int64 != 1 {
+				badConn = true
+			}
+		}()
+		return a.runMySQLMigrationsLocked(ctx, session, metaSchema)
+	}
 	metaSchema := a.metaDB
 	if metaSchema == "" {
 		_ = session.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&metaSchema)
+	}
+	migLockKey := fmt.Sprintf("treesync:mig:%x", sha256.Sum256([]byte(metaSchema)))
+	if len(migLockKey) > 64 {
+		migLockKey = migLockKey[:64]
+	}
+	var migAcquired sql.NullInt64
+	if err := session.QueryRowContext(ctx, "SELECT GET_LOCK(?, 15)", migLockKey).Scan(&migAcquired); err != nil {
+		return fmt.Errorf("acquire mysql migration lock %q: %w", migLockKey, err)
+	}
+	if !migAcquired.Valid || migAcquired.Int64 != 1 {
+		return fmt.Errorf("timed out waiting for mysql migration lock %q", migLockKey)
+	}
+	defer func() {
+		relCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var released sql.NullInt64
+		_ = session.QueryRowContext(relCtx, "SELECT RELEASE_LOCK(?)", migLockKey).Scan(&released)
+	}()
+	return a.runMySQLMigrationsLocked(ctx, session, metaSchema)
+}
+
+func (a *MySQLAdapter) runMySQLMigrationsLocked(ctx context.Context, session mysqlSourceReader, metaSchema string) error {
+	execIdempotentSchemaDDL := func(ddl string) error {
+		if _, err := session.ExecContext(ctx, ddl); err != nil && !isMySQLDuplicateSchemaErr(err) {
+			return err
+		}
+		return nil
 	}
 	initStmts := []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
@@ -458,40 +619,58 @@ func (a *MySQLAdapter) runMySQLMigrations(ctx context.Context, session mysqlSour
 		}
 	}
 
-	hasMig := func(ver int) bool {
+	hasMig := func(ver int) (bool, error) {
 		var cnt int
-		_ = session.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE version = ?`, a.sysTable("_sync_schema_migrations")), ver).Scan(&cnt)
-		return cnt > 0
+		if err := session.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE version = ?`, a.sysTable("_sync_schema_migrations")), ver).Scan(&cnt); err != nil {
+			return false, fmt.Errorf("check mysql migration %d: %w", ver, err)
+		}
+		return cnt > 0, nil
 	}
-	hasIndex := func(table, indexName string) bool {
+	markMig := func(ver int, name string) error {
+		if _, err := session.ExecContext(ctx, fmt.Sprintf(`INSERT IGNORE INTO %s(version, name) VALUES (?, ?)`, a.sysTable("_sync_schema_migrations")), ver, name); err != nil {
+			return fmt.Errorf("record mysql migration %d (%s): %w", ver, name, err)
+		}
+		return nil
+	}
+	hasIndex := func(table, indexName string) (bool, error) {
 		var cnt int
+		var err error
 		if metaSchema != "" {
-			_ = session.QueryRowContext(ctx,
+			err = session.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = ?`,
 				metaSchema, table, indexName).Scan(&cnt)
 		} else {
-			_ = session.QueryRowContext(ctx,
+			err = session.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?`,
 				table, indexName).Scan(&cnt)
 		}
-		return cnt > 0
+		if err != nil {
+			return false, fmt.Errorf("check mysql index %s.%s: %w", table, indexName, err)
+		}
+		return cnt > 0, nil
 	}
-	hasColumn := func(table, colName string) bool {
+	hasColumn := func(table, colName string) (bool, error) {
 		var cnt int
+		var err error
 		if metaSchema != "" {
-			_ = session.QueryRowContext(ctx,
+			err = session.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
 				metaSchema, table, colName).Scan(&cnt)
 		} else {
-			_ = session.QueryRowContext(ctx,
+			err = session.QueryRowContext(ctx,
 				`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
 				table, colName).Scan(&cnt)
 		}
-		return cnt > 0
+		if err != nil {
+			return false, fmt.Errorf("check mysql column %s.%s: %w", table, colName, err)
+		}
+		return cnt > 0, nil
 	}
 
 	// Migration 1: Ensure all 5 v1.3 GC indexes exist on upgraded v1.0~v1.2 MySQL nodes.
-	if !hasMig(1) {
+	if ok, err := hasMig(1); err != nil {
+		return err
+	} else if !ok {
 		idxSpecs := []struct {
 			table, name, ddl string
 		}{
@@ -502,54 +681,80 @@ func (a *MySQLAdapter) runMySQLMigrations(ctx context.Context, session mysqlSour
 			{"_sync_dlq", "idx_dlq_status_time", fmt.Sprintf("CREATE INDEX idx_dlq_status_time ON %s (status, created_at)", a.sysTable("_sync_dlq"))},
 		}
 		for _, spec := range idxSpecs {
-			if !hasIndex(spec.table, spec.name) {
-				if _, err := session.ExecContext(ctx, spec.ddl); err != nil {
+			exists, err := hasIndex(spec.table, spec.name)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				if err := execIdempotentSchemaDDL(spec.ddl); err != nil {
 					return fmt.Errorf("create missing index %s on %s: %w", spec.name, spec.table, err)
 				}
 			}
 		}
-		_, _ = session.ExecContext(ctx, fmt.Sprintf(`INSERT IGNORE INTO %s(version, name) VALUES (1, 'ensure_v13_gc_indexes')`, a.sysTable("_sync_schema_migrations")))
+		if err := markMig(1, "ensure_v13_gc_indexes"); err != nil {
+			return err
+		}
 	}
 
 	// Migration 2: Add indexed is_deleted column on _sync_row_meta to eliminate LIKE full-table scan tombstone GC!
-	if !hasMig(2) {
-		if !hasColumn("_sync_row_meta", "is_deleted") {
-			if _, err := session.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN is_deleted TINYINT NOT NULL DEFAULT 0`, a.sysTable("_sync_row_meta"))); err != nil {
+	if ok, err := hasMig(2); err != nil {
+		return err
+	} else if !ok {
+		if exists, err := hasColumn("_sync_row_meta", "is_deleted"); err != nil {
+			return err
+		} else if !exists {
+			if err := execIdempotentSchemaDDL(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN is_deleted TINYINT NOT NULL DEFAULT 0`, a.sysTable("_sync_row_meta"))); err != nil {
 				return fmt.Errorf("add is_deleted column on _sync_row_meta: %w", err)
 			}
 		}
-		if !hasIndex("_sync_row_meta", "idx_row_meta_deleted_updated") {
-			if _, err := session.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX idx_row_meta_deleted_updated ON %s (is_deleted, updated_at)`, a.sysTable("_sync_row_meta"))); err != nil {
+		if exists, err := hasIndex("_sync_row_meta", "idx_row_meta_deleted_updated"); err != nil {
+			return err
+		} else if !exists {
+			if err := execIdempotentSchemaDDL(fmt.Sprintf(`CREATE INDEX idx_row_meta_deleted_updated ON %s (is_deleted, updated_at)`, a.sysTable("_sync_row_meta"))); err != nil {
 				return fmt.Errorf("create idx_row_meta_deleted_updated: %w", err)
 			}
 		}
 		tombPattern := `%"` + conflict.DeletedMetaSentinel + `"%`
-		_, _ = session.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET is_deleted = 1 WHERE col_stamps_json LIKE ?`, a.sysTable("_sync_row_meta")), tombPattern)
-		_, _ = session.ExecContext(ctx, fmt.Sprintf(`INSERT IGNORE INTO %s(version, name) VALUES (2, 'row_meta_is_deleted_index')`, a.sysTable("_sync_schema_migrations")))
+		if _, err := session.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET is_deleted = 1 WHERE col_stamps_json LIKE ?`, a.sysTable("_sync_row_meta")), tombPattern); err != nil {
+			return fmt.Errorf("backfill is_deleted on _sync_row_meta: %w", err)
+		}
+		if err := markMig(2, "row_meta_is_deleted_index"); err != nil {
+			return err
+		}
 	}
 
 	// Migration 3: Add indexed owner_node_id column on _sync_row_meta for zero-intrusion TreeSync-managed row ownership.
-	if !hasMig(3) {
-		if !hasColumn("_sync_row_meta", "owner_node_id") {
-			if _, err := session.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN owner_node_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT 'TreeSync 边车托管的数据归属节点 ID'`, a.sysTable("_sync_row_meta"))); err != nil {
+	if ok, err := hasMig(3); err != nil {
+		return err
+	} else if !ok {
+		if exists, err := hasColumn("_sync_row_meta", "owner_node_id"); err != nil {
+			return err
+		} else if !exists {
+			if err := execIdempotentSchemaDDL(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN owner_node_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT 'TreeSync 边车托管的数据归属节点 ID'`, a.sysTable("_sync_row_meta"))); err != nil {
 				return fmt.Errorf("add owner_node_id column on _sync_row_meta: %w", err)
 			}
 		}
-		if !hasIndex("_sync_row_meta", "idx_row_meta_owner") {
+		if exists, err := hasIndex("_sync_row_meta", "idx_row_meta_owner"); err != nil {
+			return err
+		} else if !exists {
 			idxExpr := "(table_name, owner_node_id)"
 			if !a.serverInfo.SupportsLargePrefix {
 				// On MySQL 5.6 Antelope (767B limit), table_name may be VARCHAR(64) -> prefix 64 + 95 = 159 chars * 4 = 636B <= 767B!
 				idxExpr = "(table_name(64), owner_node_id(95))"
 			}
-			if _, err := session.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX idx_row_meta_owner ON %s %s`, a.sysTable("_sync_row_meta"), idxExpr)); err != nil {
+			if err := execIdempotentSchemaDDL(fmt.Sprintf(`CREATE INDEX idx_row_meta_owner ON %s %s`, a.sysTable("_sync_row_meta"), idxExpr)); err != nil {
 				return fmt.Errorf("create idx_row_meta_owner: %w", err)
 			}
 		}
-		_, _ = session.ExecContext(ctx, fmt.Sprintf(`INSERT IGNORE INTO %s(version, name) VALUES (3, 'row_meta_owner_node_id')`, a.sysTable("_sync_schema_migrations")))
+		if err := markMig(3, "row_meta_owner_node_id"); err != nil {
+			return err
+		}
 	}
 
 	// Migration 4: Ensure _sync_users and _sync_sessions exist for account-based Control Plane auth.
-	if !hasMig(4) {
+	if ok, err := hasMig(4); err != nil {
+		return err
+	} else if !ok {
 		authDDLs := []string{
 			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 				user_id VARCHAR(64) PRIMARY KEY COMMENT '用户唯一 ID（UUID）',
@@ -583,7 +788,73 @@ func (a *MySQLAdapter) runMySQLMigrations(ctx context.Context, session mysqlSour
 				return fmt.Errorf("create auth sidecar table: %w", err)
 			}
 		}
-		_, _ = session.ExecContext(ctx, fmt.Sprintf(`INSERT IGNORE INTO %s(version, name) VALUES (4, 'console_users_and_sessions')`, a.sysTable("_sync_schema_migrations")))
+		if err := markMig(4, "console_users_and_sessions"); err != nil {
+			return err
+		}
+	}
+
+	// Migration 5: Add graph-mode metadata columns (source_edge_id, origin_priority, last_origin_priority).
+	if ok, err := hasMig(5); err != nil {
+		return err
+	} else if !ok {
+		if exists, err := hasColumn("_sync_outbox", "source_edge_id"); err != nil {
+			return err
+		} else if !exists {
+			if err := execIdempotentSchemaDDL(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN source_edge_id VARCHAR(128) NOT NULL DEFAULT ''`, a.sysTable("_sync_outbox"))); err != nil {
+				return fmt.Errorf("add source_edge_id on _sync_outbox: %w", err)
+			}
+		}
+		if exists, err := hasColumn("_sync_outbox", "origin_priority"); err != nil {
+			return err
+		} else if !exists {
+			if err := execIdempotentSchemaDDL(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN origin_priority INT NOT NULL DEFAULT 0`, a.sysTable("_sync_outbox"))); err != nil {
+				return fmt.Errorf("add origin_priority on _sync_outbox: %w", err)
+			}
+		}
+		if exists, err := hasColumn("_sync_row_meta", "last_origin_priority"); err != nil {
+			return err
+		} else if !exists {
+			if err := execIdempotentSchemaDDL(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN last_origin_priority INT NOT NULL DEFAULT 0`, a.sysTable("_sync_row_meta"))); err != nil {
+				return fmt.Errorf("add last_origin_priority on _sync_row_meta: %w", err)
+			}
+		}
+		if err := markMig(5, "graph_edge_and_priority_columns"); err != nil {
+			return err
+		}
+	}
+
+	// Migration 6: Persist _sync_conflicts.remote_op and add composite audit/GC indexes.
+	if ok, err := hasMig(6); err != nil {
+		return err
+	} else if !ok {
+		if exists, err := hasColumn("_sync_conflicts", "remote_op"); err != nil {
+			return err
+		} else if !exists {
+			if err := execIdempotentSchemaDDL(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN remote_op VARCHAR(32) NOT NULL DEFAULT ''`, a.sysTable("_sync_conflicts"))); err != nil {
+				return fmt.Errorf("add remote_op on _sync_conflicts: %w", err)
+			}
+		}
+		v6Idxs := []struct {
+			table, name, ddl string
+		}{
+			{"_sync_conflicts", "idx_conflicts_status_created", fmt.Sprintf("CREATE INDEX idx_conflicts_status_created ON %s (status, created_at, conflict_id)", a.sysTable("_sync_conflicts"))},
+			{"_sync_outbox", "idx_outbox_created_seq", fmt.Sprintf("CREATE INDEX idx_outbox_created_seq ON %s (created_at, seq_id)", a.sysTable("_sync_outbox"))},
+			{"_sync_outbox", "idx_outbox_op_seq", fmt.Sprintf("CREATE INDEX idx_outbox_op_seq ON %s (op, seq_id)", a.sysTable("_sync_outbox"))},
+		}
+		for _, spec := range v6Idxs {
+			exists, err := hasIndex(spec.table, spec.name)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				if err := execIdempotentSchemaDDL(spec.ddl); err != nil {
+					return fmt.Errorf("create index %s on %s: %w", spec.name, spec.table, err)
+				}
+			}
+		}
+		if err := markMig(6, "conflicts_remote_op_and_audit_indexes"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -606,12 +877,17 @@ func (a *MySQLAdapter) InvalidateTableMetaCache(tableName string) {
 
 func (a *MySQLAdapter) ExecDDL(ctx context.Context, ddl string) error {
 	err := a.withLeaderDDL(ctx, func() error {
-		session, release, err := a.binlogSourceReader(ctx)
+		conn, err := a.db.Conn(ctx)
 		if err != nil {
 			return err
 		}
-		defer release()
-		_, err = session.ExecContext(ctx, ddl)
+		defer conn.Close()
+		if err := checkMySQLBinlogSource(ctx, conn); err != nil {
+			return err
+		}
+		resetTimeout := setMySQLBoundedLockWaitTimeout(ctx, conn)
+		defer resetTimeout()
+		_, err = conn.ExecContext(ctx, ddl)
 		return err
 	})
 	if err == nil {
@@ -623,7 +899,7 @@ func (a *MySQLAdapter) ExecDDL(ctx context.Context, ddl string) error {
 func (a *MySQLAdapter) ListTables(ctx context.Context) ([]string, error) {
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT TABLE_NAME FROM information_schema.TABLES
-		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME NOT LIKE '\_sync\_%'
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME NOT LIKE '!_sync!_%' ESCAPE '!'
 		ORDER BY TABLE_NAME`)
 	if err != nil {
 		return nil, err
@@ -649,6 +925,7 @@ func (a *MySQLAdapter) GetTableColumns(ctx context.Context, tableName string) ([
 		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
 		  AND UPPER(COALESCE(EXTRA, '')) NOT LIKE '%VIRTUAL GENERATED%'
 		  AND UPPER(COALESCE(EXTRA, '')) NOT LIKE '%STORED GENERATED%'
+		  AND UPPER(COALESCE(EXTRA, '')) NOT LIKE '%PERSISTENT GENERATED%'
 		ORDER BY ORDINAL_POSITION`, tableName)
 	if err != nil {
 		return nil, err
@@ -671,10 +948,13 @@ func (a *MySQLAdapter) GetTableColumnTypes(ctx context.Context, tableName string
 		return nil, err
 	}
 	rows, err := a.db.QueryContext(ctx, `
-		SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS
+		SELECT COLUMN_NAME,
+		       IF(LOWER(COALESCE(COLUMN_TYPE, '')) LIKE '%zerofill%', CONCAT(DATA_TYPE, ' zerofill'), DATA_TYPE)
+		FROM information_schema.COLUMNS
 		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
 		  AND UPPER(COALESCE(EXTRA, '')) NOT LIKE '%VIRTUAL GENERATED%'
 		  AND UPPER(COALESCE(EXTRA, '')) NOT LIKE '%STORED GENERATED%'
+		  AND UPPER(COALESCE(EXTRA, '')) NOT LIKE '%PERSISTENT GENERATED%'
 		ORDER BY ORDINAL_POSITION`, tableName)
 	if err != nil {
 		return nil, err
@@ -709,11 +989,30 @@ func BuildMySQLTriggerDDLsWithMetaDB(tableName, pkCol, metaDB string, cols []str
 }
 
 func mysqlPKExpr(prefix string, pkCols []string) string {
-	ref := func(c string) string {
-		if prefix != "" {
-			return fmt.Sprintf("CAST(%s.`%s` AS CHAR)", prefix, c)
+	return mysqlPKExprForCols(prefix, pkCols, nil)
+}
+
+func mysqlPKExprForCols(prefix string, pkCols []string, colInfos []ColumnInfo) string {
+	var binSet map[string]bool
+	if len(colInfos) > 0 {
+		for _, ci := range colInfos {
+			if ci.IsBinary() {
+				if binSet == nil {
+					binSet = make(map[string]bool)
+				}
+				binSet[strings.ToLower(ci.Name)] = true
+			}
 		}
-		return fmt.Sprintf("CAST(`%s` AS CHAR)", c)
+	}
+	ref := func(c string) string {
+		colRef := fmt.Sprintf("`%s`", c)
+		if prefix != "" {
+			colRef = fmt.Sprintf("%s.`%s`", prefix, c)
+		}
+		if binSet[strings.ToLower(c)] {
+			return fmt.Sprintf("CONCAT('base64:type252:', REPLACE(REPLACE(TO_BASE64(%s), CHAR(13 USING ascii), ''), CHAR(10 USING ascii), ''))", colRef)
+		}
+		return fmt.Sprintf("CAST(%s AS CHAR)", colRef)
 	}
 	if len(pkCols) == 1 {
 		return ref(pkCols[0])
@@ -751,23 +1050,38 @@ func normalizeTriggerSQL(s string) string {
 	return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
 }
 
+func mysqlTriggerNames(tableName, suffix string) (primary, alt string) {
+	primary = fmt.Sprintf("_sync_trg_%s_%s", tableName, suffix)
+	alt = primary + "_2"
+	if len(alt) <= 64 {
+		return primary, alt
+	}
+	sum := sha256.Sum256([]byte(tableName))
+	primary = fmt.Sprintf("_sync_trg_%s_%x_%s", tableName[:39], sum[:4], suffix)
+	alt = primary + "_2"
+	return primary, alt
+}
+
 func buildMySQLTriggerSpecsForInfo(tableName, pkCol, metaDB string, colInfos []ColumnInfo, info MySQLServerInfo) []mysqlTriggerSpec {
 	pkCols, err := ParsePrimaryKeys(pkCol)
 	if err != nil {
 		pkCols = []string{pkCol}
 	}
-	newPKExpr := mysqlPKExpr("NEW", pkCols)
-	oldPKExpr := mysqlPKExpr("OLD", pkCols)
-	newExpr := buildMySQLJSONExpr("NEW", colInfos, info.SupportsJSONObject)
-	oldExpr := buildMySQLJSONExpr("OLD", colInfos, info.SupportsJSONObject)
+	newPKExpr := mysqlPKExprForCols("NEW", pkCols, colInfos)
+	oldPKExpr := mysqlPKExprForCols("OLD", pkCols, colInfos)
+	newExpr := buildMySQLJSONExpr("NEW", colInfos, info)
+	oldExpr := buildMySQLJSONExpr("OLD", colInfos, info)
 	captureTable := qualifySystemTable(strings.TrimSpace(metaDB), "_sync_raw_capture")
+	aiPrimary, aiAlt := mysqlTriggerNames(tableName, "ai")
+	auPrimary, auAlt := mysqlTriggerNames(tableName, "au")
+	adPrimary, adAlt := mysqlTriggerNames(tableName, "ad")
 
 	return []mysqlTriggerSpec{
 		{
 			Suffix:      "ai",
 			Event:       "INSERT",
-			PrimaryName: fmt.Sprintf("_sync_trg_%s_ai", tableName),
-			AltName:     fmt.Sprintf("_sync_trg_%s_ai_2", tableName),
+			PrimaryName: aiPrimary,
+			AltName:     aiAlt,
 			Body: fmt.Sprintf(`BEGIN
 	IF @treesync_applying IS NULL THEN
 		INSERT INTO %s(table_name, op, pk_value, before_json, after_json)
@@ -778,8 +1092,8 @@ END`, captureTable, tableName, newPKExpr, newExpr),
 		{
 			Suffix:      "au",
 			Event:       "UPDATE",
-			PrimaryName: fmt.Sprintf("_sync_trg_%s_au", tableName),
-			AltName:     fmt.Sprintf("_sync_trg_%s_au_2", tableName),
+			PrimaryName: auPrimary,
+			AltName:     auAlt,
 			Body: fmt.Sprintf(`BEGIN
 	IF @treesync_applying IS NULL THEN
 		INSERT INTO %s(table_name, op, pk_value, before_json, after_json)
@@ -790,8 +1104,8 @@ END`, captureTable, tableName, newPKExpr, oldExpr, newExpr),
 		{
 			Suffix:      "ad",
 			Event:       "DELETE",
-			PrimaryName: fmt.Sprintf("_sync_trg_%s_ad", tableName),
-			AltName:     fmt.Sprintf("_sync_trg_%s_ad_2", tableName),
+			PrimaryName: adPrimary,
+			AltName:     adAlt,
 			Body: fmt.Sprintf(`BEGIN
 	IF @treesync_applying IS NULL THEN
 		INSERT INTO %s(table_name, op, pk_value, before_json, after_json)
@@ -826,7 +1140,15 @@ type installedMySQLTrigger struct {
 	Body   string
 }
 
-const mysqlTriggerGuard = " AND NOT EXISTS (SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME IN ("
+const mysqlTriggerGuardBase = " AND NOT EXISTS (SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = "
+
+func mysqlTriggerGuardPrefix(bizSchema string) string {
+	schemaExpr := "DATABASE()"
+	if bizSchema != "" && ValidateIdentifier(bizSchema) == nil {
+		schemaExpr = "'" + bizSchema + "'"
+	}
+	return mysqlTriggerGuardBase + schemaExpr + " AND TRIGGER_NAME IN ("
+}
 
 func mysqlTriggerGenerationPrefix(tableName string) string {
 	sum := sha256.Sum256([]byte(tableName))
@@ -836,8 +1158,8 @@ func mysqlTriggerGenerationPrefix(tableName string) string {
 func mysqlTriggerComparisonBody(tableName string, tr installedMySQLTrigger) string {
 	body := normalizeTriggerSQL(tr.Body)
 	const prefix = "BEGIN IF @treesync_applying IS NULL"
-	if strings.HasPrefix(tr.Name, mysqlTriggerGenerationPrefix(tableName)) && strings.HasPrefix(body, prefix+mysqlTriggerGuard) {
-		if _, rest, ok := strings.Cut(body[len(prefix+mysqlTriggerGuard):], ")) THEN "); ok {
+	if strings.HasPrefix(tr.Name, mysqlTriggerGenerationPrefix(tableName)) && strings.HasPrefix(body, prefix+mysqlTriggerGuardBase) {
+		if _, rest, ok := strings.Cut(body[len(prefix+mysqlTriggerGuardBase):], ")) THEN "); ok {
 			return prefix + " THEN " + rest
 		}
 	}
@@ -866,7 +1188,9 @@ func (a *MySQLAdapter) lockTriggerTable(ctx context.Context, tableName string) (
 		conn.Close()
 		return nil, nil, fmt.Errorf("cannot acquire mysql trigger update lock on %s: result=%v, error=%v", tableName, acquired, err)
 	}
+	resetTimeout := setMySQLBoundedLockWaitTimeout(ctx, conn)
 	return conn, func() {
+		resetTimeout()
 		releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		var released sql.NullInt64
@@ -978,9 +1302,8 @@ func (a *MySQLAdapter) ensureTriggers(ctx context.Context, rule *rules.SyncRule)
 		existing := installedByEvent[sp.Event]
 		wantNorm := normalizeTriggerSQL(sp.Body)
 
-		// 1. Check whether an already-installed trigger matches the exact desired body.
-		// If so, skip recreating it completely (zero DDL, zero lock, zero capture gap!)
-		// and only clean up any stale shadow trigger left by an interrupted previous cutover.
+		// 1. Check whether an already-installed trigger matches the exact desired body
+		// (stripping the cutover predecessor guard from `_sync_gen_*` triggers for comparison).
 		matchedName := ""
 		for _, tr := range existing {
 			if tr.Timing != "AFTER" {
@@ -1039,20 +1362,24 @@ func (a *MySQLAdapter) ensureTriggers(ctx context.Context, rule *rules.SyncRule)
 			return fmt.Errorf("mysql %s cannot safely replace the active %s trigger on %s online; pause business writes before rebuilding its capture triggers", a.serverInfo.RawVersion, sp.Event, rule.TableName)
 		}
 
-		// The new generation only captures once its last predecessor disappears.
-		// Trigger DDL serializes with table DML, and a crash after CREATE leaves the old capture active.
-		predecessors := make([]string, len(existing))
-		for i, tr := range existing {
-			predecessors[i] = "'" + tr.Name + "'"
+		// Zero-gap, zero-duplicate cutover on MySQL 5.7+/8.0/8.4/9.x:
+		//   Step 1: Install `_sync_gen_*` replacement guarded by NOT EXISTS(predecessors).
+		//           While any predecessor exists (including an interrupted cutover), ONLY the predecessor fires.
+		//   Step 2: Drop all predecessors; replacement immediately takes over with zero capture gap.
+		var bizSchema sql.NullString
+		_ = conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&bizSchema)
+		predecessors := make([]string, 0, len(existing))
+		for _, tr := range existing {
+			predecessors = append(predecessors, "'"+tr.Name+"'")
 		}
 		sort.Strings(predecessors)
-		guard := mysqlTriggerGuard + strings.Join(predecessors, ", ") + "))"
+		guard := mysqlTriggerGuardPrefix(bizSchema.String) + strings.Join(predecessors, ", ") + "))"
 		body := strings.Replace(sp.Body, "IF @treesync_applying IS NULL THEN", "IF @treesync_applying IS NULL"+guard+" THEN", 1)
 		newName := mysqlTriggerGenerationPrefix(rule.TableName) + sp.Suffix + "_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 		ddl := fmt.Sprintf("CREATE TRIGGER %s AFTER %s ON %s FOR EACH ROW\n%s",
 			quoteMySQLIdent(newName), sp.Event, quoteMySQLIdent(rule.TableName), body)
 		if _, err := conn.ExecContext(ctx, ddl); err != nil {
-			return fmt.Errorf("create shadow mysql trigger %s on %s: %w", newName, rule.TableName, err)
+			return fmt.Errorf("create replacement mysql trigger %s on %s: %w", newName, rule.TableName, err)
 		}
 		changed = true
 		for _, tr := range existing {
@@ -1144,12 +1471,15 @@ func quoteMySQLIdent(c string) string { return "`" + c + "`" }
 func mysqlPlaceholder(_ int) string   { return "?" }
 
 func (a *MySQLAdapter) cachedPKColTypes(ctx context.Context, tableName string) map[string]LogicalType {
+	now := time.Now()
 	if v, ok := a.pkTypeCache.Load(tableName); ok {
-		return v.(map[string]LogicalType)
+		if ent, ok := v.(cachedPKTypesEntry); ok && now.Before(ent.expiresAt) {
+			return ent.types
+		}
 	}
 	types := resolvePKColumnTypes(ctx, a, tableName)
 	if len(types) > 0 {
-		a.pkTypeCache.Store(tableName, types)
+		a.pkTypeCache.Store(tableName, cachedPKTypesEntry{types: types, expiresAt: now.Add(30 * time.Second)})
 	}
 	return types
 }
@@ -1324,7 +1654,7 @@ func resetMySQLApplyingSession(conn *sql.Conn) {
 			if closer, ok := driverConn.(io.Closer); ok {
 				_ = closer.Close()
 			}
-			return nil
+			return driver.ErrBadConn
 		})
 	}
 }
@@ -1443,39 +1773,48 @@ func (a *MySQLAdapter) getTableWriteMeta(ctx context.Context, tableName string, 
 		}
 	}
 
-	colTypes := make(map[string]string)
-	pkTypes := make(map[string]LogicalType)
-	rows, err := a.db.QueryContext(ctx, `
-		SELECT COLUMN_NAME, COLUMN_TYPE
-		FROM information_schema.COLUMNS
-		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-		ORDER BY ORDINAL_POSITION`, tableName)
+	v, err, _ := a.writeMetaSF.Do(tableName, func() (any, error) {
+		qCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		colTypes := make(map[string]string)
+		pkTypes := make(map[string]LogicalType)
+		rows, qErr := a.db.QueryContext(qCtx, `
+			SELECT COLUMN_NAME, COLUMN_TYPE
+			FROM information_schema.COLUMNS
+			WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+			ORDER BY ORDINAL_POSITION`, tableName)
+		if qErr != nil {
+			return mysqlTableWriteMeta{}, qErr
+		}
+		for rows.Next() {
+			var name, colType string
+			if sErr := rows.Scan(&name, &colType); sErr != nil {
+				rows.Close()
+				return mysqlTableWriteMeta{}, sErr
+			}
+			lower := strings.ToLower(name)
+			colTypes[lower] = colType
+			lt, _, _, _ := ClassifyRawSQLType(colType)
+			pkTypes[lower] = lt
+		}
+		if rErr := rows.Err(); rErr != nil {
+			rows.Close()
+			return mysqlTableWriteMeta{}, rErr
+		}
+		rows.Close()
+
+		fetchedAt := time.Now()
+		meta := mysqlTableWriteMeta{colTypes: colTypes, pkTypes: pkTypes, fetchedAt: fetchedAt}
+		if len(colTypes) > 0 {
+			a.writeMetaCache.Store(tableName, meta)
+			a.pkTypeCache.Store(tableName, cachedPKTypesEntry{types: pkTypes, expiresAt: fetchedAt.Add(mysqlTableWriteMetaTTL)})
+		}
+		return meta, nil
+	})
 	if err != nil {
 		return mysqlTableWriteMeta{}, err
 	}
-	for rows.Next() {
-		var name, colType string
-		if sErr := rows.Scan(&name, &colType); sErr != nil {
-			rows.Close()
-			return mysqlTableWriteMeta{}, sErr
-		}
-		lower := strings.ToLower(name)
-		colTypes[lower] = colType
-		lt, _, _, _ := ClassifyRawSQLType(colType)
-		pkTypes[lower] = lt
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return mysqlTableWriteMeta{}, err
-	}
-	rows.Close()
-
-	meta := mysqlTableWriteMeta{colTypes: colTypes, pkTypes: pkTypes, fetchedAt: now}
-	if len(colTypes) > 0 {
-		a.writeMetaCache.Store(tableName, meta)
-		a.pkTypeCache.Store(tableName, pkTypes)
-	}
-	return meta, nil
+	return v.(mysqlTableWriteMeta), nil
 }
 
 func isMySQLDuplicateKeyErr(err error) bool {
@@ -1583,28 +1922,30 @@ func execMySQLPKBoundUpsert(
 	sort.Strings(allCols)
 	sort.Strings(nonPKCols)
 
-	doUpdate := func() error {
+	doUpdate := func() (int64, error) {
 		if len(nonPKCols) == 0 {
-			return nil
+			return 1, nil
 		}
 		sets := make([]string, len(nonPKCols))
 		args := make([]any, 0, len(nonPKCols)+len(pkArgs))
 		for i, c := range nonPKCols {
 			bind, arg, err := mysqlWriteParameter(ctx, tx, row[c], colTypes[strings.ToLower(c)], loc, offsetTimestamp)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			sets[i] = quoteMySQLIdent(c) + " = " + bind
 			args = append(args, arg)
 		}
 		args = append(args, pkArgs...)
-		if _, uErr := tx.ExecContext(ctx, "UPDATE "+table+" SET "+strings.Join(sets, ", ")+" WHERE "+where, args...); uErr != nil {
+		res, uErr := tx.ExecContext(ctx, "UPDATE "+table+" SET "+strings.Join(sets, ", ")+" WHERE "+where, args...)
+		if uErr != nil {
 			if isMySQLDuplicateKeyErr(uErr) {
-				return fmt.Errorf("mysql secondary unique key conflict updating %s pk=%s (other row preserved): %w", tableName, pkVal, uErr)
+				return 0, fmt.Errorf("mysql secondary unique key conflict updating %s pk=%s (other row preserved): %w", tableName, pkVal, uErr)
 			}
-			return uErr
+			return 0, uErr
 		}
-		return nil
+		n, _ := res.RowsAffected()
+		return n, nil
 	}
 
 	var one int
@@ -1613,11 +1954,37 @@ func execMySQLPKBoundUpsert(
 		// Missing keys that share an InnoDB gap can be inserted concurrently.
 		// Locking every missing key first creates a gap/insert lock cycle.
 		err = tx.QueryRowContext(ctx, findPK, pkArgs...).Scan(&one)
-	}
-	if err == nil {
+		if err == nil {
+			if len(nonPKCols) == 0 {
+				// PK-only table (e.g. join/tag table): MUST verify live row presence under FOR UPDATE
+				// instead of trusting a stale MVCC snapshot so a concurrently deleted row is re-inserted!
+				err = tx.QueryRowContext(ctx, findPK+" FOR UPDATE", pkArgs...).Scan(&one)
+				if err == nil {
+					return nil
+				}
+			} else {
+				// Fast path (saves 1 RTT per updated row): try PK-bound UPDATE directly!
+				// If RowsAffected == 0 (identical values OR concurrent delete), verify under FOR UPDATE
+				// and re-run UPDATE if the row exists (guards READ COMMITTED delete+reinsert races!).
+				affected, uErr := doUpdate()
+				if uErr != nil {
+					return uErr
+				}
+				if affected > 0 {
+					return nil
+				}
+				err = tx.QueryRowContext(ctx, findPK+" FOR UPDATE", pkArgs...).Scan(&one)
+				if err == nil {
+					_, uErr = doUpdate()
+					return uErr
+				}
+			}
+		}
+	} else {
 		err = tx.QueryRowContext(ctx, findPK+" FOR UPDATE", pkArgs...).Scan(&one)
 		if err == nil {
-			return doUpdate()
+			_, uErr := doUpdate()
+			return uErr
 		}
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -1658,7 +2025,8 @@ func execMySQLPKBoundUpsert(
 	var existsNow int
 	chkErr := tx.QueryRowContext(ctx, findPK+" FOR UPDATE", pkArgs...).Scan(&existsNow)
 	if chkErr == nil {
-		return doUpdate()
+		_, uErr := doUpdate()
+		return uErr
 	}
 	if !errors.Is(chkErr, sql.ErrNoRows) {
 		return chkErr
@@ -1832,7 +2200,7 @@ func (a *MySQLAdapter) applyRemoteEventTxOnce(ctx context.Context, evt model.Syn
 			}
 		default:
 			if len(finalData) > 0 {
-				if err := execMySQLPKBoundUpsert(ctx, tx, evt.TableName, pkCols, evt.PKValue, finalData, pkTypes, writeMeta.colTypes, a.effectiveTimeLoc(), a.supportsOffsetTimestamp(), false); err != nil {
+				if err := execMySQLPKBoundUpsert(ctx, tx, evt.TableName, pkCols, evt.PKValue, finalData, pkTypes, writeMeta.colTypes, a.effectiveTimeLoc(), a.supportsOffsetTimestamp(), true); err != nil {
 					return false, err
 				}
 			}
@@ -1847,11 +2215,11 @@ func (a *MySQLAdapter) applyRemoteEventTxOnce(ctx context.Context, evt model.Syn
 		rowMetaTbl := a.sysTable("_sync_row_meta")
 		rowMetaUpsert := mysqlRowMetaUpsertClause(rowMetaTbl, a.serverInfo.SupportsUpsertRowAlias)
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-			INSERT INTO %s(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO %s(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_origin_priority, last_event_id, owner_node_id, col_stamps_json, is_deleted)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			%s`, rowMetaTbl, rowMetaUpsert),
 			newMeta.TableName, newMeta.PKValue, newMeta.LastHLC.String(),
-			newMeta.LastOriginNode, newMeta.LastOriginLevel, newMeta.LastEventID,
+			newMeta.LastOriginNode, newMeta.LastOriginLevel, newMeta.LastOriginPriority, newMeta.LastEventID,
 			newMeta.OwnerNodeID, marshalJSON(newMeta.ColStamps), isDel); err != nil {
 			return false, err
 		}
@@ -1907,18 +2275,18 @@ func (a *MySQLAdapter) MarkEventApplied(ctx context.Context, evt model.SyncEvent
 func mysqlRowMetaUpsertClause(rowMetaTable string, useRowAlias bool) string {
 	existingOwner := rowMetaTable + ".`owner_node_id`"
 	if useRowAlias {
-		return "AS `_ts_new` ON DUPLICATE KEY UPDATE `last_hlc` = `_ts_new`.`last_hlc`, `last_origin_node` = `_ts_new`.`last_origin_node`, `last_origin_level` = `_ts_new`.`last_origin_level`, `last_event_id` = `_ts_new`.`last_event_id`, `owner_node_id` = IF(`_ts_new`.`owner_node_id` != '', `_ts_new`.`owner_node_id`, " + existingOwner + "), `col_stamps_json` = `_ts_new`.`col_stamps_json`, `is_deleted` = `_ts_new`.`is_deleted`"
+		return "AS `_ts_new` ON DUPLICATE KEY UPDATE `last_hlc` = `_ts_new`.`last_hlc`, `last_origin_node` = `_ts_new`.`last_origin_node`, `last_origin_level` = `_ts_new`.`last_origin_level`, `last_origin_priority` = `_ts_new`.`last_origin_priority`, `last_event_id` = `_ts_new`.`last_event_id`, `owner_node_id` = IF(`_ts_new`.`owner_node_id` != '', `_ts_new`.`owner_node_id`, " + existingOwner + "), `col_stamps_json` = `_ts_new`.`col_stamps_json`, `is_deleted` = `_ts_new`.`is_deleted`"
 	}
-	return "ON DUPLICATE KEY UPDATE `last_hlc` = VALUES(`last_hlc`), `last_origin_node` = VALUES(`last_origin_node`), `last_origin_level` = VALUES(`last_origin_level`), `last_event_id` = VALUES(`last_event_id`), `owner_node_id` = IF(VALUES(`owner_node_id`) != '', VALUES(`owner_node_id`), " + existingOwner + "), `col_stamps_json` = VALUES(`col_stamps_json`), `is_deleted` = VALUES(`is_deleted`)"
+	return "ON DUPLICATE KEY UPDATE `last_hlc` = VALUES(`last_hlc`), `last_origin_node` = VALUES(`last_origin_node`), `last_origin_level` = VALUES(`last_origin_level`), `last_origin_priority` = VALUES(`last_origin_priority`), `last_event_id` = VALUES(`last_event_id`), `owner_node_id` = IF(VALUES(`owner_node_id`) != '', VALUES(`owner_node_id`), " + existingOwner + "), `col_stamps_json` = VALUES(`col_stamps_json`), `is_deleted` = VALUES(`is_deleted`)"
 }
 
 func (a *MySQLAdapter) GetRowMeta(ctx context.Context, tableName, pkVal string) (*conflict.RowMeta, error) {
 	var lastHLC, originNode, eventID, ownerNode, colJSON string
-	var originLevel int
+	var originLevel, originPriority int
 	err := a.db.QueryRowContext(ctx, fmt.Sprintf(`
-		SELECT last_hlc, last_origin_node, last_origin_level, last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
+		SELECT last_hlc, last_origin_node, last_origin_level, COALESCE(last_origin_priority,0), last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
 		FROM %s WHERE table_name = ? AND pk_value = ?`, a.sysTable("_sync_row_meta")), tableName, pkVal).
-		Scan(&lastHLC, &originNode, &originLevel, &eventID, &ownerNode, &colJSON)
+		Scan(&lastHLC, &originNode, &originLevel, &originPriority, &eventID, &ownerNode, &colJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1929,14 +2297,15 @@ func (a *MySQLAdapter) GetRowMeta(ctx context.Context, tableName, pkVal string) 
 	stamps := map[string]conflict.ColStamp{}
 	_ = json.Unmarshal([]byte(colJSON), &stamps)
 	return &conflict.RowMeta{
-		TableName:       tableName,
-		PKValue:         pkVal,
-		LastHLC:         ts,
-		LastOriginNode:  originNode,
-		LastOriginLevel: originLevel,
-		LastEventID:     eventID,
-		OwnerNodeID:     ownerNode,
-		ColStamps:       stamps,
+		TableName:          tableName,
+		PKValue:            pkVal,
+		LastHLC:            ts,
+		LastOriginNode:     originNode,
+		LastOriginLevel:    originLevel,
+		LastOriginPriority: originPriority,
+		LastEventID:        eventID,
+		OwnerNodeID:        ownerNode,
+		ColStamps:          stamps,
 	}, nil
 }
 
@@ -1949,11 +2318,11 @@ func (a *MySQLAdapter) UpsertRowMeta(ctx context.Context, meta *conflict.RowMeta
 	rowMetaUpsert := mysqlRowMetaUpsertClause(rowMetaTbl, a.serverInfo.SupportsUpsertRowAlias)
 	return RetryTransient(ctx, 4, func() error {
 		_, err := execLeaderWrite(ctx, a.db, a.sysTable("_sync_leader_lease"), "mysql", fmt.Sprintf(`
-			INSERT INTO %s(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO %s(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_origin_priority, last_event_id, owner_node_id, col_stamps_json, is_deleted)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			%s`, rowMetaTbl, rowMetaUpsert),
 			meta.TableName, meta.PKValue, meta.LastHLC.String(),
-			meta.LastOriginNode, meta.LastOriginLevel, meta.LastEventID,
+			meta.LastOriginNode, meta.LastOriginLevel, meta.LastOriginPriority, meta.LastEventID,
 			meta.OwnerNodeID, marshalJSON(meta.ColStamps), isDel)
 		return err
 	})
@@ -1978,7 +2347,7 @@ func (a *MySQLAdapter) FetchOutboxAfter(ctx context.Context, afterSeq int64, lim
 	rows, err := reader.QueryContext(ctx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       COALESCE(before_json,''), COALESCE(after_json,''), COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s WHERE seq_id > ? ORDER BY seq_id ASC LIMIT ?`, a.sysTable("_sync_outbox")), afterSeq, limit)
@@ -1998,7 +2367,7 @@ func (a *MySQLAdapter) FetchOutboxRange(ctx context.Context, afterSeq, maxSeq in
 	rows, err := reader.QueryContext(ctx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       COALESCE(before_json,''), COALESCE(after_json,''), COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s WHERE seq_id > ? AND seq_id <= ? ORDER BY seq_id ASC`, a.sysTable("_sync_outbox")), afterSeq, maxSeq)
@@ -2016,7 +2385,7 @@ func (a *MySQLAdapter) FetchRecentOutbox(ctx context.Context, limit int) ([]mode
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       COALESCE(before_json,''), COALESCE(after_json,''), COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s ORDER BY seq_id DESC LIMIT ?`, a.sysTable("_sync_outbox")), limit)
@@ -2074,17 +2443,23 @@ func (a *MySQLAdapter) SaveConflict(ctx context.Context, rec model.ConflictRecor
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now()
 	}
+	var resolvedArg any
+	resolvedExpr := "?"
+	if rec.ResolvedAt != nil && !rec.ResolvedAt.IsZero() {
+		resolvedExpr = "FROM_UNIXTIME(CAST(? AS DECIMAL(20,6)))"
+		resolvedArg = mysqlTimestampCutoffArg(*rec.ResolvedAt)
+	}
 	_, err := execLeaderWrite(ctx, a.db, a.sysTable("_sync_leader_lease"), "mysql", fmt.Sprintf(`
 		REPLACE INTO %s(
-			conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+			conflict_id, event_id, table_name, pk_column, pk_value, remote_op, owner_node_id, strategy, status,
 			local_json, remote_json, merged_json, local_hlc, remote_hlc, local_node, remote_node, remote_level,
 			resolution, summary, created_at, resolved_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.sysTable("_sync_conflicts")),
-		rec.ConflictID, rec.EventID, rec.TableName, rec.PKColumn, rec.PKValue, rec.OwnerNodeID,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FROM_UNIXTIME(CAST(? AS DECIMAL(20,6))), %s)`, a.sysTable("_sync_conflicts"), resolvedExpr),
+		rec.ConflictID, rec.EventID, rec.TableName, rec.PKColumn, rec.PKValue, rec.RemoteOp, rec.OwnerNodeID,
 		string(rec.Strategy), rec.Status,
 		marshalJSON(rec.LocalData), marshalJSON(rec.RemoteData), marshalJSON(rec.MergedData),
 		rec.LocalHLC, rec.RemoteHLC, rec.LocalNode, rec.RemoteNode, rec.RemoteLevel,
-		rec.Resolution, rec.Summary, rec.CreatedAt, rec.ResolvedAt)
+		rec.Resolution, rec.Summary, mysqlTimestampCutoffArg(rec.CreatedAt), resolvedArg)
 	return err
 }
 
@@ -2098,14 +2473,14 @@ func (a *MySQLAdapter) ListConflicts(ctx context.Context, status string, limit i
 	)
 	if status != "" && status != "ALL" {
 		rows, err = a.db.QueryContext(ctx, fmt.Sprintf(`
-			SELECT conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+			SELECT conflict_id, event_id, table_name, pk_column, pk_value, COALESCE(remote_op,''), owner_node_id, strategy, status,
 			       COALESCE(local_json,''), COALESCE(remote_json,''), COALESCE(merged_json,''),
 			       local_hlc, remote_hlc, local_node, remote_node, remote_level,
 			       resolution, COALESCE(summary,''), created_at, resolved_at
 			FROM %s WHERE status = ? ORDER BY created_at DESC LIMIT ?`, a.sysTable("_sync_conflicts")), status, limit)
 	} else {
 		rows, err = a.db.QueryContext(ctx, fmt.Sprintf(`
-			SELECT conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+			SELECT conflict_id, event_id, table_name, pk_column, pk_value, COALESCE(remote_op,''), owner_node_id, strategy, status,
 			       COALESCE(local_json,''), COALESCE(remote_json,''), COALESCE(merged_json,''),
 			       local_hlc, remote_hlc, local_node, remote_node, remote_level,
 			       resolution, COALESCE(summary,''), created_at, resolved_at
@@ -2120,7 +2495,7 @@ func (a *MySQLAdapter) ListConflicts(ctx context.Context, status string, limit i
 
 func (a *MySQLAdapter) GetConflict(ctx context.Context, conflictID string) (*model.ConflictRecord, error) {
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`
-		SELECT conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+		SELECT conflict_id, event_id, table_name, pk_column, pk_value, COALESCE(remote_op,''), owner_node_id, strategy, status,
 		       COALESCE(local_json,''), COALESCE(remote_json,''), COALESCE(merged_json,''),
 		       local_hlc, remote_hlc, local_node, remote_node, remote_level,
 		       resolution, COALESCE(summary,''), created_at, resolved_at
@@ -2155,8 +2530,8 @@ func (a *MySQLAdapter) SaveDLQ(ctx context.Context, rec model.DLQRecord) error {
 	}
 	_, err := execLeaderWrite(ctx, a.db, a.sysTable("_sync_leader_lease"), "mysql", fmt.Sprintf(`
 		REPLACE INTO %s(dlq_id, event_id, table_name, pk_value, payload_json, error_msg, retry_count, status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, a.sysTable("_sync_dlq")),
-		rec.DLQID, rec.EventID, rec.TableName, rec.PKValue, marshalJSON(rec.Payload), rec.ErrorMsg, rec.RetryCount, rec.Status, rec.CreatedAt)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, FROM_UNIXTIME(CAST(? AS DECIMAL(20,6))))`, a.sysTable("_sync_dlq")),
+		rec.DLQID, rec.EventID, rec.TableName, rec.PKValue, marshalJSON(rec.Payload), rec.ErrorMsg, rec.RetryCount, rec.Status, mysqlTimestampCutoffArg(rec.CreatedAt))
 	return err
 }
 
@@ -2301,17 +2676,18 @@ func (a *MySQLAdapter) PruneSidecar(ctx context.Context, policy SidecarPrunePoli
 	}
 	if !policy.AppliedBefore.IsZero() {
 		n, err := a.execChunkedDelete(ctx, chunk,
-			fmt.Sprintf(`DELETE FROM %s WHERE applied_at < ? LIMIT ?`, a.sysTable("_sync_applied_events")),
-			policy.AppliedBefore)
+			fmt.Sprintf(`DELETE FROM %s WHERE applied_at < FROM_UNIXTIME(CAST(? AS DECIMAL(20,6))) LIMIT ?`, a.sysTable("_sync_applied_events")),
+			mysqlTimestampCutoffArg(policy.AppliedBefore))
 		if err != nil {
 			return rep, err
 		}
 		rep.AppliedDeleted = n
 	}
 	if !policy.ConflictBefore.IsZero() {
+		cutoff := mysqlTimestampCutoffArg(policy.ConflictBefore)
 		n, err := a.execChunkedDelete(ctx, chunk,
-			fmt.Sprintf(`DELETE FROM %s WHERE status IN ('AUTO_RESOLVED', 'RESOLVED') AND ((resolved_at IS NOT NULL AND resolved_at < ?) OR (resolved_at IS NULL AND created_at < ?)) LIMIT ?`, a.sysTable("_sync_conflicts")),
-			policy.ConflictBefore, policy.ConflictBefore)
+			fmt.Sprintf(`DELETE FROM %s WHERE status IN ('AUTO_RESOLVED', 'RESOLVED') AND ((resolved_at IS NOT NULL AND resolved_at < FROM_UNIXTIME(CAST(? AS DECIMAL(20,6)))) OR (resolved_at IS NULL AND created_at < FROM_UNIXTIME(CAST(? AS DECIMAL(20,6))))) LIMIT ?`, a.sysTable("_sync_conflicts")),
+			cutoff, cutoff)
 		if err != nil {
 			return rep, err
 		}
@@ -2319,8 +2695,8 @@ func (a *MySQLAdapter) PruneSidecar(ctx context.Context, policy SidecarPrunePoli
 	}
 	if !policy.DLQBefore.IsZero() {
 		n, err := a.execChunkedDelete(ctx, chunk,
-			fmt.Sprintf(`DELETE FROM %s WHERE status IN ('RETRIED', 'DISMISSED') AND created_at < ? LIMIT ?`, a.sysTable("_sync_dlq")),
-			policy.DLQBefore)
+			fmt.Sprintf(`DELETE FROM %s WHERE status IN ('RETRIED', 'DISMISSED') AND created_at < FROM_UNIXTIME(CAST(? AS DECIMAL(20,6))) LIMIT ?`, a.sysTable("_sync_dlq")),
+			mysqlTimestampCutoffArg(policy.DLQBefore))
 		if err != nil {
 			return rep, err
 		}
@@ -2329,8 +2705,8 @@ func (a *MySQLAdapter) PruneSidecar(ctx context.Context, policy SidecarPrunePoli
 	if !policy.TombstoneBefore.IsZero() {
 		// Uses composite index idx_row_meta_deleted_updated(is_deleted, updated_at) -> ZERO active-row scan/lock!
 		n, err := a.execChunkedDelete(ctx, chunk,
-			fmt.Sprintf(`DELETE FROM %s WHERE is_deleted = 1 AND updated_at < ? LIMIT ?`, a.sysTable("_sync_row_meta")),
-			policy.TombstoneBefore)
+			fmt.Sprintf(`DELETE FROM %s WHERE is_deleted = 1 AND updated_at < FROM_UNIXTIME(CAST(? AS DECIMAL(20,6))) LIMIT ?`, a.sysTable("_sync_row_meta")),
+			mysqlTimestampCutoffArg(policy.TombstoneBefore))
 		if err != nil {
 			return rep, err
 		}
@@ -2353,7 +2729,13 @@ func (a *MySQLAdapter) TryAcquireOrRenewLeaseAt(ctx context.Context, leaseKey, h
 	var acquired bool
 	var term int64
 	err := RetryTransient(ctx, 3, func() error {
-		tx, err := a.db.BeginTx(ctx, nil)
+		conn, err := a.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -2392,18 +2774,39 @@ func (a *MySQLAdapter) TryAcquireOrRenewLeaseAt(ctx context.Context, leaseKey, h
 			}
 		}
 
-		// Lock the existing lease row exclusively (FOR UPDATE) instead of relying on MySQL's
-		// UPDATE RowsAffected() semantics, which returns 0 when renewing within the same millisecond/second
-		// with an unchanged expires_at_ms value (would otherwise falsely cause leader step-down flapping!).
+		// Lock the existing lease row exclusively (FOR UPDATE) and read DB clock AFTER lock acquisition
+		// so blocking on a contender's lock can never leave us with a stale pre-lock `now`!
 		var curHolder string
 		var curTerm, curExpires int64
-		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
-			SELECT holder_id, fencing_term, expires_at_ms
-			FROM %s WHERE lease_key = ? FOR UPDATE`, tbl), leaseKey).Scan(&curHolder, &curTerm, &curExpires); err != nil {
-			if errors.Is(err, sql.ErrNoRows) && termFloor > 0 {
-				return fmt.Errorf("%w: migrated lease row is missing", ErrMySQLHASourceUnverified)
+		if nowMs <= 0 {
+			var postLockNow int64
+			if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+				SELECT holder_id, fencing_term, expires_at_ms, %s
+				FROM %s WHERE lease_key = ? FOR UPDATE`, mysqlLeaseClockMillis, tbl), leaseKey).Scan(&curHolder, &curTerm, &curExpires, &postLockNow); err != nil {
+				if errors.Is(err, sql.ErrNoRows) && termFloor > 0 {
+					return fmt.Errorf("%w: migrated lease row is missing", ErrMySQLHASourceUnverified)
+				}
+				// Fallback for older MySQL/MariaDB lacking fractional UNIX_TIMESTAMP(3)
+				if err2 := tx.QueryRowContext(ctx, fmt.Sprintf(`
+					SELECT holder_id, fencing_term, expires_at_ms, UNIX_TIMESTAMP() * 1000
+					FROM %s WHERE lease_key = ? FOR UPDATE`, tbl), leaseKey).Scan(&curHolder, &curTerm, &curExpires, &postLockNow); err2 != nil {
+					if errors.Is(err2, sql.ErrNoRows) && termFloor > 0 {
+						return fmt.Errorf("%w: migrated lease row is missing", ErrMySQLHASourceUnverified)
+					}
+					return err2
+				}
 			}
-			return err
+			now = postLockNow
+			expiresAt = now + ttlMs
+		} else {
+			if err := tx.QueryRowContext(ctx, fmt.Sprintf(`
+				SELECT holder_id, fencing_term, expires_at_ms
+				FROM %s WHERE lease_key = ? FOR UPDATE`, tbl), leaseKey).Scan(&curHolder, &curTerm, &curExpires); err != nil {
+				if errors.Is(err, sql.ErrNoRows) && termFloor > 0 {
+					return fmt.Errorf("%w: migrated lease row is missing", ErrMySQLHASourceUnverified)
+				}
+				return err
+			}
 		}
 		if curTerm < termFloor || (termFloor > 0 && curTerm == termFloor && (curHolder != "" || curExpires != 0)) {
 			return fmt.Errorf("%w: lease row precedes or disagrees with the migrated term", ErrMySQLHASourceUnverified)
@@ -2421,13 +2824,49 @@ func (a *MySQLAdapter) TryAcquireOrRenewLeaseAt(ctx context.Context, leaseKey, h
 			return nil
 		}
 
+		// Treat as same-term renewal ONLY when the exact same holder renews an UNEXPIRED lease.
+		// If the lease already expired (curExpires <= now), increment fencing_term even for the same
+		// holderID so zombie in-flight transactions from the expired leadership epoch remain fenced!
 		nextTerm := curTerm
 		nextExpires := expiresAt
-		if curHolder == holderID {
+		if curHolder == holderID && curExpires > now {
 			if curExpires > nextExpires {
 				nextExpires = curExpires
 			}
 		} else {
+			// On takeover (different holder or post-expiry re-acquisition), coordinate with any
+			// in-flight HA DDL advisory lock held by the outgoing leader so a standby never overtakes
+			// an active DDL mid-execution, while never blocking the active leader's own renewals.
+			if curHolder != "" {
+				ddlKey := mysqlDDLLockKey(a.metaDB, leaseKey)
+				var ddlFree sql.NullInt64
+				if err := tx.QueryRowContext(ctx, "SELECT GET_LOCK(?, 2)", ddlKey).Scan(&ddlFree); err != nil {
+					// If ctx canceled right as MySQL granted GET_LOCK, discard this pooled conn so the
+					// session advisory lock cannot leak back into a.db!
+					_ = tx.Rollback()
+					tx = nil
+					_ = conn.Raw(func(_ any) error { return driver.ErrBadConn })
+					return err
+				}
+				if ddlFree.Int64 != 1 {
+					if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+						return err
+					}
+					tx = nil
+					acquired, term = false, curTerm
+					return nil
+				}
+				relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				var released sql.NullInt64
+				relErr := tx.QueryRowContext(relCtx, "SELECT RELEASE_LOCK(?)", ddlKey).Scan(&released)
+				relCancel()
+				if relErr != nil || released.Int64 != 1 {
+					_ = tx.Rollback()
+					tx = nil
+					_ = conn.Raw(func(_ any) error { return driver.ErrBadConn })
+					return fmt.Errorf("release MySQL HA DDL takeover probe lock: %w", relErr)
+				}
+			}
 			if curTerm == math.MaxInt64 {
 				return fmt.Errorf("%w: MySQL lease fencing term is exhausted", ErrLeaseFenced)
 			}

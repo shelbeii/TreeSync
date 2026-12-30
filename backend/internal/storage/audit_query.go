@@ -13,6 +13,7 @@ const (
 	DefaultAuditPageSize = 20
 	MaxAuditPageSize     = 200
 	MaxAuditQueryWindow  = 1000
+	MaxAuditOffset       = 100000
 	AuditSearchTimeout   = 5 * time.Second
 )
 
@@ -85,22 +86,26 @@ func NormalizeAuditLimit(limit, defaultLimit, maxLimit int) int {
 	return limit
 }
 
-// NormalizeAuditOffset ensures offset is non-negative.
+// NormalizeAuditOffset clamps offset into [0, MaxAuditOffset] to prevent unbounded OFFSET scans.
 func NormalizeAuditOffset(offset int) int {
 	if offset < 0 {
 		return 0
+	}
+	if offset > MaxAuditOffset {
+		return MaxAuditOffset
 	}
 	return offset
 }
 
 func withAuditSearchTimeout(ctx context.Context, search string) (context.Context, context.CancelFunc) {
-	if strings.TrimSpace(search) == "" {
+	timeout := 15 * time.Second
+	if strings.TrimSpace(search) != "" {
+		timeout = AuditSearchTimeout
+	}
+	if dl, hasDL := ctx.Deadline(); hasDL && time.Until(dl) <= timeout {
 		return ctx, func() {}
 	}
-	if dl, hasDL := ctx.Deadline(); hasDL && time.Until(dl) <= AuditSearchTimeout {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, AuditSearchTimeout)
+	return context.WithTimeout(ctx, timeout)
 }
 
 // QueryConflictsPaged runs a filtered, paginated conflict query against any DBAdapter.

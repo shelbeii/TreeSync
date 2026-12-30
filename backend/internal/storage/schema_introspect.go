@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"regexp"
 	"sort"
@@ -165,9 +166,9 @@ var (
 	rePlainNum             = regexp.MustCompile(`^-?\d+(?:\.\d+)?$`)
 	reCurrentTimestampFSP  = regexp.MustCompile(`^CURRENT_TIMESTAMP\([0-6]\)$`)
 	reMySQLOnUpdateTS      = regexp.MustCompile(`(?i)\bon\s+update\s+(current_timestamp(?:\([0-6]\))?)`)
-	reMySQLIntType         = regexp.MustCompile(`^(tinyint|smallint|mediumint|int|bigint)(?:\(\d{1,3}\))?(?:\s+unsigned)?$`)
-	reMySQLDecimalType     = regexp.MustCompile(`^decimal\((\d{1,2})(?:,(\d{1,2}))?\)(?:\s+unsigned)?$`)
-	reMySQLFloatType       = regexp.MustCompile(`^(float|double)(?:\(\d{1,2},\d{1,2}\))?(?:\s+unsigned)?$`)
+	reMySQLIntType         = regexp.MustCompile(`^(tinyint|smallint|mediumint|int|bigint)(?:\(\d{1,3}\))?(?:\s+unsigned)?(?:\s+zerofill)?$`)
+	reMySQLDecimalType     = regexp.MustCompile(`^decimal\((\d{1,2})(?:,(\d{1,2}))?\)(?:\s+unsigned)?(?:\s+zerofill)?$`)
+	reMySQLFloatType       = regexp.MustCompile(`^(float|double)(?:\(\d{1,2},\d{1,2}\))?(?:\s+unsigned)?(?:\s+zerofill)?$`)
 	reMySQLCharType        = regexp.MustCompile(`^(char|varchar)\((\d{1,5})\)$`)
 	reMySQLBinaryType      = regexp.MustCompile(`^(binary|varbinary)\((\d{1,5})\)$`)
 	reMySQLTemporalType    = regexp.MustCompile(`^(datetime|timestamp|time)(?:\(([0-6])\))?$`)
@@ -213,6 +214,8 @@ func ClassifyRawSQLType(rawType string) (lt LogicalType, maxLen, precision, scal
 	case base == "int" || base == "integer" || base == "int4" || base == "int2" ||
 		base == "smallint" || base == "mediumint" || base == "tinyint" || base == "serial" || base == "smallserial":
 		return LogicalInt, 0, 0, 0
+	case base == "decimal_text":
+		return LogicalDecimal, 0, 0, 0
 	case base == "decimal" || base == "dec" || base == "numeric" || base == "fixed" || base == "money":
 		if precision <= 0 {
 			precision = 18
@@ -227,6 +230,15 @@ func ClassifyRawSQLType(rawType string) (lt LogicalType, maxLen, precision, scal
 		return LogicalDate, 0, 0, 0
 	case strings.HasPrefix(base, "datetime") || strings.HasPrefix(base, "timestamp"):
 		return LogicalDateTime, 0, 0, 0
+	case base == "time" || base == "timetz" || strings.HasPrefix(base, "time "):
+		return LogicalString, 32, 0, 0
+	case base == "interval" || strings.HasPrefix(base, "interval "):
+		return LogicalString, 64, 0, 0
+	case base == "bit" || base == "bit varying" || base == "varbit":
+		if maxLen < 16 {
+			maxLen = 16
+		}
+		return LogicalString, maxLen, 0, 0
 	case strings.Contains(base, "blob") || base == "bytea" || base == "binary" || base == "varbinary":
 		return LogicalBytes, maxLen, 0, 0
 	case base == "uuid":
@@ -246,6 +258,26 @@ func ClassifyRawSQLType(rawType string) (lt LogicalType, maxLen, precision, scal
 	}
 }
 
+// stripPGDefaultTypeCast removes a PostgreSQL `::type` cast suffix only when it occurs
+// outside single-quoted string literals (preserving literals like `'foo::bar'`).
+func stripPGDefaultTypeCast(s string) string {
+	inQuote := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\'' {
+			if inQuote && i+1 < len(s) && s[i+1] == '\'' {
+				i++ // escaped ''
+				continue
+			}
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && i+1 < len(s) && s[i] == ':' && s[i+1] == ':' {
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return s
+}
+
 // NormalizeSafeDefault extracts only cross-database portable scalar defaults (numbers, booleans,
 // simple quoted strings, CURRENT_TIMESTAMP). Dialect-specific expressions (nextval, uuid(), etc.) return "".
 func NormalizeSafeDefault(raw string, lt LogicalType) string {
@@ -258,8 +290,9 @@ func NormalizeSafeDefault(raw string, lt LogicalType) string {
 		return ""
 	}
 	// Strip PostgreSQL type cast suffix such as `'OPEN'::character varying` or `0::numeric`
-	if idx := strings.Index(s, "::"); idx > 0 {
-		s = strings.TrimSpace(s[:idx])
+	// only when `::` appears outside single-quoted string literals.
+	if stripped := stripPGDefaultTypeCast(s); stripped != s && stripped != "" {
+		s = stripped
 		upper = strings.ToUpper(s)
 	}
 	// Reject function calls / sequences except standard CURRENT_TIMESTAMP[(0-6)] / NOW()
@@ -278,16 +311,26 @@ func NormalizeSafeDefault(raw string, lt LogicalType) string {
 	if strings.Contains(s, "(") || strings.Contains(s, ")") {
 		return ""
 	}
-	// Boolean literals
-	switch upper {
-	case "TRUE":
-		return "true"
-	case "FALSE":
-		return "false"
+	// Boolean literals — ONLY for LogicalBool so VARCHAR DEFAULT 'true'/'false' stays quoted!
+	if lt == LogicalBool {
+		switch upper {
+		case "TRUE":
+			return "true"
+		case "FALSE":
+			return "false"
+		}
 	}
-	// Simple numeric literal
-	if rePlainNum.MatchString(s) {
+	// Simple numeric literal — ONLY for numeric/bool types so VARCHAR DEFAULT '007' keeps quotes & leading zeros!
+	if (lt == LogicalInt || lt == LogicalBigInt || lt == LogicalFloat || lt == LogicalDecimal || lt == LogicalBool) && rePlainNum.MatchString(s) {
 		return s
+	}
+	// Filter legacy MySQL zero-dates (0000-00-00 / 0000-00-00 00:00:00, both quoted and unquoted)
+	// which fail on PostgreSQL & strict MySQL 8.
+	if lt == LogicalDate || lt == LogicalDateTime {
+		unquoted := strings.TrimSpace(strings.Trim(s, "'"))
+		if strings.HasPrefix(unquoted, "0000-00-00") {
+			return ""
+		}
 	}
 	// Single-quoted string literal: strictly validate inner quotes & reject malformed/unclosed quotes & SQL injection tokens!
 	if strings.HasPrefix(s, "'") || strings.HasSuffix(s, "'") {
@@ -314,10 +357,10 @@ func NormalizeSafeDefault(raw string, lt LogicalType) string {
 		return s
 	}
 	// Bare unquoted string from MySQL information_schema.COLUMN_DEFAULT (which omits surrounding quotes!)
+	// Reject backslashes (consistent with quoted branch above) so NormalizeSafeDefault is strictly idempotent.
 	if lt == LogicalString || lt == LogicalText || lt == LogicalDate || lt == LogicalDateTime || lt == LogicalJSON {
-		if !strings.ContainsAny(s, ";\r\n\x00") && !strings.Contains(s, "--") && !strings.Contains(s, "/*") {
-			escaped := strings.ReplaceAll(s, "\\", "\\\\")
-			escaped = strings.ReplaceAll(escaped, "'", "''")
+		if !strings.ContainsAny(s, ";\r\n\x00\\") && !strings.Contains(s, "--") && !strings.Contains(s, "/*") {
+			escaped := strings.ReplaceAll(s, "'", "''")
 			return "'" + escaped + "'"
 		}
 	}
@@ -609,8 +652,11 @@ func IsSafeColumnWidening(src, tgt ColumnSchema, isPK bool) bool {
 	case src.LogicalType == LogicalDateTime && tgt.LogicalType == LogicalDateTime:
 		srcKind, srcFSP := temporalKindAndFSP(src)
 		tgtKind, tgtFSP := temporalKindAndFSP(tgt)
-		// Avoid silent TIMESTAMP <-> DATETIME conversion on homogeneous MySQL (timezone semantics differ).
-		if srcKind != "" && tgtKind != "" && srcKind != tgtKind {
+		// Avoid silent TIMESTAMP <-> DATETIME conversion on homogeneous MySQL (timezone semantics differ),
+		// while permitting cross-dialect fractional-second widening on PostgreSQL timestamp/timestamptz targets.
+		tgtRawLower := strings.ToLower(strings.TrimSpace(tgt.RawType))
+		isPGTarget := strings.Contains(tgtRawLower, "time zone") || strings.HasPrefix(tgtRawLower, "timestamptz")
+		if !isPGTarget && srcKind != "" && tgtKind != "" && srcKind != tgtKind {
 			return false
 		}
 		if srcFSP > tgtFSP {
@@ -976,7 +1022,13 @@ func SortTablesByFKDeps(tables []string, deps map[string][]string) ([]string, bo
 // ComputeFKLevels assigns each table a topological depth level (0 = no parents, 1 = depends on level 0, etc.).
 // Used by FK-safe batch replay: UPSERTs execute level 0 -> maxLevel, DELETEs execute maxLevel -> 0.
 func ComputeFKLevels(tables []string, deps map[string][]string) map[string]int {
-	ordered, _ := SortTablesByFKDeps(tables, deps)
+	levels, _ := ComputeFKLevelsChecked(tables, deps)
+	return levels
+}
+
+// ComputeFKLevelsChecked is like ComputeFKLevels and additionally reports whether a multi-table FK cycle exists.
+func ComputeFKLevelsChecked(tables []string, deps map[string][]string) (map[string]int, bool) {
+	ordered, hasCycle := SortTablesByFKDeps(tables, deps)
 	set := make(map[string]bool, len(ordered))
 	for _, t := range ordered {
 		set[t] = true
@@ -994,7 +1046,7 @@ func ComputeFKLevels(tables []string, deps map[string][]string) map[string]int {
 		}
 		levels[tbl] = lvl
 	}
-	return levels
+	return levels, hasCycle
 }
 
 func safeZeroDefaultSQL(lt LogicalType, dialect string) string {
@@ -1142,7 +1194,12 @@ func BuildMySQLCreateTableDDL(info MySQLServerInfo, schema *TableSchema) ([]stri
 			continue
 		}
 		idxType := strings.ToUpper(strings.TrimSpace(idx.IndexType))
+		maxIndexBytes := 3072
+		if !info.SupportsLargePrefix {
+			maxIndexBytes = 767
+		}
 		valid := true
+		synthesizedPrefix := false
 		qCols := make([]string, len(idx.Columns))
 		for i, c := range idx.Columns {
 			if ValidateIdentifier(c) != nil || !activeCols[strings.ToLower(c)] {
@@ -1155,21 +1212,53 @@ func BuildMySQLCreateTableDDL(info MySQLServerInfo, schema *TableSchema) ([]stri
 				valid = false
 				break
 			}
-			subPart := 0
+			origSubPart := 0
 			if i < len(idx.SubParts) && idx.SubParts[i] > 0 {
-				subPart = idx.SubParts[i]
+				origSubPart = idx.SubParts[i]
 			}
-			if idxType != "FULLTEXT" && idxType != "SPATIAL" && mysqlTypeRequiresIndexPrefix(colTypeUpper) {
-				maxPrefix := 255
-				if !info.SupportsLargePrefix {
-					maxPrefix = 191 / max(1, len(idx.Columns))
+			subPart := origSubPart
+			if idxType != "FULLTEXT" && idxType != "SPATIAL" {
+				perColMaxBytes := maxIndexBytes / max(1, len(idx.Columns))
+				if mysqlTypeRequiresIndexPrefix(colTypeUpper) {
+					maxPrefix := perColMaxBytes / 4
+					if strings.Contains(colTypeUpper, "BLOB") {
+						maxPrefix = perColMaxBytes
+					}
+					if maxPrefix > 255 {
+						maxPrefix = 255
+					}
 					if maxPrefix < 32 {
 						maxPrefix = 32
 					}
+					if subPart <= 0 || subPart > maxPrefix {
+						subPart = maxPrefix
+					}
+				} else if strings.HasPrefix(colTypeUpper, "VARCHAR(") || strings.HasPrefix(colTypeUpper, "CHAR(") ||
+					strings.HasPrefix(colTypeUpper, "VARBINARY(") || strings.HasPrefix(colTypeUpper, "BINARY(") {
+					isBinary := strings.HasPrefix(colTypeUpper, "VARBINARY(") || strings.HasPrefix(colTypeUpper, "BINARY(")
+					bytesPerUnit := 4 // utf8mb4
+					if isBinary {
+						bytesPerUnit = 1
+					}
+					maxUnits := perColMaxBytes / bytesPerUnit
+					if maxUnits < 32 {
+						maxUnits = 32
+					}
+					declaredLen := parseParenLen(colTypeUpper)
+					if subPart > 0 {
+						if subPart > maxUnits {
+							subPart = maxUnits
+						}
+						if declaredLen > 0 && subPart >= declaredLen {
+							subPart = 0
+						}
+					} else if declaredLen > maxUnits {
+						subPart = maxUnits
+					}
 				}
-				if subPart <= 0 || (!info.SupportsLargePrefix && subPart > maxPrefix) {
-					subPart = maxPrefix
-				}
+			}
+			if origSubPart == 0 && subPart > 0 {
+				synthesizedPrefix = true
 			}
 			if subPart > 0 && idxType != "FULLTEXT" && idxType != "SPATIAL" {
 				qCols[i] = fmt.Sprintf("`%s`(%d)", c, subPart)
@@ -1185,9 +1274,11 @@ func BuildMySQLCreateTableDDL(info MySQLServerInfo, schema *TableSchema) ([]stri
 			colDefs = append(colDefs, fmt.Sprintf("FULLTEXT KEY `%s` (%s)", idx.Name, strings.Join(qCols, ", ")))
 		case idxType == "SPATIAL":
 			colDefs = append(colDefs, fmt.Sprintf("SPATIAL KEY `%s` (%s)", idx.Name, strings.Join(qCols, ", ")))
-		case idx.Unique:
+		case idx.Unique && !synthesizedPrefix:
 			colDefs = append(colDefs, fmt.Sprintf("UNIQUE KEY `%s` (%s)", idx.Name, strings.Join(qCols, ", ")))
 		default:
+			// Downgrade synthesized prefix UNIQUE indexes to non-unique KEY so target never rejects
+			// distinct source rows that share the same 191/255-char prefix (ERROR 1062).
 			colDefs = append(colDefs, fmt.Sprintf("KEY `%s` (%s)", idx.Name, strings.Join(qCols, ", ")))
 		}
 	}
@@ -1265,7 +1356,22 @@ func BuildMySQLModifyColumnDDL(info MySQLServerInfo, sourceDriver, tableName str
 	if merged.OnUpdate == "" {
 		merged.OnUpdate = targetCol.OnUpdate
 	}
-	def, _, err := buildMySQLColDefWithType(info, sourceDriver, merged, false, false, 1, false)
+	effDriver := sourceDriver
+	if isExplicitForeignDriver(sourceDriver) && targetCol.LogicalType == LogicalDateTime && desiredCol.LogicalType == LogicalDateTime {
+		if tgtKind, _ := temporalKindAndFSP(targetCol); tgtKind == "timestamp" {
+			_, desiredFSP := temporalKindAndFSP(desiredCol)
+			if desiredFSP > 6 {
+				desiredFSP = 6
+			}
+			if desiredFSP > 0 {
+				merged.RawType = fmt.Sprintf("timestamp(%d)", desiredFSP)
+			} else {
+				merged.RawType = "timestamp"
+			}
+			effDriver = ""
+		}
+	}
+	def, _, err := buildMySQLColDefWithType(info, effDriver, merged, false, false, 1, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1301,10 +1407,11 @@ func validateMySQLEnumOrSet(raw string) (string, bool) {
 	default:
 		return "", false
 	}
-	if rest == "" || strings.ContainsAny(rest, ";\r\n\x00") || strings.Contains(rest, "--") || strings.Contains(rest, "/*") {
+	if rest == "" || strings.ContainsAny(rest, ";\r\n\x00\\") || strings.Contains(rest, "--") || strings.Contains(rest, "/*") {
 		return "", false
 	}
-	// Strictly parse comma-separated single-quoted literals.
+	// Strictly parse comma-separated ANSI single-quoted literals (reject backslashes so
+	// MySQL sql_mode=NO_BACKSLASH_ESCAPES can never reinterpret \' as a literal closing quote!).
 	i := 0
 	count := 0
 	for i < len(rest) {
@@ -1317,13 +1424,6 @@ func validateMySQLEnumOrSet(raw string) (string, bool) {
 		i++
 		closed := false
 		for i < len(rest) {
-			if rest[i] == '\\' {
-				if i+1 >= len(rest) {
-					return "", false
-				}
-				i += 2
-				continue
-			}
 			if rest[i] == '\'' {
 				if i+1 < len(rest) && rest[i+1] == '\'' {
 					i += 2
@@ -1399,7 +1499,9 @@ func sanitizeMySQLNativeType(info MySQLServerInfo, sourceDriver string, col Colu
 	}
 
 	if reMySQLIntType.MatchString(lower) {
-		return strings.ToUpper(lower), true
+		// Strip deprecated ZEROFILL while preserving UNSIGNED so MySQL 8.0/8.4/9.x DDL never silently drops UNSIGNED.
+		clean := strings.TrimSpace(strings.TrimSuffix(lower, "zerofill"))
+		return strings.ToUpper(clean), true
 	}
 	if m := reMySQLDecimalType.FindStringSubmatch(lower); len(m) >= 2 {
 		p, _ := strconv.Atoi(m[1])
@@ -1408,11 +1510,13 @@ func sanitizeMySQLNativeType(info MySQLServerInfo, sourceDriver string, col Colu
 			s, _ = strconv.Atoi(m[2])
 		}
 		if p >= 1 && p <= 65 && s >= 0 && s <= p && s <= 30 {
-			return strings.ToUpper(lower), true
+			clean := strings.TrimSpace(strings.TrimSuffix(lower, "zerofill"))
+			return strings.ToUpper(clean), true
 		}
 	}
 	if reMySQLFloatType.MatchString(lower) {
-		return strings.ToUpper(lower), true
+		clean := strings.TrimSpace(strings.TrimSuffix(lower, "zerofill"))
+		return strings.ToUpper(clean), true
 	}
 	if m := reMySQLCharType.FindStringSubmatch(lower); len(m) == 3 {
 		kw := strings.ToUpper(m[1])
@@ -1445,6 +1549,22 @@ func sanitizeMySQLNativeType(info MySQLServerInfo, sourceDriver string, col Colu
 			maxAllowed = 255
 		}
 		if n >= 1 && n <= maxAllowed {
+			if isIndexedKey {
+				maxKeyBytes := 3072
+				if !info.SupportsLargePrefix {
+					maxKeyBytes = 767
+				}
+				limit := maxKeyBytes
+				if isPK && pkCount > 1 {
+					limit = maxKeyBytes / pkCount
+					if limit < 32 {
+						limit = 32
+					}
+				}
+				if n > limit {
+					n = limit
+				}
+			}
 			return fmt.Sprintf("%s(%d)", kw, n), true
 		}
 	}
@@ -1471,6 +1591,48 @@ func buildMySQLColDef(info MySQLServerInfo, col ColumnSchema, isPK, isIndexedKey
 	return def, err
 }
 
+func alignMySQLCurrentTimestampFSP(expr, upperSQLType string) string {
+	upperExpr := strings.ToUpper(strings.TrimSpace(expr))
+	if !strings.HasPrefix(upperExpr, "CURRENT_TIMESTAMP") {
+		return expr
+	}
+	if !strings.HasPrefix(upperSQLType, "DATETIME") && !strings.HasPrefix(upperSQLType, "TIMESTAMP") {
+		return expr
+	}
+	fsp := parseParenLen(upperSQLType)
+	if fsp > 6 {
+		fsp = 6
+	}
+	if fsp > 0 {
+		return fmt.Sprintf("CURRENT_TIMESTAMP(%d)", fsp)
+	}
+	return "CURRENT_TIMESTAMP"
+}
+
+func sanitizeMySQLComment(comment string) string {
+	clean := strings.ReplaceAll(comment, "\x00", "")
+	runes := []rune(clean)
+	if len(runes) > 1024 {
+		clean = string(runes[:1024])
+	}
+	clean = strings.ReplaceAll(clean, "\\", "\\\\")
+	clean = strings.ReplaceAll(clean, "'", "''")
+	return clean
+}
+
+func quotePGCommentLiteral(comment string) string {
+	clean := strings.ReplaceAll(comment, "\x00", "")
+	if !strings.ContainsRune(clean, '\\') {
+		return "'" + strings.ReplaceAll(clean, "'", "''") + "'"
+	}
+	// Use dollar-quoting when comment contains backslashes so legacy standard_conforming_strings=off cannot break quoting.
+	tag := "$ts_c$"
+	for i := 0; strings.Contains(clean, tag); i++ {
+		tag = fmt.Sprintf("$ts_c%d$", i)
+	}
+	return tag + clean + tag
+}
+
 func buildMySQLColDefWithType(info MySQLServerInfo, sourceDriver string, col ColumnSchema, isPK, isIndexedKey bool, pkCount int, forAlter bool) (string, string, error) {
 	sqlType, ok := sanitizeMySQLNativeType(info, sourceDriver, col, isPK, isIndexedKey, pkCount)
 	if !ok {
@@ -1486,6 +1648,9 @@ func buildMySQLColDefWithType(info MySQLServerInfo, sourceDriver string, col Col
 	if forbidsDefault {
 		defVal = ""
 	}
+	if defVal != "" {
+		defVal = alignMySQLCurrentTimestampFSP(defVal, upperType)
+	}
 	nullable := col.Nullable
 	if isPK {
 		nullable = false
@@ -1493,7 +1658,7 @@ func buildMySQLColDefWithType(info MySQLServerInfo, sourceDriver string, col Col
 	if forAlter && !nullable && defVal == "" {
 		if !forbidsDefault {
 			if zeroDef := safeZeroDefaultSQL(col.LogicalType, "mysql"); zeroDef != "" {
-				defVal = zeroDef
+				defVal = alignMySQLCurrentTimestampFSP(zeroDef, upperType)
 			} else {
 				nullable = true
 			}
@@ -1514,13 +1679,11 @@ func buildMySQLColDefWithType(info MySQLServerInfo, sourceDriver string, col Col
 	}
 	if col.OnUpdate != "" && col.LogicalType == LogicalDateTime {
 		if onUpd := NormalizeSafeMySQLOnUpdate("ON UPDATE " + col.OnUpdate); onUpd != "" {
-			b.WriteString(" ON UPDATE " + onUpd)
+			b.WriteString(" ON UPDATE " + alignMySQLCurrentTimestampFSP(onUpd, upperType))
 		}
 	}
 	if col.Comment != "" {
-		safeComment := strings.ReplaceAll(col.Comment, "\\", "\\\\")
-		safeComment = strings.ReplaceAll(safeComment, "'", "''")
-		b.WriteString(" COMMENT '" + safeComment + "'")
+		b.WriteString(" COMMENT '" + sanitizeMySQLComment(col.Comment) + "'")
 	}
 	return b.String(), sqlType, nil
 }
@@ -1535,11 +1698,19 @@ func mysqlTypeForLogical(info MySQLServerInfo, col ColumnSchema, isPK, isIndexed
 		return "DOUBLE"
 	case LogicalDecimal:
 		p, s := col.Precision, col.Scale
-		if p <= 0 || p > 65 {
+		if p <= 0 {
 			p, s = 18, 4
+		} else if p > 65 {
+			p = 65
 		}
-		if s < 0 || s > p {
+		if s < 0 {
 			s = 0
+		}
+		if s > 30 {
+			s = 30
+		}
+		if s > p {
+			s = p
 		}
 		return fmt.Sprintf("DECIMAL(%d,%d)", p, s)
 	case LogicalBool:
@@ -1547,6 +1718,12 @@ func mysqlTypeForLogical(info MySQLServerInfo, col ColumnSchema, isPK, isIndexed
 	case LogicalDate:
 		return "DATE"
 	case LogicalDateTime:
+		if _, fsp := temporalKindAndFSP(col); fsp > 0 {
+			if fsp > 6 {
+				fsp = 6
+			}
+			return fmt.Sprintf("DATETIME(%d)", fsp)
+		}
 		return "DATETIME"
 	case LogicalJSON:
 		if info.SupportsJSONObject {
@@ -1554,6 +1731,28 @@ func mysqlTypeForLogical(info MySQLServerInfo, col ColumnSchema, isPK, isIndexed
 		}
 		return "LONGTEXT"
 	case LogicalBytes:
+		if isIndexedKey {
+			// MySQL forbids unbounded LONGBLOB in PRIMARY KEY / FOREIGN KEY specifications (Error 1170).
+			maxKeyBytes := 3072
+			if !info.SupportsLargePrefix {
+				maxKeyBytes = 767
+			}
+			limit := maxKeyBytes
+			if isPK && pkCount > 1 {
+				limit = maxKeyBytes / pkCount
+				if limit < 32 {
+					limit = 32
+				}
+			}
+			n := col.MaxLen
+			if n <= 0 {
+				n = 255
+			}
+			if n > limit {
+				n = limit
+			}
+			return fmt.Sprintf("VARBINARY(%d)", n)
+		}
 		return "LONGBLOB"
 	case LogicalText:
 		if isIndexedKey {
@@ -1572,10 +1771,14 @@ func mysqlTypeForLogical(info MySQLServerInfo, col ColumnSchema, isPK, isIndexed
 		if n <= 0 {
 			n = 255
 		}
-		if isIndexedKey && !info.SupportsLargePrefix {
-			limit := 191
+		if isIndexedKey {
+			maxChars := 768
+			if !info.SupportsLargePrefix {
+				maxChars = 191
+			}
+			limit := maxChars
 			if isPK && pkCount > 1 {
-				limit = 191 / pkCount
+				limit = maxChars / pkCount
 				if limit < 32 {
 					limit = 32
 				}
@@ -1583,7 +1786,9 @@ func mysqlTypeForLogical(info MySQLServerInfo, col ColumnSchema, isPK, isIndexed
 			if n > limit {
 				n = limit
 			}
-		} else if n > 4096 {
+			return fmt.Sprintf("VARCHAR(%d)", n)
+		}
+		if n > 4096 {
 			return "TEXT"
 		}
 		return fmt.Sprintf("VARCHAR(%d)", n)
@@ -1604,18 +1809,21 @@ func BuildPostgresCreateTableDDL(bizSchema string, schema *TableSchema) ([]strin
 	tbl := qualifyPGIdent(bizSchema, schema.TableName)
 
 	activeCols := make(map[string]bool, len(schema.Columns))
+	colByLower := make(map[string]ColumnSchema, len(schema.Columns))
 	var colDefs []string
 	var comments []string
 	for _, col := range schema.Columns {
 		if col.Generated {
 			continue
 		}
-		activeCols[strings.ToLower(col.Name)] = true
+		lowerName := strings.ToLower(col.Name)
+		activeCols[lowerName] = true
+		colByLower[lowerName] = col
 		def := buildPostgresColDef(col, isPKCol(schema.PrimaryKeys, col.Name), len(schema.PrimaryKeys), false)
 		colDefs = append(colDefs, def)
 		if col.Comment != "" {
-			comments = append(comments, fmt.Sprintf(`COMMENT ON COLUMN %s."%s" IS '%s'`,
-				tbl, col.Name, strings.ReplaceAll(col.Comment, "'", "''")))
+			comments = append(comments, fmt.Sprintf(`COMMENT ON COLUMN %s."%s" IS %s`,
+				tbl, col.Name, quotePGCommentLiteral(col.Comment)))
 		}
 	}
 	if len(colDefs) == 0 {
@@ -1639,7 +1847,7 @@ func BuildPostgresCreateTableDDL(bizSchema string, schema *TableSchema) ([]strin
 		qCols := make([]string, len(fk.Columns))
 		qRefs := make([]string, len(fk.RefColumns))
 		for i := range fk.Columns {
-			if ValidateIdentifier(fk.Columns[i]) != nil || ValidateIdentifier(fk.RefColumns[i]) != nil {
+			if ValidateIdentifier(fk.Columns[i]) != nil || ValidateIdentifier(fk.RefColumns[i]) != nil || !activeCols[strings.ToLower(fk.Columns[i])] {
 				valid = false
 				break
 			}
@@ -1660,16 +1868,36 @@ func BuildPostgresCreateTableDDL(bizSchema string, schema *TableSchema) ([]strin
 		if idx.Name == "" || len(idx.Columns) == 0 || ValidateIdentifier(idx.Name) != nil {
 			continue
 		}
+		idxTypeUpper := strings.ToUpper(strings.TrimSpace(idx.IndexType))
+		if idxTypeUpper == "FULLTEXT" || idxTypeUpper == "SPATIAL" {
+			// MySQL FULLTEXT/SPATIAL indexes cannot safely translate to PostgreSQL B-Tree indexes
+			// (rows > 2704 bytes fail with SQLSTATE 54000).
+			continue
+		}
 		valid := true
+		hasUnboundedPGCol := false
 		qCols := make([]string, len(idx.Columns))
 		for i, c := range idx.Columns {
-			if ValidateIdentifier(c) != nil || !activeCols[strings.ToLower(c)] {
+			lowerC := strings.ToLower(c)
+			if ValidateIdentifier(c) != nil || !activeCols[lowerC] {
 				valid = false
 				break
+			}
+			if col, ok := colByLower[lowerC]; ok {
+				rawLower := strings.ToLower(strings.TrimSpace(col.RawType))
+				if col.LogicalType == LogicalBytes || col.LogicalType == LogicalJSON ||
+					rawLower == "mediumtext" || rawLower == "longtext" {
+					hasUnboundedPGCol = true
+				}
 			}
 			qCols[i] = fmt.Sprintf(`"%s"`, c)
 		}
 		if !valid {
+			continue
+		}
+		// Skip B-Tree indexes on MySQL prefix-indexed or LOB/JSON columns (both unique and non-unique)
+		// because full-column PG B-Tree tuples >2704 bytes fail inserts with SQLSTATE 54000.
+		if len(idx.SubParts) > 0 || hasUnboundedPGCol {
 			continue
 		}
 		uniq := ""
@@ -1677,8 +1905,9 @@ func BuildPostgresCreateTableDDL(bizSchema string, schema *TableSchema) ([]strin
 			uniq = "UNIQUE "
 		}
 		idxName := fmt.Sprintf("idx_%s_%s", schema.TableName, idx.Name)
-		if len(idxName) > 60 {
-			idxName = idxName[:60]
+		if len(idxName) > 63 {
+			sum := sha256.Sum256([]byte(idxName))
+			idxName = fmt.Sprintf("%s_%x", idxName[:54], sum[:4])
 		}
 		stmts = append(stmts, fmt.Sprintf(`CREATE %sINDEX IF NOT EXISTS "%s" ON %s (%s)`, uniq, idxName, tbl, strings.Join(qCols, ", ")))
 	}
@@ -1721,7 +1950,7 @@ func BuildPostgresModifyColumnDDL(bizSchema, tableName string, targetCol, desire
 	tbl := qualifyPGIdent(bizSchema, tableName)
 	var stmts []string
 	wantType := postgresTypeForLogical(desiredCol)
-	curType := postgresTypeForLogical(targetCol)
+	curType := postgresPhysicalTypeForCompare(targetCol)
 	if !strings.EqualFold(wantType, curType) {
 		stmts = append(stmts, fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN "%s" TYPE %s`, tbl, desiredCol.Name, wantType))
 	}
@@ -1729,6 +1958,36 @@ func BuildPostgresModifyColumnDDL(bizSchema, tableName string, targetCol, desire
 		stmts = append(stmts, fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN "%s" DROP NOT NULL`, tbl, desiredCol.Name))
 	}
 	return stmts, nil
+}
+
+// postgresPhysicalTypeForCompare preserves narrower physical PG types (SMALLINT, REAL, TIMESTAMP(0..5))
+// when comparing against desired widening types so ALTER COLUMN ... TYPE actually emits.
+func postgresPhysicalTypeForCompare(col ColumnSchema) string {
+	raw := strings.ToLower(strings.TrimSpace(col.RawType))
+	switch col.LogicalType {
+	case LogicalString:
+		if stringBaseKind(col.RawType) == "char" {
+			if col.MaxLen > 0 {
+				return fmt.Sprintf("CHAR(%d)", col.MaxLen)
+			}
+			return "CHAR"
+		}
+	case LogicalInt:
+		if raw == "smallint" || raw == "int2" {
+			return "SMALLINT"
+		}
+	case LogicalFloat:
+		if raw == "real" || raw == "float4" {
+			return "REAL"
+		}
+	case LogicalDateTime:
+		if strings.Contains(raw, "(") {
+			if _, fsp := temporalKindAndFSP(col); fsp < 6 {
+				return fmt.Sprintf("TIMESTAMPTZ(%d)", fsp)
+			}
+		}
+	}
+	return postgresTypeForLogical(col)
 }
 
 func buildPostgresColDef(col ColumnSchema, isPK bool, pkCount int, forAlter bool) string {
@@ -1748,7 +2007,7 @@ func buildPostgresColDef(col ColumnSchema, isPK bool, pkCount int, forAlter bool
 			nullable = true
 		}
 	}
-	if col.AutoInc && isPK && pkCount == 1 && (col.LogicalType == LogicalInt || col.LogicalType == LogicalBigInt) {
+	if col.AutoInc && isPK && pkCount == 1 && (sqlType == "INTEGER" || sqlType == "BIGINT") {
 		b.WriteString(" GENERATED BY DEFAULT AS IDENTITY")
 	} else {
 		if !nullable {
@@ -1764,15 +2023,29 @@ func buildPostgresColDef(col ColumnSchema, isPK bool, pkCount int, forAlter bool
 func postgresTypeForLogical(col ColumnSchema) string {
 	switch col.LogicalType {
 	case LogicalInt:
+		bits, unsigned := intWidthBits(col)
+		if unsigned && bits >= 32 {
+			// MySQL INT UNSIGNED (0..4294967295) overflows signed PostgreSQL INTEGER (max 2147483647).
+			return "BIGINT"
+		}
 		return "INTEGER"
 	case LogicalBigInt:
+		bits, unsigned := intWidthBits(col)
+		if unsigned && bits >= 64 {
+			// MySQL BIGINT UNSIGNED (0..18446744073709551615) overflows signed PostgreSQL BIGINT.
+			return "NUMERIC(20,0)"
+		}
 		return "BIGINT"
 	case LogicalFloat:
 		return "DOUBLE PRECISION"
 	case LogicalDecimal:
 		p, s := col.Precision, col.Scale
-		if p <= 0 || p > 1000 {
-			p, s = 18, 4
+		if p <= 0 {
+			// Unconstrained arbitrary-precision PostgreSQL NUMERIC (never silently narrow to NUMERIC(18,4)!).
+			return "NUMERIC"
+		}
+		if p > 1000 {
+			return "NUMERIC"
 		}
 		if s < 0 || s > p {
 			s = 0
@@ -1812,7 +2085,7 @@ func BuildSQLiteCreateTableDDL(schema *TableSchema) ([]string, error) {
 		}
 		activeCols[strings.ToLower(col.Name)] = true
 		isPK := isPKCol(schema.PrimaryKeys, col.Name)
-		if isPK && len(schema.PrimaryKeys) == 1 && col.AutoInc && (col.LogicalType == LogicalInt || col.LogicalType == LogicalBigInt) {
+		if isPK && len(schema.PrimaryKeys) == 1 && col.AutoInc && sqliteTypeForLogical(col) == "INTEGER" {
 			inlineSingleAutoPK = true
 		}
 		def := buildSQLiteColDef(col, isPK, len(schema.PrimaryKeys), false)
@@ -1839,7 +2112,7 @@ func BuildSQLiteCreateTableDDL(schema *TableSchema) ([]string, error) {
 		qCols := make([]string, len(fk.Columns))
 		qRefs := make([]string, len(fk.RefColumns))
 		for i := range fk.Columns {
-			if ValidateIdentifier(fk.Columns[i]) != nil || ValidateIdentifier(fk.RefColumns[i]) != nil {
+			if ValidateIdentifier(fk.Columns[i]) != nil || ValidateIdentifier(fk.RefColumns[i]) != nil || !activeCols[strings.ToLower(fk.Columns[i])] {
 				valid = false
 				break
 			}
@@ -1898,16 +2171,20 @@ func BuildSQLiteAddColumnDDL(tableName string, col ColumnSchema) (string, error)
 }
 
 func buildSQLiteColDef(col ColumnSchema, isPK bool, pkCount int, forAlter bool) string {
-	sqlType := sqliteTypeForLogical(col.LogicalType)
+	sqlType := sqliteTypeForLogical(col)
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf(`"%s" %s`, col.Name, sqlType))
 
-	if isPK && pkCount == 1 && col.AutoInc && (col.LogicalType == LogicalInt || col.LogicalType == LogicalBigInt) {
+	if isPK && pkCount == 1 && col.AutoInc && sqlType == "INTEGER" {
 		b.WriteString(" PRIMARY KEY AUTOINCREMENT")
 		return b.String()
 	}
 
 	defVal := formatDefaultForDialect(col.DefaultVal, col.LogicalType, "sqlite")
+	if forAlter && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(defVal)), "CURRENT_") {
+		// SQLite forbids non-constant defaults (CURRENT_TIMESTAMP/CURRENT_DATE/CURRENT_TIME) in ALTER TABLE ADD COLUMN.
+		defVal = ""
+	}
 	nullable := col.Nullable
 	if isPK {
 		nullable = false
@@ -1928,15 +2205,51 @@ func buildSQLiteColDef(col ColumnSchema, isPK bool, pkCount int, forAlter bool) 
 	return b.String()
 }
 
-func sqliteTypeForLogical(lt LogicalType) string {
-	switch lt {
-	case LogicalInt, LogicalBigInt, LogicalBool:
+func sqliteTypeForLogical(col ColumnSchema) string {
+	switch col.LogicalType {
+	case LogicalInt:
 		return "INTEGER"
-	case LogicalFloat, LogicalDecimal:
+	case LogicalBigInt:
+		// MySQL BIGINT UNSIGNED (> math.MaxInt64) rounds to IEEE-754 float64 under SQLite INTEGER affinity.
+		if bits, unsigned := intWidthBits(col); unsigned && bits >= 64 {
+			return "TEXT"
+		}
+		return "INTEGER"
+	case LogicalBool:
+		return "BOOLEAN"
+	case LogicalFloat:
 		return "REAL"
+	case LogicalDecimal:
+		// SQLite REAL/NUMERIC affinity rounds >15-digit decimals to IEEE-754 float64.
+		// DECIMAL_TEXT triggers strict SQLite TEXT affinity (preserving arbitrary decimal digits losslessly)
+		// while introspecting back as LogicalDecimal with zero false schema narrowing diffs.
+		return "DECIMAL_TEXT"
+	case LogicalDate:
+		return "DATE"
+	case LogicalDateTime:
+		return "DATETIME"
+	case LogicalJSON:
+		return "JSON"
 	case LogicalBytes:
 		return "BLOB"
 	default:
 		return "TEXT"
 	}
+}
+
+func parseParenLen(sqlType string) int {
+	l := strings.IndexByte(sqlType, '(')
+	r := strings.IndexByte(sqlType, ')')
+	if l < 0 || r <= l+1 {
+		return 0
+	}
+	inner := strings.TrimSpace(sqlType[l+1 : r])
+	if comma := strings.IndexByte(inner, ','); comma >= 0 {
+		inner = strings.TrimSpace(inner[:comma])
+	}
+	n, err := strconv.Atoi(inner)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }

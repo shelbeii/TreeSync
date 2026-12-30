@@ -164,7 +164,7 @@ func (a *PostgresAdapter) BatchGetRowMeta(ctx context.Context, tableName string,
 			args = append(args, pk)
 		}
 		q := fmt.Sprintf(`
-			SELECT pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
+			SELECT pk_value, last_hlc, last_origin_node, last_origin_level, COALESCE(last_origin_priority,0), last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
 			FROM %s WHERE table_name = $1 AND pk_value IN (%s)`, a.sysTable("_sync_row_meta"), strings.Join(ph, ","))
 		rows, err := a.db.QueryContext(ctx, q, args...)
 		if err != nil {
@@ -172,8 +172,8 @@ func (a *PostgresAdapter) BatchGetRowMeta(ctx context.Context, tableName string,
 		}
 		for rows.Next() {
 			var pk, lastHLC, originNode, eventID, ownerNode, colJSON string
-			var originLevel int
-			if err := rows.Scan(&pk, &lastHLC, &originNode, &originLevel, &eventID, &ownerNode, &colJSON); err != nil {
+			var originLevel, originPriority int
+			if err := rows.Scan(&pk, &lastHLC, &originNode, &originLevel, &originPriority, &eventID, &ownerNode, &colJSON); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -181,14 +181,15 @@ func (a *PostgresAdapter) BatchGetRowMeta(ctx context.Context, tableName string,
 			stamps := map[string]conflict.ColStamp{}
 			_ = json.Unmarshal([]byte(colJSON), &stamps)
 			result[pk] = &conflict.RowMeta{
-				TableName:       tableName,
-				PKValue:         pk,
-				LastHLC:         ts,
-				LastOriginNode:  originNode,
-				LastOriginLevel: originLevel,
-				LastEventID:     eventID,
-				OwnerNodeID:     ownerNode,
-				ColStamps:       stamps,
+				TableName:          tableName,
+				PKValue:            pk,
+				LastHLC:            ts,
+				LastOriginNode:     originNode,
+				LastOriginLevel:    originLevel,
+				LastOriginPriority: originPriority,
+				LastEventID:        eventID,
+				OwnerNodeID:        ownerNode,
+				ColStamps:          stamps,
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -487,12 +488,57 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 		return res, nil
 	}
 
-	// 2. Transaction-local GUC loop suppression (auto-clears on COMMIT/ROLLBACK; no _sync_tx_marker needed for PG triggers)
+	// 2. Claim non-snapshot, non-PendingConflict event_ids in _sync_applied_events BEFORE business DML!
+	// Taking the PK/speculative lock on _sync_applied_events first prevents concurrent duplicate delivery
+	// across shards or HA handoffs from overwriting newer causal writes in business tables.
+	preClaimed := make(map[string]bool, len(pending))
+	if mode != pgSnapshotPrimaryKey {
+		claimEvts := make([]model.SyncEvent, 0, len(pending))
+		claimStatuses := make([]string, 0, len(pending))
+		for _, it := range pending {
+			if it.PendingConflict != nil {
+				continue
+			}
+			st := it.ApplyStatus
+			if st == "" {
+				st = it.Action
+			}
+			claimEvts = append(claimEvts, it.Event)
+			claimStatuses = append(claimStatuses, st)
+		}
+		if len(claimEvts) > 0 {
+			claimed, err := a.pgExecBatchClaimApplied(ctx, tx, claimEvts, claimStatuses)
+			if err != nil {
+				return BatchApplyResult{}, err
+			}
+			filtered := make([]BatchApplyItem, 0, len(pending))
+			for _, it := range pending {
+				if it.PendingConflict != nil {
+					filtered = append(filtered, it)
+					continue
+				}
+				if !claimed[it.Event.EventID] {
+					res.SkippedIdemp++
+					continue
+				}
+				preClaimed[it.Event.EventID] = true
+				filtered = append(filtered, it)
+			}
+			pending = filtered
+			if len(pending) == 0 {
+				_ = tx.Rollback()
+				tx = nil
+				return res, nil
+			}
+		}
+	}
+
+	// 3. Transaction-local GUC loop suppression (auto-clears on COMMIT/ROLLBACK; no _sync_tx_marker needed for PG triggers)
 	if _, err := tx.ExecContext(ctx, `SELECT set_config('treesync.applying', '1', true)`); err != nil {
 		return BatchApplyResult{}, err
 	}
 
-	// 3. Coalesced Multi-Row business DML (splitting chunks on duplicate PK to avoid PG SQLSTATE 21000!)
+	// 4. Coalesced Multi-Row business DML (splitting chunks on duplicate PK to avoid PG SQLSTATE 21000!)
 	if mode == pgSnapshotPrimaryKey {
 		var inserted []BatchApplyItem
 		inserted, err = a.pgInsertSnapshotRows(ctx, tx, pending, primaryKey, colTypesByTable[items[0].Event.TableName])
@@ -505,7 +551,7 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 		return BatchApplyResult{}, err
 	}
 
-	// 4. Bulk insert _sync_applied_events, _sync_row_meta, and relay _sync_outbox in the SAME atomic tx!
+	// 5. Claim any remaining snapshot event_ids, then bulk upsert _sync_row_meta and relay _sync_outbox in the SAME atomic tx!
 	appliedEvts := make([]model.SyncEvent, 0, len(pending))
 	appliedStatuses := make([]string, 0, len(pending))
 	metas := make([]*conflict.RowMeta, 0, len(pending))
@@ -513,15 +559,42 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 
 	var clockFloor hlc.Timestamp
 	for _, it := range pending {
-		clockFloor = rowMetaClock(latestClock(clockFloor, it.Event.HLC), it.NewMeta)
-		status := it.ApplyStatus
-		if status == "" {
-			status = it.Action
-		}
-		if it.PendingConflict == nil {
+		if it.PendingConflict == nil && !preClaimed[it.Event.EventID] {
+			st := it.ApplyStatus
+			if st == "" {
+				st = it.Action
+			}
 			appliedEvts = append(appliedEvts, it.Event)
-			appliedStatuses = append(appliedStatuses, status)
+			appliedStatuses = append(appliedStatuses, st)
 		}
+	}
+	if len(appliedEvts) > 0 {
+		claimed, err := a.pgExecBatchClaimApplied(ctx, tx, appliedEvts, appliedStatuses)
+		if err != nil {
+			return BatchApplyResult{}, err
+		}
+		if len(claimed) < len(appliedEvts) {
+			// In pgSnapshotPrimaryKey mode, business rows were already inserted in Step 4 BEFORE
+			// claiming _sync_applied_events! If a concurrent transaction raced and claimed an event_id,
+			// we MUST roll back and retry via pgSnapshotGuarded so already-inserted business rows
+			// cannot commit without _sync_row_meta or resurrect deleted rows!
+			if mode == pgSnapshotPrimaryKey {
+				return BatchApplyResult{}, errPgSnapshotGuardRequired
+			}
+			filtered := make([]BatchApplyItem, 0, len(pending))
+			for _, it := range pending {
+				if it.PendingConflict == nil && !preClaimed[it.Event.EventID] && !claimed[it.Event.EventID] {
+					res.SkippedIdemp++
+					continue
+				}
+				filtered = append(filtered, it)
+			}
+			pending = filtered
+		}
+	}
+
+	for _, it := range pending {
+		clockFloor = rowMetaClock(latestClock(clockFloor, it.Event.HLC), it.NewMeta)
 		if it.ResolveConflictID != "" {
 			if err := resolveManualConflictTx(ctx, tx, "postgres", a.sysTable("_sync_conflicts"), it); err != nil {
 				return BatchApplyResult{}, err
@@ -539,9 +612,6 @@ func (a *PostgresAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Ba
 		}
 	}
 
-	if err := a.pgExecBatchInsertApplied(ctx, tx, appliedEvts, appliedStatuses, ""); err != nil {
-		return BatchApplyResult{}, err
-	}
 	if err := a.pgExecBatchUpsertRowMeta(ctx, tx, metas); err != nil {
 		return BatchApplyResult{}, err
 	}
@@ -694,7 +764,7 @@ func (a *PostgresAdapter) pgExecCoalescedBusinessDML(ctx context.Context, tx *sq
 			if err != nil {
 				return err
 			}
-			if len(pkCols) == 1 {
+			if len(pkCols) == 1 && !it.PreserveOrder {
 				if len(delPKs) > 0 && (delTable != it.Event.TableName || delPKCol != pkCols[0] || len(delPKs) >= 200) {
 					if err := flushDeletes(); err != nil {
 						return err
@@ -730,6 +800,15 @@ func (a *PostgresAdapter) pgExecCoalescedBusinessDML(ctx context.Context, tx *sq
 				cols = append(cols, c)
 			}
 			sort.Strings(cols)
+			if it.PreserveOrder {
+				if err := flushGroup(); err != nil {
+					return err
+				}
+				if err := a.pgExecMultiRowUpsert(ctx, tx, it.Event.TableName, it.Event.PKColumn, cols, []map[string]any{it.FinalData}, colTypesByTable[it.Event.TableName]); err != nil {
+					return err
+				}
+				continue
+			}
 			sig := it.Event.TableName + "|" + it.Event.PKColumn + "|" + strings.Join(cols, ",")
 			maxPerChunk := pgMaxMultiRowItems
 			if len(cols) > 0 && pgMaxMultiRowParams/len(cols) < maxPerChunk {
@@ -739,9 +818,11 @@ func (a *PostgresAdapter) pgExecCoalescedBusinessDML(ctx context.Context, tx *sq
 				}
 			}
 			rowBytes := approxRowBytes(it.FinalData)
+			normPK := normalizeBatchPKLookupKey(it.Event.PKValue)
 			// CRITICAL PG GUARD: PostgreSQL rejects modifying the same conflict key twice in one
-			// INSERT ... ON CONFLICT DO UPDATE statement (SQLSTATE 21000). Flush chunk on duplicate PK!
-			if len(groupRows) > 0 && (sig != groupKey || len(groupRows) >= maxPerChunk || groupSeenPK[it.Event.PKValue] || groupBytes+rowBytes > maxBatchSQLBytes) {
+			// INSERT ... ON CONFLICT DO UPDATE statement (SQLSTATE 21000), including non-canonical equivalent
+			// UUID/NUMERIC spellings (e.g. upper vs lower UUID or "1.0" vs "1.00"). Flush chunk on duplicate PK!
+			if len(groupRows) > 0 && (sig != groupKey || len(groupRows) >= maxPerChunk || groupSeenPK[normPK] || groupBytes+rowBytes > maxBatchSQLBytes) {
 				if err := flushGroup(); err != nil {
 					return err
 				}
@@ -752,7 +833,7 @@ func (a *PostgresAdapter) pgExecCoalescedBusinessDML(ctx context.Context, tx *sq
 				groupCols = cols
 				groupKey = sig
 			}
-			groupSeenPK[it.Event.PKValue] = true
+			groupSeenPK[normPK] = true
 			groupRows = append(groupRows, it.FinalData)
 			groupBytes += rowBytes
 		}
@@ -860,7 +941,69 @@ func pgBuildMultiRowInsert(table string, cols []string, rows []map[string]any, t
 		tuples[i] = "(" + strings.Join(ph, ", ") + ")"
 	}
 
-	return fmt.Sprintf(`INSERT INTO %s (%s) VALUES %s`, table, strings.Join(quotedCols, ", "), strings.Join(tuples, ", ")), args
+	overrideClause := ""
+	if pgNeedsOverridingSystemValue(cols, typeMap) {
+		overrideClause = " OVERRIDING SYSTEM VALUE"
+	}
+	return fmt.Sprintf(`INSERT INTO %s (%s)%s VALUES %s`, table, strings.Join(quotedCols, ", "), overrideClause, strings.Join(tuples, ", ")), args
+}
+
+func (a *PostgresAdapter) pgExecBatchClaimApplied(ctx context.Context, tx *sql.Tx, evts []model.SyncEvent, statuses []string) (map[string]bool, error) {
+	claimed := make(map[string]bool, len(evts))
+	if len(evts) == 0 {
+		return claimed, nil
+	}
+	// Sort by event_id so concurrent batches claiming overlapping event sets acquire PK locks in identical order.
+	type claimRow struct {
+		evt    model.SyncEvent
+		status string
+	}
+	ordered := make([]claimRow, len(evts))
+	for i, evt := range evts {
+		st := ""
+		if len(statuses) > i {
+			st = statuses[i]
+		}
+		ordered[i] = claimRow{evt: evt, status: st}
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].evt.EventID < ordered[j].evt.EventID })
+
+	const chunkSize = 200
+	for start := 0; start < len(ordered); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ordered) {
+			end = len(ordered)
+		}
+		chunk := ordered[start:end]
+		tuples := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)*6)
+		p := 1
+		for i, row := range chunk {
+			tuples[i] = fmt.Sprintf("($%d, $%d, $%d, $%d, $%d, $%d)", p, p+1, p+2, p+3, p+4, p+5)
+			p += 6
+			args = append(args, row.evt.EventID, row.evt.TableName, row.evt.PKValue, row.evt.OriginNodeID, row.evt.HLC.String(), row.status)
+		}
+		q := fmt.Sprintf(`INSERT INTO %s(event_id, table_name, pk_value, origin_node_id, hlc, status) VALUES %s ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
+			a.sysTable("_sync_applied_events"), strings.Join(tuples, ", "))
+		rows, err := tx.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			claimed[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return claimed, nil
 }
 
 func (a *PostgresAdapter) pgExecBatchInsertApplied(ctx context.Context, tx *sql.Tx, evts []model.SyncEvent, statuses []string, fixedStatus string) error {
@@ -928,24 +1071,25 @@ func (a *PostgresAdapter) pgExecBatchUpsertRowMeta(ctx context.Context, tx *sql.
 		}
 		chunk := dedup[start:end]
 		tuples := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*9)
+		args := make([]any, 0, len(chunk)*10)
 		p := 1
 		for i, m := range chunk {
 			isDel := 0
 			if conflict.IsDeletedRowMeta(m) {
 				isDel = 1
 			}
-			tuples[i] = fmt.Sprintf("($%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, NOW())", p, p+1, p+2, p+3, p+4, p+5, p+6, p+7, p+8)
-			p += 9
+			tuples[i] = fmt.Sprintf("($%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d, NOW())", p, p+1, p+2, p+3, p+4, p+5, p+6, p+7, p+8, p+9)
+			p += 10
 			args = append(args, m.TableName, m.PKValue, m.LastHLC.String(),
-				m.LastOriginNode, m.LastOriginLevel, m.LastEventID, m.OwnerNodeID, marshalJSON(m.ColStamps), isDel)
+				m.LastOriginNode, m.LastOriginLevel, m.LastOriginPriority, m.LastEventID, m.OwnerNodeID, marshalJSON(m.ColStamps), isDel)
 		}
-		q := fmt.Sprintf(`INSERT INTO %s AS _ts_rm(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
+		q := fmt.Sprintf(`INSERT INTO %s AS _ts_rm(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_origin_priority, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
 			VALUES %s
 			ON CONFLICT (table_name, pk_value) DO UPDATE SET
 				last_hlc = EXCLUDED.last_hlc,
 				last_origin_node = EXCLUDED.last_origin_node,
 				last_origin_level = EXCLUDED.last_origin_level,
+				last_origin_priority = EXCLUDED.last_origin_priority,
 				last_event_id = EXCLUDED.last_event_id,
 				owner_node_id = CASE WHEN EXCLUDED.owner_node_id != '' THEN EXCLUDED.owner_node_id ELSE _ts_rm.owner_node_id END,
 				col_stamps_json = EXCLUDED.col_stamps_json,
@@ -979,26 +1123,26 @@ func (a *PostgresAdapter) pgExecBatchAppendOutbox(ctx context.Context, tx *sql.T
 		chunk := evts[start:end]
 		start = end
 		tuples := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*20)
+		args := make([]any, 0, len(chunk)*22)
 		p := 1
 		for i, evt := range chunk {
-			ph := make([]string, 20)
-			for j := 0; j < 20; j++ {
+			ph := make([]string, 22)
+			for j := 0; j < 22; j++ {
 				ph[j] = fmt.Sprintf("$%d", p+j)
 			}
-			p += 20
+			p += 22
 			tuples[i] = "(" + strings.Join(ph, ", ") + ")"
 			args = append(args,
 				evt.EventID, evt.TableName, evt.Op, evt.PKColumn, evt.PKValue,
 				evt.OwnerNodeID, evt.OldOwnerNodeID, marshalJSON(evt.TargetNodes),
-				evt.OriginNodeID, evt.OriginLevel, evt.ReceivedFrom, marshalJSON(evt.Hops),
+				evt.OriginNodeID, evt.OriginLevel, evt.OriginPriority, evt.ReceivedFrom, evt.SourceEdgeID, marshalJSON(evt.Hops),
 				evt.HLC.PhysicalMS, evt.HLC.Logical, evt.HLC.NodeID, evt.BaseHLC.String(),
 				marshalJSON(evt.BeforeData), marshalJSON(evt.AfterData), marshalJSON(evt.ChangedCols), evt.ConfigVersion,
 			)
 		}
 		q := fmt.Sprintf(`INSERT INTO %s(
 			event_id, table_name, op, pk_column, pk_value, owner_node_id, old_owner_node_id,
-			target_nodes_json, origin_node_id, origin_level, received_from, hops_json,
+			target_nodes_json, origin_node_id, origin_level, origin_priority, received_from, source_edge_id, hops_json,
 			hlc_ts, hlc_logical, hlc_node, base_hlc, before_json, after_json, changed_cols_json, config_version
 		) VALUES %s ON CONFLICT (event_id) DO NOTHING RETURNING event_id, seq_id`, a.sysTable("_sync_outbox"), strings.Join(tuples, ", "))
 		rows, err := tx.QueryContext(ctx, q, args...)

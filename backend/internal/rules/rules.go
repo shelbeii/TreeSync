@@ -1,12 +1,15 @@
 package rules
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/treesync/treesync/internal/topology"
 )
@@ -58,11 +61,14 @@ const (
 type ConflictStrategy string
 
 const (
-	ConflictHLCLWW          ConflictStrategy = "HLC_LWW"
-	ConflictHigherLevelWins ConflictStrategy = "HIGHER_LEVEL_WINS"
-	ConflictLowerLevelWins  ConflictStrategy = "LOWER_LEVEL_WINS"
-	ConflictFieldMerge      ConflictStrategy = "FIELD_MERGE"
-	ConflictManualReview    ConflictStrategy = "MANUAL_REVIEW"
+	ConflictHLCLWW           ConflictStrategy = "HLC_LWW"
+	ConflictHigherLevelWins  ConflictStrategy = "HIGHER_LEVEL_WINS"
+	ConflictLowerLevelWins   ConflictStrategy = "LOWER_LEVEL_WINS"
+	ConflictFieldMerge       ConflictStrategy = "FIELD_MERGE"
+	ConflictManualReview     ConflictStrategy = "MANUAL_REVIEW"
+	ConflictNodePriorityWins ConflictStrategy = "NODE_PRIORITY_WINS"
+	ConflictSourceWins       ConflictStrategy = "SOURCE_WINS"
+	ConflictTargetWins       ConflictStrategy = "TARGET_WINS"
 )
 
 // SchemaMismatchPolicy defines behavior when an incoming event has columns absent on the target table.
@@ -76,8 +82,98 @@ const (
 // FilterCondition is a safe, declarative row-level filter predicate.
 type FilterCondition struct {
 	Column string `json:"column" yaml:"column"`
-	Op     string `json:"op" yaml:"op"` // "=", "!=", "in", "not_in", ">", ">=", "<", "<=", "contains"
+	Op     string `json:"op" yaml:"op"` // "=", "!=", "in", "not_in", ">", ">=", "<", "<=", "contains", "is_null", "is_not_null"
 	Value  any    `json:"value" yaml:"value"`
+}
+
+// UnmarshalJSON preserves exact 64-bit integers and high-precision decimals in FilterCondition.Value
+// so Snowflake IDs and numeric filters never lose precision to IEEE-754 float64 across JSON round-trips.
+func (f *FilterCondition) UnmarshalJSON(data []byte) error {
+	type alias FilterCondition
+	var aux alias
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&aux); err != nil {
+		return err
+	}
+	aux.Value = normalizeRuleJSONValue(aux.Value)
+	*f = FilterCondition(aux)
+	return nil
+}
+
+func normalizeRuleJSONValue(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		raw := x.String()
+		if !strings.ContainsAny(raw, ".eE") {
+			if i, err := x.Int64(); err == nil {
+				return i
+			}
+			return raw
+		}
+		sigDigits := 0
+		seenNonZero := false
+		for i := 0; i < len(raw); i++ {
+			ch := raw[i]
+			if ch == 'e' || ch == 'E' {
+				break
+			}
+			if ch >= '0' && ch <= '9' {
+				if ch != '0' {
+					seenNonZero = true
+				}
+				if seenNonZero {
+					sigDigits++
+				}
+			}
+		}
+		if sigDigits > 15 {
+			return raw
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return raw
+	case []any:
+		for i, item := range x {
+			x[i] = normalizeRuleJSONValue(item)
+		}
+		return x
+	case map[string]any:
+		for k, item := range x {
+			x[k] = normalizeRuleJSONValue(item)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func cloneAnyValue(v any) any {
+	switch x := v.(type) {
+	case []any:
+		cp := make([]any, len(x))
+		for i, item := range x {
+			cp[i] = cloneAnyValue(item)
+		}
+		return cp
+	case []string:
+		return append([]string(nil), x...)
+	case []int:
+		return append([]int(nil), x...)
+	case []int64:
+		return append([]int64(nil), x...)
+	case []float64:
+		return append([]float64(nil), x...)
+	case map[string]any:
+		cp := make(map[string]any, len(x))
+		for k, item := range x {
+			cp[k] = cloneAnyValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
 }
 
 // SyncRule configures selective or whole-database synchronization for a business table or glob pattern (e.g. "*", "biz_*").
@@ -167,7 +263,11 @@ func (r *SyncRule) DeepCopy() *SyncRule {
 		cp.ExcludeColumns = append([]string(nil), r.ExcludeColumns...)
 	}
 	if len(r.RowFilters) > 0 {
-		cp.RowFilters = append([]FilterCondition(nil), r.RowFilters...)
+		cp.RowFilters = make([]FilterCondition, len(r.RowFilters))
+		for i, f := range r.RowFilters {
+			f.Value = cloneAnyValue(f.Value)
+			cp.RowFilters[i] = f
+		}
 	}
 	return &cp
 }
@@ -196,13 +296,37 @@ func (r *SyncRule) EffectiveOwnerMode() OwnerMode {
 	}
 }
 
+func trimNonEmptyStrings(in []string) []string {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // Normalize fills sensible defaults on a SyncRule.
 // Wildcard rules intentionally keep PrimaryKey empty so each discovered table auto-detects its real PK.
 func (r *SyncRule) Normalize() {
+	r.TableName = strings.TrimSpace(r.TableName)
+	r.PrimaryKey = strings.TrimSpace(r.PrimaryKey)
 	if r.PrimaryKey == "" && !r.IsWildcard() {
 		r.PrimaryKey = "id"
 	}
 	r.OwnerColumn = strings.TrimSpace(r.OwnerColumn)
+	r.ExcludeTables = trimNonEmptyStrings(r.ExcludeTables)
+	r.IncludeColumns = trimNonEmptyStrings(r.IncludeColumns)
+	r.ExcludeColumns = trimNonEmptyStrings(r.ExcludeColumns)
+	for i := range r.RowFilters {
+		r.RowFilters[i].Column = strings.TrimSpace(r.RowFilters[i].Column)
+	}
 	if r.OwnerLookup != nil {
 		r.OwnerLookup.Table = strings.TrimSpace(r.OwnerLookup.Table)
 		r.OwnerLookup.KeyColumn = strings.TrimSpace(r.OwnerLookup.KeyColumn)
@@ -296,25 +420,110 @@ func canonicalFilterScalar(v any) string {
 		return strconv.FormatFloat(x, 'f', -1, 64)
 	case float32:
 		f := float64(x)
-		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f {
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f && f >= -16777216 && f <= 16777216 {
 			return strconv.FormatInt(int64(f), 10)
 		}
 		return strconv.FormatFloat(f, 'f', -1, 32)
+	case time.Time:
+		u := x.UTC()
+		if u.Nanosecond() != 0 {
+			return u.Format(time.RFC3339Nano)
+		}
+		return u.Format("2006-01-02 15:04:05")
 	default:
 		return fmt.Sprint(x)
+	}
+}
+
+func parseFilterTime(v any) (time.Time, bool) {
+	switch x := v.(type) {
+	case time.Time:
+		return x.UTC(), true
+	case string:
+		return parseFilterTimeString(x)
+	case []byte:
+		return parseFilterTimeString(string(x))
+	default:
+		return time.Time{}, false
+	}
+}
+
+func parseFilterTimeString(s string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 10 {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05.999999999-0700",
+		"2006-01-02 15:04:05-0700",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func isSpecialFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return x, true
+		}
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func compareSpecialFloats(a, b float64, op string) bool {
+	if math.IsNaN(a) || math.IsNaN(b) {
+		return op == "!=" || op == "<>"
+	}
+	switch op {
+	case "=", "==":
+		return a == b
+	case "!=", "<>":
+		return a != b
+	case ">":
+		return a > b
+	case ">=":
+		return a >= b
+	case "<":
+		return a < b
+	case "<=":
+		return a <= b
+	default:
+		return false
 	}
 }
 
 func evalCondition(actual any, op string, expected any) bool {
 	normOp := strings.ToLower(strings.TrimSpace(op))
 
+	// Unary NULL predicates must be evaluated before checking expected == nil.
+	switch normOp {
+	case "is_null":
+		return actual == nil
+	case "is_not_null":
+		return actual != nil
+	}
+
 	// Explicit SQL NULL handling: NULL never satisfies ordering, contains, or equality with non-NULL values!
 	if actual == nil {
 		switch normOp {
-		case "is_null":
-			return true
-		case "is_not_null":
-			return false
 		case "=", "==":
 			return expected == nil
 		case "!=", "<>":
@@ -334,34 +543,77 @@ func evalCondition(actual any, op string, expected any) bool {
 		}
 	}
 
+	// Handle NaN / ±Inf explicitly before string fallback so NaN never satisfies ordered comparisons
+	// and +Inf > 0 is evaluated numerically rather than lexicographically ("+Inf" < "0").
+	afSpec, aIsSpec := isSpecialFloat(actual)
+	efSpec, eIsSpec := isSpecialFloat(expected)
+	if aIsSpec || eIsSpec {
+		if normOp == "=" || normOp == "==" || normOp == "!=" || normOp == "<>" ||
+			normOp == ">" || normOp == ">=" || normOp == "<" || normOp == "<=" {
+			if aIsSpec && eIsSpec {
+				return compareSpecialFloats(afSpec, efSpec, normOp)
+			}
+			if aIsSpec {
+				if ef, ok := toFloat64(expected); ok {
+					return compareSpecialFloats(afSpec, ef, normOp)
+				}
+				return normOp == "!=" || normOp == "<>"
+			}
+			if af, ok := toFloat64(actual); ok {
+				return compareSpecialFloats(af, efSpec, normOp)
+			}
+			return normOp == "!=" || normOp == "<>"
+		}
+	}
+
+	// If either side is a Go time.Time, compare parsed instants directly so "2026-03-01 10:00:00 +0000 UTC"
+	// matches "2026-03-01 10:00:00" and orders properly against RFC3339 "2026-03-01T00:00:00Z".
+	_, aIsTime := actual.(time.Time)
+	_, eIsTime := expected.(time.Time)
+	if aIsTime || eIsTime {
+		if at, aok := parseFilterTime(actual); aok {
+			if et, eok := parseFilterTime(expected); eok {
+				switch normOp {
+				case "=", "==":
+					return at.Equal(et)
+				case "!=", "<>":
+					return !at.Equal(et)
+				case ">":
+					return at.After(et)
+				case ">=":
+					return at.After(et) || at.Equal(et)
+				case "<":
+					return at.Before(et)
+				case "<=":
+					return at.Before(et) || at.Equal(et)
+				}
+			}
+		}
+	}
+
 	aStr := canonicalFilterScalar(actual)
 	eStr := canonicalFilterScalar(expected)
 
 	switch normOp {
 	case "=", "==":
-		if ai, aok := toInt64Exact(actual); aok {
-			if ei, eok := toInt64Exact(expected); eok {
-				return ai == ei
-			}
-		}
-		return aStr == eStr
+		return scalarEqual(actual, expected, aStr, eStr)
 	case "!=", "<>":
-		if ai, aok := toInt64Exact(actual); aok {
-			if ei, eok := toInt64Exact(expected); eok {
-				return ai != ei
-			}
-		}
-		return aStr != eStr
+		return !scalarEqual(actual, expected, aStr, eStr)
 	case "contains":
 		return strings.Contains(aStr, eStr)
 	case "in":
-		return inList(aStr, expected)
+		return inList(actual, aStr, expected)
 	case "not_in":
-		return !inList(aStr, expected)
+		return !inList(actual, aStr, expected)
 	case ">", ">=", "<", "<=":
 		if ai, aok := toInt64Exact(actual); aok {
 			if ei, eok := toInt64Exact(expected); eok {
 				return compareInt64Ordered(ai, ei, normOp)
+			}
+		}
+		if ar, aok := toBigRatExact(actual); aok {
+			if er, eok := toBigRatExact(expected); eok {
+				return compareBigRatOrdered(ar, er, normOp)
 			}
 		}
 		af, aOk := toFloat64(actual)
@@ -375,23 +627,242 @@ func evalCondition(actual any, op string, expected any) bool {
 	}
 }
 
-func inList(val string, expected any) bool {
+func isStringLike(v any) bool {
+	switch v.(type) {
+	case string, []byte:
+		return true
+	default:
+		return false
+	}
+}
+
+func parseBoolToken(v any) (bool, bool) {
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "true", "1":
+			return true, true
+		case "false", "0":
+			return false, true
+		}
+	case []byte:
+		switch strings.ToLower(strings.TrimSpace(string(x))) {
+		case "true", "1":
+			return true, true
+		case "false", "0":
+			return false, true
+		}
+	case int, int64, int32, int16, int8, uint, uint64, uint32, uint16, uint8, json.Number, float64, float32:
+		if i, ok := toInt64Exact(x); ok && (i == 0 || i == 1) {
+			return i == 1, true
+		}
+	}
+	return false, false
+}
+
+func toBigRatExact(v any) (*big.Rat, bool) {
+	var raw string
+	switch x := v.(type) {
+	case nil, bool:
+		return nil, false
+	case int:
+		return new(big.Rat).SetInt64(int64(x)), true
+	case int64:
+		return new(big.Rat).SetInt64(x), true
+	case int32:
+		return new(big.Rat).SetInt64(int64(x)), true
+	case int16:
+		return new(big.Rat).SetInt64(int64(x)), true
+	case int8:
+		return new(big.Rat).SetInt64(int64(x)), true
+	case uint:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(x))), true
+	case uint64:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(x)), true
+	case uint32:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(x))), true
+	case uint16:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(x))), true
+	case uint8:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(x))), true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, false
+		}
+		raw = strconv.FormatFloat(x, 'g', -1, 64)
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		raw = strconv.FormatFloat(f, 'g', -1, 32)
+	case json.Number:
+		raw = strings.TrimSpace(x.String())
+	case string:
+		raw = strings.TrimSpace(x)
+	case []byte:
+		raw = strings.TrimSpace(string(x))
+	default:
+		return nil, false
+	}
+	if !isBoundedPlainDecimal(raw) {
+		return nil, false
+	}
+	r, ok := new(big.Rat).SetString(raw)
+	return r, ok
+}
+
+// isBoundedPlainDecimal validates strict base-10 decimal syntax [+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?
+// with |exp| <= 308, blocking Go big.Rat.SetString's binary exponents ('p'/'P', e.g. "1p10000000" OOM DoS),
+// radix prefixes (0x/0b/0o), fractions ("1/2"), and underscore separators ("1_000").
+func isBoundedPlainDecimal(raw string) bool {
+	if raw == "" || len(raw) > 128 {
+		return false
+	}
+	i := 0
+	if raw[i] == '+' || raw[i] == '-' {
+		i++
+	}
+	digits := 0
+	for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+		digits++
+		i++
+	}
+	if i < len(raw) && raw[i] == '.' {
+		i++
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			digits++
+			i++
+		}
+	}
+	if digits == 0 {
+		return false
+	}
+	if i == len(raw) {
+		return true
+	}
+	if raw[i] != 'e' && raw[i] != 'E' {
+		return false
+	}
+	i++
+	if i >= len(raw) {
+		return false
+	}
+	expStart := i
+	if raw[i] == '+' || raw[i] == '-' {
+		i++
+	}
+	expDigits := 0
+	for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+		expDigits++
+		i++
+	}
+	if expDigits == 0 || i != len(raw) {
+		return false
+	}
+	exp, err := strconv.ParseInt(raw[expStart:], 10, 64)
+	return err == nil && exp >= -308 && exp <= 308
+}
+
+func compareBigRatOrdered(a, b *big.Rat, op string) bool {
+	cmp := a.Cmp(b)
+	switch op {
+	case ">":
+		return cmp > 0
+	case ">=":
+		return cmp >= 0
+	case "<":
+		return cmp < 0
+	case "<=":
+		return cmp <= 0
+	default:
+		return false
+	}
+}
+
+func hasDecimalOrFloat(v any, s string) bool {
+	switch v.(type) {
+	case float64, float32:
+		return true
+	}
+	return strings.ContainsAny(s, ".eE")
+}
+
+func scalarEqual(actual, expected any, aStr, eStr string) bool {
+	// Boolean-aware equality: supports DB bool (true/false) compared against string ("true"/"false"/"1"/"0") or int (1/0).
+	if _, aIsBool := actual.(bool); aIsBool {
+		if eb, ok := parseBoolToken(expected); ok {
+			return actual.(bool) == eb
+		}
+	}
+	if _, eIsBool := expected.(bool); eIsBool {
+		if ab, ok := parseBoolToken(actual); ok {
+			return ab == expected.(bool)
+		}
+	}
+	// When BOTH operands are strings/bytes (e.g. org codes "0123" vs "123", or codes "0e1" vs "0e2"),
+	// NEVER coerce numerically so leading-zero tenant codes never collide across branches!
+	if isStringLike(actual) && isStringLike(expected) {
+		return aStr == eStr
+	}
+	if ai, aok := toInt64Exact(actual); aok {
+		if ei, eok := toInt64Exact(expected); eok {
+			return ai == ei
+		}
+	}
+	if ar, aok := toBigRatExact(actual); aok {
+		if er, eok := toBigRatExact(expected); eok {
+			return ar.Cmp(er) == 0
+		}
+	}
+	if hasDecimalOrFloat(actual, aStr) || hasDecimalOrFloat(expected, eStr) {
+		if af, aok := toFloat64(actual); aok {
+			if ef, eok := toFloat64(expected); eok {
+				return af == ef
+			}
+		}
+	}
+	return aStr == eStr
+}
+
+func inList(actual any, val string, expected any) bool {
 	switch list := expected.(type) {
 	case []any:
 		for _, item := range list {
-			if item != nil && canonicalFilterScalar(item) == val {
+			if item != nil && scalarEqual(actual, item, val, canonicalFilterScalar(item)) {
 				return true
 			}
 		}
 	case []string:
 		for _, item := range list {
-			if item == val {
+			if scalarEqual(actual, item, val, item) {
+				return true
+			}
+		}
+	case []int:
+		for _, item := range list {
+			if scalarEqual(actual, item, val, canonicalFilterScalar(item)) {
+				return true
+			}
+		}
+	case []int64:
+		for _, item := range list {
+			if scalarEqual(actual, item, val, canonicalFilterScalar(item)) {
+				return true
+			}
+		}
+	case []float64:
+		for _, item := range list {
+			if scalarEqual(actual, item, val, canonicalFilterScalar(item)) {
 				return true
 			}
 		}
 	case string:
 		for _, part := range strings.Split(list, ",") {
-			if strings.TrimSpace(part) == val {
+			p := strings.TrimSpace(part)
+			if p != "" && scalarEqual(actual, p, val, p) {
 				return true
 			}
 		}
@@ -423,6 +894,10 @@ func toInt64Exact(v any) (int64, bool) {
 		return 0, false
 	case uint32:
 		return int64(x), true
+	case uint16:
+		return int64(x), true
+	case uint8:
+		return int64(x), true
 	case json.Number:
 		i, err := x.Int64()
 		return i, err == nil
@@ -452,9 +927,19 @@ func toFloat64(v any) (float64, bool) {
 		return float64(x), true
 	case int32:
 		return float64(x), true
+	case int16:
+		return float64(x), true
+	case int8:
+		return float64(x), true
+	case uint:
+		return float64(x), true
 	case uint64:
 		return float64(x), true
 	case uint32:
+		return float64(x), true
+	case uint16:
+		return float64(x), true
+	case uint8:
 		return float64(x), true
 	case float64:
 		if math.IsNaN(x) || math.IsInf(x, 0) {

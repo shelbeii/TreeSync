@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/storage"
 )
@@ -89,7 +88,7 @@ func (e *NodeEngine) normalizeIncomingKeys(ctx context.Context, from string, eve
 		}
 		evt.ReceivedFrom = from
 		rec := model.DLQRecord{
-			DLQID: uuid.NewString(), EventID: evt.EventID, TableName: evt.TableName,
+			DLQID: e.dlqRecordID(evt.EventID), EventID: evt.EventID, TableName: evt.TableName,
 			PKValue: evt.PKValue, Payload: evt, ErrorMsg: err.Error(), Status: "PENDING", CreatedAt: time.Now(),
 		}
 		if err := e.db.SaveDLQ(ctx, rec); err != nil {

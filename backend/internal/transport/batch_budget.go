@@ -129,8 +129,20 @@ func MeasurePushRequestBytes(fromNodeID string, events []model.SyncEvent) (int64
 // whose uncompressed JSON PushRequest serialization (including protocol envelope) fits within maxBytes.
 // If the very first event alone exceeds maxBytes, returns (nil, 0, OversizedEventError, nil).
 func PackPushRequestPrefix(fromNodeID string, events []model.SyncEvent, maxCount int, maxBytes int64) ([]model.SyncEvent, int64, *OversizedEventError, error) {
+	return PackPushRequestPrefixWithEdge(fromNodeID, "", events, maxCount, maxBytes)
+}
+
+// PackPushRequestPrefixWithEdge packs PushRequest{FromNodeID, EdgeID, Events} accounting for EdgeID envelope overhead.
+func PackPushRequestPrefixWithEdge(fromNodeID, edgeID string, events []model.SyncEvent, maxCount int, maxBytes int64) ([]model.SyncEvent, int64, *OversizedEventError, error) {
+	prefix, _, size, ovErr, err := PackPushRequestPrefixBytes(fromNodeID, edgeID, events, maxCount, maxBytes)
+	return prefix, size, ovErr, err
+}
+
+// PackPushRequestPrefixBytes packs the longest contiguous prefix of events into an exact pre-marshaled
+// JSON PushRequest payload in a single pass, eliminating double json.Marshal on every push batch.
+func PackPushRequestPrefixBytes(fromNodeID, edgeID string, events []model.SyncEvent, maxCount int, maxBytes int64) ([]model.SyncEvent, json.RawMessage, int64, *OversizedEventError, error) {
 	if len(events) == 0 {
-		return nil, 0, nil, nil
+		return nil, nil, 0, nil, nil
 	}
 	if maxCount <= 0 || maxCount > len(events) {
 		maxCount = len(events)
@@ -141,18 +153,22 @@ func PackPushRequestPrefix(fromNodeID string, events []model.SyncEvent, maxCount
 
 	envBytes, err := json.Marshal(model.PushRequest{
 		FromNodeID: fromNodeID,
+		EdgeID:     edgeID,
 		Events:     []model.SyncEvent{},
 	})
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, nil, 0, nil, err
 	}
+	// Locate the "[]" array placeholder in envBytes so we can splice marshaled events in a single pass.
+	arrIdx := strings.Index(string(envBytes), `"events":[]`)
 	curBytes := int64(len(envBytes))
 
+	rawEvents := make([][]byte, 0, min(maxCount, 64))
 	count := 0
 	for i := 0; i < maxCount; i++ {
 		eb, err := json.Marshal(events[i])
 		if err != nil {
-			return nil, 0, nil, err
+			return nil, nil, 0, nil, err
 		}
 		add := int64(len(eb))
 		if count > 0 {
@@ -161,7 +177,7 @@ func PackPushRequestPrefix(fromNodeID string, events []model.SyncEvent, maxCount
 		if curBytes+add > maxBytes {
 			if count == 0 {
 				evt := events[i]
-				return nil, curBytes + add, &OversizedEventError{
+				return nil, nil, curBytes + add, &OversizedEventError{
 					SeqID:      evt.SeqID,
 					EventID:    evt.EventID,
 					TableName:  evt.TableName,
@@ -173,45 +189,76 @@ func PackPushRequestPrefix(fromNodeID string, events []model.SyncEvent, maxCount
 			}
 			break
 		}
+		rawEvents = append(rawEvents, eb)
 		curBytes += add
 		count++
 	}
-	return events[:count], curBytes, nil, nil
+	var payload json.RawMessage
+	if arrIdx >= 0 {
+		insertAt := arrIdx + len(`"events":[`)
+		buf := make([]byte, 0, curBytes)
+		buf = append(buf, envBytes[:insertAt]...)
+		for i, eb := range rawEvents {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, eb...)
+		}
+		buf = append(buf, envBytes[insertAt:]...)
+		payload = json.RawMessage(buf)
+	} else {
+		raw, mErr := json.Marshal(model.PushRequest{FromNodeID: fromNodeID, EdgeID: edgeID, Events: events[:count]})
+		if mErr != nil {
+			return nil, nil, 0, nil, mErr
+		}
+		payload = json.RawMessage(raw)
+		curBytes = int64(len(raw))
+	}
+	return events[:count], payload, curBytes, nil, nil
 }
 
 // PackPullResponseByBytes truncates resp.Events to the longest contiguous prefix whose uncompressed JSON
 // PullResponse serialization (including envelope fields, HasMore=true, and UnreachablePeers) fits within maxBytes.
-// When truncated, LastSeqID is rolled back to the last included event's SeqID and HasMore is set to true so the
-// puller resumes seamlessly from that contiguous position.
-// If the very first event alone exceeds maxBytes, returns (nil, OversizedEventError, nil).
 func PackPullResponseByBytes(resp *model.PullResponse, maxBytes int64) (*model.PullResponse, *OversizedEventError, error) {
-	if resp == nil || len(resp.Events) == 0 {
-		return resp, nil, nil
+	packed, _, ovErr, err := PackPullResponseBytes(resp, maxBytes)
+	return packed, ovErr, err
+}
+
+// PackPullResponseBytes truncates resp.Events to fit within maxBytes and returns the exact pre-marshaled
+// JSON response bytes in a single pass, eliminating double json.Marshal on every /pull response.
+func PackPullResponseBytes(resp *model.PullResponse, maxBytes int64) (*model.PullResponse, []byte, *OversizedEventError, error) {
+	if resp == nil {
+		return nil, nil, nil, nil
+	}
+	if len(resp.Events) == 0 {
+		raw, err := json.Marshal(resp)
+		return resp, raw, nil, err
 	}
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBodyBytes
 	}
 
-	// Measure worst-case envelope size (with HasMore=true and widest possible LastSeqID).
+	// Measure worst-case envelope size (with HasMore=false, 1 byte longer than true, and widest possible LastSeqID).
 	worstSeq := resp.LastSeqID
 	if resp.MaxOutboxSeq > worstSeq {
 		worstSeq = resp.MaxOutboxSeq
 	}
 	envProbe := *resp
 	envProbe.Events = []model.SyncEvent{}
-	envProbe.HasMore = true
+	envProbe.HasMore = false
 	envProbe.LastSeqID = worstSeq
 	envBytes, err := json.Marshal(&envProbe)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	curBytes := int64(len(envBytes))
 
+	rawEvents := make([][]byte, 0, min(len(resp.Events), 64))
 	count := 0
 	for i := range resp.Events {
 		eb, err := json.Marshal(resp.Events[i])
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		add := int64(len(eb))
 		if count > 0 {
@@ -220,7 +267,7 @@ func PackPullResponseByBytes(resp *model.PullResponse, maxBytes int64) (*model.P
 		if curBytes+add > maxBytes {
 			if count == 0 {
 				evt := resp.Events[i]
-				return nil, &OversizedEventError{
+				return nil, nil, &OversizedEventError{
 					NodeID:     resp.FromNodeID,
 					Direction:  "pull",
 					SeqID:      evt.SeqID,
@@ -234,17 +281,48 @@ func PackPullResponseByBytes(resp *model.PullResponse, maxBytes int64) (*model.P
 			}
 			break
 		}
+		rawEvents = append(rawEvents, eb)
 		curBytes += add
 		count++
 	}
 
-	if count == len(resp.Events) {
-		return resp, nil, nil
+	out := resp
+	if count < len(resp.Events) {
+		copied := *resp
+		copied.Events = resp.Events[:count]
+		copied.LastSeqID = resp.Events[count-1].SeqID
+		copied.HasMore = true
+		out = &copied
 	}
 
-	out := *resp
-	out.Events = resp.Events[:count]
-	out.LastSeqID = resp.Events[count-1].SeqID
-	out.HasMore = true
-	return &out, nil, nil
+	// Marshal final envelope with empty Events slice and splice pre-marshaled events once.
+	finalEnv := *out
+	finalEnv.Events = []model.SyncEvent{}
+	finalEnvBytes, err := json.Marshal(&finalEnv)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	arrIdx := strings.Index(string(finalEnvBytes), `"events":[]`)
+	if arrIdx >= 0 {
+		insertAt := arrIdx + len(`"events":[`)
+		totalLen := len(finalEnvBytes)
+		for i, eb := range rawEvents {
+			if i > 0 {
+				totalLen++
+			}
+			totalLen += len(eb)
+		}
+		buf := make([]byte, 0, totalLen)
+		buf = append(buf, finalEnvBytes[:insertAt]...)
+		for i, eb := range rawEvents {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, eb...)
+		}
+		buf = append(buf, finalEnvBytes[insertAt:]...)
+		return out, buf, nil, nil
+	}
+	raw, err := json.Marshal(out)
+	return out, raw, nil, err
 }

@@ -2,9 +2,13 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"time"
 )
 
 var ErrLeaseFenced = errors.New("write rejected because the leader lease changed or expired")
@@ -33,7 +37,14 @@ func WithLeaderFence(ctx context.Context, key, holder string, term, nowMillis in
 	return context.WithValue(ctx, leaderFenceKey{}, fence)
 }
 
-func checkLeaderFence(ctx context.Context, tx *sql.Tx, table, dialect string) error {
+func mysqlDDLLockKey(metaDB, leaseKey string) string {
+	sum := sha256.Sum256([]byte(metaDB + ":" + leaseKey))
+	return "treesync:ddl:" + hex.EncodeToString(sum[:20])
+}
+
+func checkLeaderFenceQuery(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, table, dialect string, withShareLock bool) error {
 	fence, ok := ctx.Value(leaderFenceKey{}).(leaderFence)
 	if !ok {
 		return nil
@@ -44,16 +55,20 @@ func checkLeaderFence(ctx context.Context, tx *sql.Tx, table, dialect string) er
 	switch dialect {
 	case "mysql":
 		clock = mysqlLeaseClockMillis
-		lock = " LOCK IN SHARE MODE"
+		if withShareLock {
+			lock = " LOCK IN SHARE MODE"
+		}
 	case "postgres":
 		arg = "$1"
 		clock = "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)"
-		lock = " FOR SHARE"
+		if withShareLock {
+			lock = " FOR SHARE"
+		}
 	}
 	var holder string
 	var term, expires, now int64
 	query := fmt.Sprintf("SELECT holder_id, fencing_term, expires_at_ms, %s FROM %s WHERE lease_key = %s%s", clock, table, arg, lock)
-	if err := tx.QueryRowContext(ctx, query, fence.key).Scan(&holder, &term, &expires, &now); err != nil {
+	if err := q.QueryRowContext(ctx, query, fence.key).Scan(&holder, &term, &expires, &now); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrLeaseFenced
 		}
@@ -66,6 +81,16 @@ func checkLeaderFence(ctx context.Context, tx *sql.Tx, table, dialect string) er
 		return ErrLeaseFenced
 	}
 	return nil
+}
+
+func checkLeaderFence(ctx context.Context, tx *sql.Tx, table, dialect string) error {
+	return checkLeaderFenceQuery(ctx, tx, table, dialect, true)
+}
+
+func checkLeaderFencePreflight(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, table, dialect string) error {
+	return checkLeaderFenceQuery(ctx, q, table, dialect, false)
 }
 
 func commitLeaderWrite(ctx context.Context, tx *sql.Tx, table, dialect string) error {
@@ -122,8 +147,10 @@ func execLeaderWrite(ctx context.Context, db *sql.DB, table, dialect, query stri
 	return result, err
 }
 
-// MySQL DDL implicitly commits its session. Keep the lease lock on a separate session
-// while the schema statement runs so takeover cannot overtake a started DDL operation.
+// MySQL DDL implicitly commits its session. Hold a dedicated session advisory lock
+// on the lease pool instead of an InnoDB LOCK IN SHARE MODE row lock so the active
+// leader's own ha-lease-loop renewals (FOR UPDATE) never self-deadlock on long DDLs,
+// while standby takeovers still coordinate on the same advisory lock key.
 func (a *MySQLAdapter) withLeaderDDL(ctx context.Context, ddl func() error) error {
 	fence, ok := ctx.Value(leaderFenceKey{}).(leaderFence)
 	if !ok {
@@ -136,20 +163,37 @@ func (a *MySQLAdapter) withLeaderDDL(ctx context.Context, ddl func() error) erro
 	if guardPool == a.db && a.db.Stats().MaxOpenConnections == 1 {
 		return fmt.Errorf("MySQL HA schema changes need at least two database connections")
 	}
+	if err := a.acquireDDLSem(ctx); err != nil {
+		return err
+	}
+	defer a.releaseDDLSem()
+
 	conn, err := guardPool.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
-	if err != nil {
+	if err := checkMySQLBinlogSource(ctx, conn); err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	if err := checkMySQLBinlogSource(ctx, tx); err != nil {
-		return err
+	lockKey := mysqlDDLLockKey(a.metaDB, fence.key)
+	var acquired sql.NullInt64
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 5)", lockKey).Scan(&acquired); err != nil || acquired.Int64 != 1 {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		if err != nil {
+			return fmt.Errorf("acquire MySQL HA DDL lock: %w", err)
+		}
+		return fmt.Errorf("acquire MySQL HA DDL lock timed out (result=%v)", acquired)
 	}
-	if err := checkLeaderFence(ctx, tx, a.sysTable("_sync_leader_lease"), "mysql"); err != nil {
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		var released sql.NullInt64
+		if rErr := conn.QueryRowContext(releaseCtx, "SELECT RELEASE_LOCK(?)", lockKey).Scan(&released); rErr != nil || released.Int64 != 1 {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	if err := checkLeaderFencePreflight(ctx, conn, a.sysTable("_sync_leader_lease"), "mysql"); err != nil {
 		return err
 	}
 	return ddl()

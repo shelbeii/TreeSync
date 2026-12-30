@@ -19,6 +19,7 @@ type SidecarPrunePolicy struct {
 	BuildOutboxGaps       func([]model.SyncEvent) []model.HistoryGapRecord
 	AllowForceOutboxPrune func() bool
 	ForceOutboxBefore     time.Time // Optional hard safety cap for permanently dead zombie peers (zero = strict zero-loss, never force-delete)
+	ForceMaxOutboxSeq     int64     // Optional upper seq_id bound for per-edge lag isolation (0 = unbounded global OutboxMaxRetention)
 	AppliedBefore         time.Time // Prune _sync_applied_events older than this
 	ConflictBefore        time.Time // Prune AUTO_RESOLVED/RESOLVED _sync_conflicts older than this (NEVER PENDING!)
 	DLQBefore             time.Time // Prune RETRIED/DISMISSED _sync_dlq older than this (NEVER PENDING!)

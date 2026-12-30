@@ -67,6 +67,9 @@ func (w *BinlogRecoveryWatermark) StageMySQLHandoff(ctx context.Context, origina
 			return report, fmt.Errorf("%w: already staged at replacement log %q", errBinlogHandoff, staged.File)
 		}
 	}
+	if original.Business == nil {
+		return report, fmt.Errorf("%w: original source database is required unless the replacement HA handoff is already published", errBinlogHandoff)
+	}
 	old, oldFence, schema, err := verifyHandoffOriginal(ctx, state, original)
 	if err != nil {
 		return report, err
@@ -171,6 +174,9 @@ func (w *BinlogRecoveryWatermark) CommitMySQLHandoff(ctx context.Context, origin
 			return w.finishMySQLHandoff(ctx, state, next, expected)
 		}
 	}
+	if original.Business == nil {
+		return report, fmt.Errorf("%w: original source database is required unless the replacement HA handoff is already published", errBinlogHandoff)
+	}
 	old, oldFence, schema, err := verifyHandoffOriginal(ctx, state, original)
 	if err != nil {
 		return report, err
@@ -209,6 +215,12 @@ func (w *BinlogRecoveryWatermark) CommitMySQLHandoff(ctx context.Context, origin
 			}
 			if published {
 				return report, fmt.Errorf("%w: HA permission was published without the recorded publication intent", errBinlogHandoff)
+			}
+			if newFence.SuperReadOnly {
+				return report, fmt.Errorf("%w: replacement is still super_read_only; use the controlled checkpoint write window", errBinlogHandoff)
+			}
+			if !newFence.DurableCommit {
+				return report, fmt.Errorf("%w: replacement checkpoint requires innodb_flush_log_at_trx_commit=1", errBinlogHandoff)
 			}
 		}
 	default:

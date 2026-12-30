@@ -173,7 +173,7 @@ func (a *MySQLAdapter) BatchGetRowMeta(ctx context.Context, tableName string, pk
 			args = append(args, pk)
 		}
 		q := fmt.Sprintf(`
-			SELECT pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
+			SELECT pk_value, last_hlc, last_origin_node, last_origin_level, COALESCE(last_origin_priority,0), last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
 			FROM %s WHERE table_name = ? AND pk_value IN (%s)`, a.sysTable("_sync_row_meta"), strings.Join(ph, ","))
 		rows, err := reader.QueryContext(ctx, q, args...)
 		if err != nil {
@@ -181,8 +181,8 @@ func (a *MySQLAdapter) BatchGetRowMeta(ctx context.Context, tableName string, pk
 		}
 		for rows.Next() {
 			var pk, lastHLC, originNode, eventID, ownerNode, colJSON string
-			var originLevel int
-			if err := rows.Scan(&pk, &lastHLC, &originNode, &originLevel, &eventID, &ownerNode, &colJSON); err != nil {
+			var originLevel, originPriority int
+			if err := rows.Scan(&pk, &lastHLC, &originNode, &originLevel, &originPriority, &eventID, &ownerNode, &colJSON); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -190,14 +190,15 @@ func (a *MySQLAdapter) BatchGetRowMeta(ctx context.Context, tableName string, pk
 			stamps := map[string]conflict.ColStamp{}
 			_ = json.Unmarshal([]byte(colJSON), &stamps)
 			result[pk] = &conflict.RowMeta{
-				TableName:       tableName,
-				PKValue:         pk,
-				LastHLC:         ts,
-				LastOriginNode:  originNode,
-				LastOriginLevel: originLevel,
-				LastEventID:     eventID,
-				OwnerNodeID:     ownerNode,
-				ColStamps:       stamps,
+				TableName:          tableName,
+				PKValue:            pk,
+				LastHLC:            ts,
+				LastOriginNode:     originNode,
+				LastOriginLevel:    originLevel,
+				LastOriginPriority: originPriority,
+				LastEventID:        eventID,
+				OwnerNodeID:        ownerNode,
+				ColStamps:          stamps,
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -448,15 +449,54 @@ func (a *MySQLAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Batch
 		return res, nil
 	}
 
-	// 2. Apply business DML in causal order, coalescing consecutive compatible UPSERTs into Multi-Row INSERTs
+	// 2. Claim non-PendingConflict event_ids in _sync_applied_events BEFORE business DML!
+	// Taking InnoDB PK locks on _sync_applied_events first prevents concurrent duplicate delivery
+	// across shards or HA handoffs from overwriting newer causal writes in business tables.
+	claimEvts := make([]model.SyncEvent, 0, len(pending))
+	claimStatuses := make([]string, 0, len(pending))
+	for _, it := range pending {
+		if it.PendingConflict != nil {
+			continue
+		}
+		st := it.ApplyStatus
+		if st == "" {
+			st = it.Action
+		}
+		claimEvts = append(claimEvts, it.Event)
+		claimStatuses = append(claimStatuses, st)
+	}
+	if len(claimEvts) > 0 {
+		claimed, err := a.execBatchClaimApplied(ctx, tx, claimEvts, claimStatuses)
+		if err != nil {
+			return BatchApplyResult{}, err
+		}
+		filtered := make([]BatchApplyItem, 0, len(pending))
+		for _, it := range pending {
+			if it.PendingConflict != nil {
+				filtered = append(filtered, it)
+				continue
+			}
+			if !claimed[it.Event.EventID] {
+				res.SkippedIdemp++
+				continue
+			}
+			filtered = append(filtered, it)
+		}
+		pending = filtered
+		if len(pending) == 0 {
+			_ = tx.Rollback()
+			tx = nil
+			return res, nil
+		}
+	}
+
+	// 3. Apply business DML in causal order, coalescing consecutive compatible UPSERTs into Multi-Row INSERTs
 	// when the target table has no secondary unique constraints (otherwise using PK-bound upserts)!
 	if err := a.execCoalescedBusinessDML(ctx, tx, pending, pkTypesByTable, writeMetaByTable); err != nil {
 		return BatchApplyResult{}, err
 	}
 
-	// 3. Bulk insert _sync_applied_events, _sync_row_meta (sorted by PK), and relay _sync_outbox in the SAME atomic tx!
-	appliedEvts := make([]model.SyncEvent, 0, len(pending))
-	appliedStatuses := make([]string, 0, len(pending))
+	// 4. Bulk upsert _sync_row_meta (sorted by PK) and relay _sync_outbox in the SAME atomic tx!
 	metas := make([]*conflict.RowMeta, 0, len(pending))
 	relayEvts := make([]*model.SyncEvent, 0, len(pending))
 
@@ -464,14 +504,6 @@ func (a *MySQLAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Batch
 	var clockFloor hlc.Timestamp
 	for _, it := range pending {
 		clockFloor = rowMetaClock(latestClock(clockFloor, it.Event.HLC), it.NewMeta)
-		status := it.ApplyStatus
-		if status == "" {
-			status = it.Action
-		}
-		if it.PendingConflict == nil {
-			appliedEvts = append(appliedEvts, it.Event)
-			appliedStatuses = append(appliedStatuses, status)
-		}
 		if it.ResolveConflictID != "" {
 			if err := resolveManualConflictTx(ctx, tx, "mysql", a.sysTable("_sync_conflicts"), it); err != nil {
 				return BatchApplyResult{}, err
@@ -494,9 +526,6 @@ func (a *MySQLAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []Batch
 		}
 	}
 
-	if err := a.execBatchInsertApplied(ctx, tx, appliedEvts, appliedStatuses, ""); err != nil {
-		return BatchApplyResult{}, err
-	}
 	if err := a.execBatchUpsertRowMeta(ctx, tx, metas); err != nil {
 		return BatchApplyResult{}, err
 	}
@@ -615,7 +644,7 @@ func (a *MySQLAdapter) execCoalescedBusinessDML(ctx context.Context, tx *sql.Tx,
 			if err != nil {
 				return err
 			}
-			if len(pkCols) == 1 {
+			if len(pkCols) == 1 && !it.PreserveOrder {
 				if len(delPKs) > 0 && (delTable != it.Event.TableName || delPKCol != pkCols[0] || len(delPKs) >= 200) {
 					if err := flushDeletes(); err != nil {
 						return err
@@ -661,6 +690,15 @@ func (a *MySQLAdapter) execCoalescedBusinessDML(ctx context.Context, tx *sql.Tx,
 				cols = append(cols, c)
 			}
 			sort.Strings(cols)
+			if it.PreserveOrder {
+				if err := flushGroup(); err != nil {
+					return err
+				}
+				if err := a.execMultiRowUpsert(ctx, tx, it.Event.TableName, it.Event.PKColumn, cols, []map[string]any{it.FinalData}, writeMetaByTable[it.Event.TableName]); err != nil {
+					return err
+				}
+				continue
+			}
 			sig := it.Event.TableName + "|" + it.Event.PKColumn + "|" + strings.Join(cols, ",")
 			maxPerChunk := mysqlMaxMultiRowItems
 			if len(cols) > 0 && mysqlMaxMultiRowParams/len(cols) < maxPerChunk {
@@ -716,7 +754,7 @@ func execMySQLRepairUpsert(ctx context.Context, tx *sql.Tx, event model.SyncEven
 	// repair to a different row via ON DUPLICATE KEY UPDATE.
 	cols := make([]string, 0, len(row))
 	for col := range row {
-		if slices.Contains(pkCols, col) {
+		if slices.ContainsFunc(pkCols, func(p string) bool { return strings.EqualFold(p, col) }) {
 			continue
 		}
 		if err := ValidateIdentifier(col); err != nil {
@@ -808,37 +846,194 @@ func (a *MySQLAdapter) execMultiRowUpsert(ctx context.Context, tx *sql.Tx, table
 	}
 	loc := a.effectiveTimeLoc()
 	offsetTimestamp := a.supportsOffsetTimestamp()
-	tuples := make([]string, len(rows))
-	binds := make([]string, len(cols))
-	args := make([]any, 0, len(rows)*len(cols))
-	for i, row := range rows {
-		for j, col := range cols {
-			bind, arg, err := mysqlWriteParameter(ctx, tx, row[col], meta.colTypes[strings.ToLower(col)], loc, offsetTimestamp)
-			if err != nil {
-				return err
+
+	// Fast partition for multi-row single-PK batches: 1 non-locking SELECT pk IN (...) splits
+	// missing rows (1 multi-row strict INSERT) from existing rows (direct PK-bound UPDATE),
+	// eliminating doomed 128-row INSERT + Error 1062 rollbacks on UPDATE/mixed batches!
+	insertRows := rows
+	var updateRows []map[string]any
+	if len(rows) > 1 && len(pkCols) == 1 {
+		pkName := pkCols[0]
+		pkType := meta.pkTypes[strings.ToLower(pkName)]
+		if pkType != LogicalBytes {
+			pkStrs := make([]string, len(rows))
+			pkArgs := make([]any, 0, len(rows))
+			binds := make([]string, 0, len(rows))
+			canPartition := true
+			for i, row := range rows {
+				pk, pErr := extractPKValueFromRow(row, pkCols)
+				if pErr != nil {
+					canPartition = false
+					break
+				}
+				pkStrs[i] = pk
+				coerced, ok := CoercePKValues(pkCols, []string{pk}, meta.pkTypes)
+				if !ok || len(coerced) != 1 {
+					canPartition = false
+					break
+				}
+				pkArgs = append(pkArgs, coerced[0])
+				binds = append(binds, "?")
 			}
-			binds[j] = bind
-			args = append(args, arg)
+			if canPartition && len(pkArgs) == len(rows) {
+				q := "SELECT " + quoteMySQLIdent(pkName) + " FROM " + quoteMySQLIdent(tableName) + " WHERE " + quoteMySQLIdent(pkName) + " IN (" + strings.Join(binds, ",") + ")"
+				qRows, qErr := tx.QueryContext(ctx, q, pkArgs...)
+				if qErr == nil {
+					existing := make(map[string]bool, len(rows))
+					for qRows.Next() {
+						var raw any
+						if sErr := qRows.Scan(&raw); sErr == nil {
+							k := formatMySQLPKComponent(raw)
+							existing[k] = true
+						}
+					}
+					rowsErr := qRows.Err()
+					_ = qRows.Close()
+					if rowsErr == nil && len(existing) > 0 {
+						insCap := max(0, len(rows)-len(existing))
+						insertRows = make([]map[string]any, 0, insCap)
+						updateRows = make([]map[string]any, 0, min(len(rows), len(existing)))
+						for i, row := range rows {
+							if existing[pkStrs[i]] {
+								updateRows = append(updateRows, row)
+							} else {
+								insertRows = append(insertRows, row)
+							}
+						}
+					}
+				}
+			}
 		}
-		tuples[i] = "(" + strings.Join(binds, ", ") + ")"
 	}
 
-	// The strict insert is atomic on InnoDB. A duplicate may be on any index,
-	// including one created outside this adapter after loading column metadata.
-	query := "INSERT INTO " + quoteMySQLIdent(tableName) + " (" + strings.Join(names, ", ") + ") VALUES " + strings.Join(tuples, ", ")
-	if _, err := tx.ExecContext(ctx, query, args...); !isMySQLDuplicateKeyErr(err) {
-		return err
+	if len(insertRows) > 0 {
+		tuples := make([]string, len(insertRows))
+		binds := make([]string, len(cols))
+		args := make([]any, 0, len(insertRows)*len(cols))
+		for i, row := range insertRows {
+			for j, col := range cols {
+				bind, arg, err := mysqlWriteParameter(ctx, tx, row[col], meta.colTypes[strings.ToLower(col)], loc, offsetTimestamp)
+				if err != nil {
+					return err
+				}
+				binds[j] = bind
+				args = append(args, arg)
+			}
+			tuples[i] = "(" + strings.Join(binds, ", ") + ")"
+		}
+		// The strict insert is atomic on InnoDB. A duplicate may be on any index,
+		// including one created outside this adapter after loading column metadata.
+		query := "INSERT INTO " + quoteMySQLIdent(tableName) + " (" + strings.Join(names, ", ") + ") VALUES " + strings.Join(tuples, ", ")
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			if !isMySQLDuplicateKeyErr(err) {
+				return err
+			}
+			for _, row := range insertRows {
+				pk, err := extractPKValueFromRow(row, pkCols)
+				if err != nil {
+					return err
+				}
+				if err := execMySQLPKBoundUpsert(ctx, tx, tableName, pkCols, pk, row, meta.pkTypes, meta.colTypes, loc, offsetTimestamp, true); err != nil {
+					return err
+				}
+			}
+		}
 	}
-	for _, row := range rows {
+	for _, row := range updateRows {
 		pk, err := extractPKValueFromRow(row, pkCols)
 		if err != nil {
 			return err
 		}
-		if err := execMySQLPKBoundUpsert(ctx, tx, tableName, pkCols, pk, row, meta.pkTypes, meta.colTypes, loc, offsetTimestamp, false); err != nil {
+		if err := execMySQLPKBoundUpsert(ctx, tx, tableName, pkCols, pk, row, meta.pkTypes, meta.colTypes, loc, offsetTimestamp, true); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (a *MySQLAdapter) execBatchClaimApplied(ctx context.Context, tx *sql.Tx, evts []model.SyncEvent, statuses []string) (map[string]bool, error) {
+	claimed := make(map[string]bool, len(evts))
+	if len(evts) == 0 {
+		return claimed, nil
+	}
+	// Sort by event_id so concurrent batches claiming overlapping event sets acquire InnoDB PK locks in identical order.
+	type claimRow struct {
+		evt    model.SyncEvent
+		status string
+	}
+	ordered := make([]claimRow, len(evts))
+	for i, evt := range evts {
+		st := ""
+		if len(statuses) > i {
+			st = statuses[i]
+		}
+		ordered[i] = claimRow{evt: evt, status: st}
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].evt.EventID < ordered[j].evt.EventID })
+
+	tbl := a.sysTable("_sync_applied_events")
+	const chunkSize = 200
+	for start := 0; start < len(ordered); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ordered) {
+			end = len(ordered)
+		}
+		chunk := ordered[start:end]
+		if len(chunk) == 1 {
+			row := chunk[0]
+			res, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT IGNORE INTO %s(event_id, table_name, pk_value, origin_node_id, hlc, status) VALUES (?, ?, ?, ?, ?, ?)`, tbl),
+				row.evt.EventID, row.evt.TableName, row.evt.PKValue, row.evt.OriginNodeID, row.evt.HLC.String(), row.status)
+			if err != nil {
+				return nil, err
+			}
+			if n, _ := res.RowsAffected(); n == 1 {
+				claimed[row.evt.EventID] = true
+			}
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `SAVEPOINT _ts_claim_sp`); err != nil {
+			return nil, err
+		}
+		tuples := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)*6)
+		for i, row := range chunk {
+			tuples[i] = "(?, ?, ?, ?, ?, ?)"
+			args = append(args, row.evt.EventID, row.evt.TableName, row.evt.PKValue, row.evt.OriginNodeID, row.evt.HLC.String(), row.status)
+		}
+		q := fmt.Sprintf(`INSERT IGNORE INTO %s(event_id, table_name, pk_value, origin_node_id, hlc, status) VALUES %s`, tbl, strings.Join(tuples, ", "))
+		res, err := tx.ExecContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		affected, _ := res.RowsAffected()
+		if affected == int64(len(chunk)) {
+			_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT _ts_claim_sp`)
+			for _, row := range chunk {
+				claimed[row.evt.EventID] = true
+			}
+			continue
+		}
+		if affected == 0 {
+			_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT _ts_claim_sp`)
+			continue
+		}
+		// Partial concurrent duplicate race: roll back only this chunk's savepoint and claim per-row deterministically.
+		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT _ts_claim_sp`); err != nil {
+			return nil, err
+		}
+		_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT _ts_claim_sp`)
+		singleQ := fmt.Sprintf(`INSERT IGNORE INTO %s(event_id, table_name, pk_value, origin_node_id, hlc, status) VALUES (?, ?, ?, ?, ?, ?)`, tbl)
+		for _, row := range chunk {
+			sRes, sErr := tx.ExecContext(ctx, singleQ, row.evt.EventID, row.evt.TableName, row.evt.PKValue, row.evt.OriginNodeID, row.evt.HLC.String(), row.status)
+			if sErr != nil {
+				return nil, sErr
+			}
+			if n, _ := sRes.RowsAffected(); n == 1 {
+				claimed[row.evt.EventID] = true
+			}
+		}
+	}
+	return claimed, nil
 }
 
 func (a *MySQLAdapter) execBatchInsertApplied(ctx context.Context, tx *sql.Tx, evts []model.SyncEvent, statuses []string, fixedStatus string) error {
@@ -906,17 +1101,17 @@ func (a *MySQLAdapter) execBatchUpsertRowMeta(ctx context.Context, tx *sql.Tx, m
 		}
 		chunk := dedup[start:end]
 		tuples := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*9)
+		args := make([]any, 0, len(chunk)*10)
 		for i, m := range chunk {
 			isDel := 0
 			if conflict.IsDeletedRowMeta(m) {
 				isDel = 1
 			}
-			tuples[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?)"
+			tuples[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 			args = append(args, m.TableName, m.PKValue, m.LastHLC.String(),
-				m.LastOriginNode, m.LastOriginLevel, m.LastEventID, m.OwnerNodeID, marshalJSON(m.ColStamps), isDel)
+				m.LastOriginNode, m.LastOriginLevel, m.LastOriginPriority, m.LastEventID, m.OwnerNodeID, marshalJSON(m.ColStamps), isDel)
 		}
-		q := fmt.Sprintf(`INSERT INTO %s(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted) VALUES %s %s`,
+		q := fmt.Sprintf(`INSERT INTO %s(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_origin_priority, last_event_id, owner_node_id, col_stamps_json, is_deleted) VALUES %s %s`,
 			rowMetaTbl, strings.Join(tuples, ", "), upsertClause)
 		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 			return err
@@ -945,20 +1140,20 @@ func (a *MySQLAdapter) execBatchAppendOutbox(ctx context.Context, tx *sql.Tx, ev
 		chunk := evts[start:end]
 		start = end
 		tuples := make([]string, len(chunk))
-		args := make([]any, 0, len(chunk)*20)
+		args := make([]any, 0, len(chunk)*22)
 		for i, evt := range chunk {
-			tuples[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+			tuples[i] = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 			args = append(args,
 				evt.EventID, evt.TableName, evt.Op, evt.PKColumn, evt.PKValue,
 				evt.OwnerNodeID, evt.OldOwnerNodeID, marshalJSON(evt.TargetNodes),
-				evt.OriginNodeID, evt.OriginLevel, evt.ReceivedFrom, marshalJSON(evt.Hops),
+				evt.OriginNodeID, evt.OriginLevel, evt.OriginPriority, evt.ReceivedFrom, evt.SourceEdgeID, marshalJSON(evt.Hops),
 				evt.HLC.PhysicalMS, evt.HLC.Logical, evt.HLC.NodeID, evt.BaseHLC.String(),
 				marshalJSON(evt.BeforeData), marshalJSON(evt.AfterData), marshalJSON(evt.ChangedCols), evt.ConfigVersion,
 			)
 		}
 		q := fmt.Sprintf(`INSERT IGNORE INTO %s(
 			event_id, table_name, op, pk_column, pk_value, owner_node_id, old_owner_node_id,
-			target_nodes_json, origin_node_id, origin_level, received_from, hops_json,
+			target_nodes_json, origin_node_id, origin_level, origin_priority, received_from, source_edge_id, hops_json,
 			hlc_ts, hlc_logical, hlc_node, base_hlc, before_json, after_json, changed_cols_json, config_version
 		) VALUES %s`, a.sysTable("_sync_outbox"), strings.Join(tuples, ", "))
 		res, err := tx.ExecContext(ctx, q, args...)

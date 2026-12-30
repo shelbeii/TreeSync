@@ -131,8 +131,10 @@ func sweepRepairTemp(root string) (int64, error) {
 			return 0, err
 		}
 		if free {
+			// Best-effort orphan cleanup: a single transient Windows/AV lock on one stale directory
+			// must NOT abort cleanup of remaining orphans or permanently block all future repairs.
 			if err := os.RemoveAll(dir); err != nil {
-				return 0, err
+				continue
 			}
 			continue
 		}
@@ -145,6 +147,31 @@ func sweepRepairTemp(root string) (int64, error) {
 			return 0, fmt.Errorf("invalid repair workspace reservation in %s", dir)
 		}
 		used += bytes
+	}
+	// Best-effort sweep of crashed/abandoned per-process interactive-audit dirs (unlocked `proc-*`)
+	// and legacy flat orphan sqlite files older than 1 hour so crashes never permanently leak GiBs!
+	interactiveDir := filepath.Join(root, "interactive-audit")
+	if iEntries, iErr := os.ReadDir(interactiveDir); iErr == nil {
+		for _, ie := range iEntries {
+			full := filepath.Join(interactiveDir, ie.Name())
+			if ie.IsDir() && strings.HasPrefix(ie.Name(), "proc-") {
+				lock, lErr := os.OpenFile(filepath.Join(full, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+				if lErr != nil {
+					continue
+				}
+				free, fErr := tryRepairFileLock(lock)
+				_ = lock.Close()
+				if fErr == nil && free {
+					_ = os.RemoveAll(full)
+				}
+				continue
+			}
+			if !ie.IsDir() && (strings.HasPrefix(ie.Name(), "treesync-report-details-") || strings.HasPrefix(ie.Name(), "treesync-audit-")) {
+				if info, sErr := ie.Info(); sErr == nil && time.Since(info.ModTime()) > time.Hour {
+					_ = os.Remove(full)
+				}
+			}
+		}
 	}
 	return used, nil
 }

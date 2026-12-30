@@ -27,6 +27,8 @@ type AuditSnapshot struct {
 	unlock      func()
 }
 
+var ErrAuditSnapshotUnsupported = fmt.Errorf("adapter does not support a consistent audit snapshot")
+
 // OpenAuditSnapshot keeps business pages and ownership reads in a single database snapshot.
 func OpenAuditSnapshot(ctx context.Context, db DBAdapter, rule *rules.SyncRule) (*AuditSnapshot, error) {
 	return openReadSnapshot(ctx, db, rule, false)
@@ -39,6 +41,9 @@ func OpenOnlineSnapshot(ctx context.Context, db DBAdapter, rule *rules.SyncRule)
 }
 
 func openReadSnapshot(ctx context.Context, db DBAdapter, rule *rules.SyncRule, online bool) (*AuditSnapshot, error) {
+	if rule == nil {
+		return nil, fmt.Errorf("open read snapshot: rule is nil")
+	}
 	cols, err := ParsePrimaryKeys(rule.PrimaryKey)
 	if err != nil {
 		return nil, err
@@ -66,10 +71,12 @@ func openReadSnapshot(ctx context.Context, db DBAdapter, rule *rules.SyncRule, o
 	case *SQLiteAdapter:
 		pool, view.bizTable = a.db, quoteSQLiteIdent
 		view.quote, view.placeholder = quoteSQLiteIdent, sqlitePlaceholder
-		view.metaTable, view.pkTypes = "_sync_row_meta", resolvePKColumnTypes(ctx, a, rule.TableName)
+		view.metaTable, view.pkTypes = "_sync_row_meta", a.cachedPKColTypes(ctx, rule.TableName)
 		view.outboxTable = "_sync_outbox"
 		options.Isolation = sql.LevelDefault
-		if online && !strings.Contains(a.dsn, ":memory:") && !strings.Contains(a.dsn, "mode=memory") {
+		// Open an isolated read-only WAL connection for ANY file-backed SQLite DB (not just online=true)
+		// so full-table Merkle/audit scans never hold a.mu.Lock() and stall concurrent sync writers!
+		if !strings.Contains(a.dsn, ":memory:") && !strings.Contains(a.dsn, "mode=memory") {
 			pool, err = sql.Open("sqlite", a.dsn)
 			if err != nil {
 				return nil, err
@@ -81,7 +88,7 @@ func openReadSnapshot(ctx context.Context, db DBAdapter, rule *rules.SyncRule, o
 			release = a.mu.Unlock
 		}
 	default:
-		return nil, fmt.Errorf("adapter %s does not support a consistent audit snapshot", db.DriverName())
+		return nil, fmt.Errorf("%w: %s", ErrAuditSnapshotUnsupported, db.DriverName())
 	}
 	if release != nil {
 		// Return the connection before releasing its pool or adapter lock.
@@ -92,6 +99,12 @@ func openReadSnapshot(ctx context.Context, db DBAdapter, rule *rules.SyncRule, o
 			release()
 		}
 		return nil, err
+	}
+	if _, isMySQL := db.(*MySQLAdapter); isMySQL {
+		if err := checkMySQLBinlogSource(ctx, view.tx); err != nil {
+			view.Close()
+			return nil, err
+		}
 	}
 	return view, nil
 }
@@ -106,42 +119,57 @@ func (v *AuditSnapshot) ReadRowVersions(ctx context.Context, table string, keys 
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	args := make([]any, 1, len(keys)+1)
-	args[0] = table
-	binds := make([]string, len(keys))
-	for i, key := range keys {
-		args = append(args, key)
-		binds[i] = v.placeholder(i + 2)
-	}
-	query := "SELECT pk_value, last_hlc, last_origin_node, last_origin_level, COALESCE(col_stamps_json,'{}') FROM " +
-		v.metaTable + " WHERE table_name=" + v.placeholder(1) + " AND pk_value IN (" + strings.Join(binds, ",") + ")"
-	rows, err := v.tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	versions := make(map[string]model.SnapshotRowVersion, len(keys))
-	for rows.Next() {
-		var key, timestamp, encoded string
-		var version model.SnapshotRowVersion
-		if err := rows.Scan(&key, &timestamp, &version.OriginNode, &version.OriginLevel, &encoded); err != nil {
+	const chunkSize = 400
+	for start := 0; start < len(keys); start += chunkSize {
+		end := start + chunkSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		chunk := keys[start:end]
+		args := make([]any, 1, len(chunk)+1)
+		args[0] = table
+		binds := make([]string, len(chunk))
+		for i, key := range chunk {
+			args = append(args, key)
+			binds[i] = v.placeholder(i + 2)
+		}
+		query := "SELECT pk_value, last_hlc, last_origin_node, last_origin_level, COALESCE(last_origin_priority,0), COALESCE(col_stamps_json,'{}') FROM " +
+			v.metaTable + " WHERE table_name=" + v.placeholder(1) + " AND pk_value IN (" + strings.Join(binds, ",") + ")"
+		rows, err := v.tx.QueryContext(ctx, query, args...)
+		if err != nil {
 			return nil, err
 		}
-		version.HLC, err = hlc.Parse(timestamp)
-		if err != nil {
-			return nil, fmt.Errorf("snapshot version for %s/%s: %w", table, key, err)
+		for rows.Next() {
+			var key, timestamp, encoded string
+			var version model.SnapshotRowVersion
+			if err := rows.Scan(&key, &timestamp, &version.OriginNode, &version.OriginLevel, &version.OriginPriority, &encoded); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			version.HLC, err = hlc.Parse(timestamp)
+			if err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("snapshot version for %s/%s: %w", table, key, err)
+			}
+			if version.HLC.IsZero() {
+				continue
+			}
+			if err := json.Unmarshal([]byte(encoded), &version.ColStamps); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("snapshot column versions for %s/%s: %w", table, key, err)
+			}
+			if _, deleted := version.ColStamps[conflict.DeletedMetaSentinel]; !deleted {
+				versions[key] = version
+			}
 		}
-		if version.HLC.IsZero() {
-			continue
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
 		}
-		if err := json.Unmarshal([]byte(encoded), &version.ColStamps); err != nil {
-			return nil, fmt.Errorf("snapshot column versions for %s/%s: %w", table, key, err)
-		}
-		if _, deleted := version.ColStamps[conflict.DeletedMetaSentinel]; !deleted {
-			versions[key] = version
-		}
+		rows.Close()
 	}
-	return versions, rows.Err()
+	return versions, nil
 }
 
 func (v *AuditSnapshot) Close() {
@@ -197,7 +225,11 @@ func (v *AuditSnapshot) ResolveOwners(ctx context.Context, rule *rules.SyncRule,
 		for i, row := range rows {
 			ownerKeys[i] = rule.ExtractOwnerKey(row)
 		}
-		prefix := "SELECT " + v.quote(lookup.ValueColumn) + " FROM " + v.bizTable(lookup.Table) +
+		valCast := "CAST(" + v.quote(lookup.ValueColumn) + " AS TEXT)"
+		if v.quote("a") == "`a`" {
+			valCast = "CAST(" + v.quote(lookup.ValueColumn) + " AS CHAR)"
+		}
+		prefix := "SELECT " + valCast + " FROM " + v.bizTable(lookup.Table) +
 			" WHERE " + v.quote(lookup.KeyColumn) + "="
 		values, err := v.readOwnerColumns(ctx, ownerKeys, func(key string, param int) (string, []any) {
 			arg, ok := coerceLookupKey(key, v.lookupType)

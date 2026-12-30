@@ -13,8 +13,16 @@ import (
 )
 
 func insertConflictRowOnce(ctx context.Context, tx *sql.Tx, dialect, table, columns, key string, args ...any) (bool, error) {
+	return insertConflictRowOnceWithExprs(ctx, tx, dialect, table, columns, key, nil, args...)
+}
+
+func insertConflictRowOnceWithExprs(ctx context.Context, tx *sql.Tx, dialect, table, columns, key string, exprOverrides map[int]string, args ...any) (bool, error) {
 	binds := make([]string, len(args))
 	for i := range binds {
+		if expr, ok := exprOverrides[i]; ok {
+			binds[i] = expr
+			continue
+		}
 		binds[i] = "?"
 		if dialect == "postgres" {
 			binds[i] = fmt.Sprintf("$%d", i+1)
@@ -49,14 +57,23 @@ func queueManualConflictTx(ctx context.Context, tx *sql.Tx, dialect, appliedTabl
 	if !claimed {
 		return false, false, nil
 	}
-	var createdAt any = rec.CreatedAt
-	if dialect == "sqlite" {
-		createdAt = formatSQLiteUTC(rec.CreatedAt)
+	createdTime := rec.CreatedAt
+	if createdTime.IsZero() {
+		createdTime = time.Now()
 	}
-	queued, err = insertConflictRowOnce(ctx, tx, dialect, conflictTable,
-		"conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status, "+
-			"local_json, remote_json, local_hlc, remote_hlc, local_node, remote_node, remote_level, summary, created_at", "conflict_id",
-		rec.ConflictID, rec.EventID, rec.TableName, rec.PKColumn, rec.PKValue, rec.OwnerNodeID, string(rec.Strategy), rec.Status,
+	var createdAt any = createdTime
+	var exprOverrides map[int]string
+	switch dialect {
+	case "sqlite":
+		createdAt = formatSQLiteUTC(createdTime)
+	case "mysql":
+		createdAt = mysqlTimestampCutoffArg(createdTime)
+		exprOverrides = map[int]string{17: "FROM_UNIXTIME(CAST(? AS DECIMAL(20,6)))"}
+	}
+	queued, err = insertConflictRowOnceWithExprs(ctx, tx, dialect, conflictTable,
+		"conflict_id, event_id, table_name, pk_column, pk_value, remote_op, owner_node_id, strategy, status, "+
+			"local_json, remote_json, local_hlc, remote_hlc, local_node, remote_node, remote_level, summary, created_at", "conflict_id", exprOverrides,
+		rec.ConflictID, rec.EventID, rec.TableName, rec.PKColumn, rec.PKValue, rec.RemoteOp, rec.OwnerNodeID, string(rec.Strategy), rec.Status,
 		marshalJSON(rec.LocalData), marshalJSON(rec.RemoteData), rec.LocalHLC, rec.RemoteHLC, rec.LocalNode, rec.RemoteNode, rec.RemoteLevel, rec.Summary, createdAt)
 	if err != nil {
 		return true, false, fmt.Errorf("%w: write pending conflict: %w", ErrSyncStateCommit, err)
@@ -74,6 +91,10 @@ func resolveManualConflictTx(ctx context.Context, tx *sql.Tx, dialect, table str
 	switch dialect {
 	case "sqlite":
 		args[2] = formatSQLiteUTC(now)
+	case "mysql":
+		args[2] = mysqlTimestampCutoffArg(now)
+		query = "UPDATE " + table + " SET status = 'RESOLVED', resolution = ?, merged_json = ?, resolved_at = FROM_UNIXTIME(CAST(? AS DECIMAL(20,6)))" +
+			" WHERE status = 'PENDING' AND table_name = ? AND pk_value = ? AND (conflict_id = ? OR (event_id = ? AND event_id <> ''))"
 	case "postgres":
 		query = "UPDATE " + table + " SET status = 'RESOLVED', resolution = $1, merged_json = $2, resolved_at = $3" +
 			" WHERE status = 'PENDING' AND table_name = $4 AND pk_value = $5 AND (conflict_id = $6 OR (event_id = $7 AND event_id <> ''))"

@@ -269,9 +269,17 @@ func TestAllDeployAndE2EYAMLConfigsValid(t *testing.T) {
 		t.Fatalf("expected >= 3 deploy/config/*.yaml files, got %d (err=%v)", len(prodMatches), err)
 	}
 	t.Setenv("TREESYNC_CLUSTER_SECRET", "local-config-test-secret")
+	t.Setenv("TREESYNC_DB_DSN", "treesync:test-pass@tcp(127.0.0.1:3306)/treesync_biz?parseTime=true")
 	for _, p := range prodMatches {
-		if _, _, err := LoadNodeFileConfig(p); err != nil {
+		fc, cfg, err := LoadNodeFileConfig(p)
+		if err != nil {
 			t.Fatalf("LoadNodeFileConfig(%s) failed: %v", p, err)
+		}
+		// Enforce least-privilege production config template invariant: only local node carries db.dsn!
+		for _, n := range cfg.Topology.AllSorted() {
+			if n.ID != fc.NodeID && n.DB.DSN != "" {
+				t.Fatalf("%s: non-local node %s must NOT embed plaintext db.dsn", p, n.ID)
+			}
 		}
 	}
 }

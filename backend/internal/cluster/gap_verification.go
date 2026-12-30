@@ -46,7 +46,12 @@ func (m *Manager) verifyGapRecovery(ctx context.Context, root *server.NodeAgent,
 		beforeSource.ConfigVersion != job.ConfigVersion || beforeTarget.ConfigVersion != job.ConfigVersion {
 		return fmt.Errorf("recovery nodes changed configuration or database instance")
 	}
-	if original.Kind != model.GapKindOutboxReplay && beforeSource.ConfirmedPeerSeq < beforeSource.OutboxSeq {
+	// On pull-driven links with an OPEN OUTBOX_FORCE_PRUNED gap where ConfirmedPeerSeq < RemovedThroughSeq,
+	// handlePull intentionally blocks catch-up until the gap is resolved — allow verification once all tables
+	// match under a stable (beforeSource, beforeTarget) == (afterSource, afterTarget) fence (matching OUTBOX_REPLAY_BLOCKED).
+	pullBlockedForcePrune := original.Kind == model.GapKindOutboxForcePruned &&
+		original.RemovedThroughSeq > 0 && beforeSource.ConfirmedPeerSeq < original.RemovedThroughSeq
+	if original.Kind != model.GapKindOutboxReplay && !pullBlockedForcePrune && beforeSource.ConfirmedPeerSeq < beforeSource.OutboxSeq {
 		return fmt.Errorf("目标确认游标 %d 尚未到达源端位点 %d", beforeSource.ConfirmedPeerSeq, beforeSource.OutboxSeq)
 	}
 	for _, table := range job.Tables {

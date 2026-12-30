@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/treesync/treesync/internal/conflict"
@@ -47,7 +48,9 @@ func readRepairSummary(ctx context.Context, db storage.DBAdapter, key string, jo
 	checkDrift := report != nil && !report.Consistent
 	if consistent {
 		summary.VerifiedCount = summary.AppliedCount
-	} else if checkDrift && job.Format == repairExpiredFormat {
+	} else if checkDrift {
+		// Always reset before recounting verified rows from page outcomes so replaying a persisted
+		// DRIFT_REMAINING manifest never adds on top of its previously persisted VerifiedCount.
 		summary.VerifiedCount = 0
 	}
 	previewBytes := 0
@@ -115,7 +118,14 @@ func (a *NodeAgent) verifyRepairJob(ctx context.Context, cfg *model.ClusterConfi
 	report, summary, err := a.readRepairVerification(ctx, cfg, source, target, key, job, compact)
 	summary.PagesProcessed = pages
 	if err != nil {
+		summary.Verified = false
 		summary.VerifyStatus, summary.VerifyError = "VERIFY_FAILED", err.Error()
+		// Start retention expiry window even on VERIFY_FAILED once all repair pages have committed
+		// so transient verification failures never permanently leak RepairNodeMaxMB quota!
+		if job.Format == repairPlanFormat && job.Next == job.PageCount && job.Summary.PendingCount == 0 {
+			_ = a.persistRepairVerifyStatus(ctx, key, job, false, 0, "VERIFY_FAILED", err.Error())
+			_ = a.retainRepairReceipt(ctx, key)
+		}
 		if before == nil {
 			before = &model.AuditReport{TableName: job.Table, SourceNodeID: source.ID, TargetNodeID: target.ID}
 		}
@@ -125,13 +135,34 @@ func (a *NodeAgent) verifyRepairJob(ctx context.Context, cfg *model.ClusterConfi
 	summary.VerifyStatus = "DRIFT_REMAINING"
 	if report.Consistent {
 		summary.VerifyStatus = "CONSISTENT"
-		if job.Format == repairPlanFormat {
-			if err := a.retainRepairReceipt(ctx, key); err != nil {
-				return report, summary, err
-			}
+	}
+	// Persist observed verification status and start retention expiry window for ALL terminal completed plans
+	// (both CONSISTENT and DRIFT_REMAINING) so compaction preserves accurate outcomes and never leaks RepairNodeMaxMB!
+	if job.Format == repairPlanFormat && job.Next == job.PageCount && job.Summary.PendingCount == 0 {
+		_ = a.persistRepairVerifyStatus(ctx, key, job, true, summary.VerifiedCount, summary.VerifyStatus, "")
+		if err := a.retainRepairReceipt(ctx, key); err != nil {
+			return report, summary, err
 		}
 	}
 	return report, summary, nil
+}
+
+func (a *NodeAgent) persistRepairVerifyStatus(ctx context.Context, key string, job *repairManifest, verified bool, verifiedCount int, verifyStatus, verifyErr string) error {
+	if job == nil || job.Format != repairPlanFormat {
+		return nil
+	}
+	updated := *job
+	updated.Summary.Verified = verified
+	updated.Summary.VerifiedCount = verifiedCount
+	updated.Summary.VerifyStatus = verifyStatus
+	updated.Summary.VerifyError = verifyErr
+	updated.Summary.Rows = nil
+	updated.Summary.PagesProcessed = 0
+	raw, err := json.Marshal(updated)
+	if err != nil {
+		return err
+	}
+	return a.Engine.DB().SaveConfig(ctx, key, updated.Version, raw)
 }
 
 func (a *NodeAgent) readRepairVerification(ctx context.Context, cfg *model.ClusterConfig, source, target *topology.Node,

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,10 +18,12 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("边车库认证存储未就绪"))
 		return
 	}
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	q := truncateString(strings.TrimSpace(r.URL.Query().Get("q")), 1024)
 	role := strings.TrimSpace(r.URL.Query().Get("role"))
 
-	users, err := store.ListUsers(r.Context(), q, role)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	users, err := store.ListUsers(ctx, q, role)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("查询用户列表失败: %w", err))
 		return
@@ -51,7 +54,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		Enabled     *bool            `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("无效的请求体"))
+		writeDecodeErr(w, err, "无效的请求体")
 		return
 	}
 	username, err := validateUsername(req.Username)
@@ -134,7 +137,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Enabled     *bool             `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("无效的请求体"))
+		writeDecodeErr(w, err, "无效的请求体")
 		return
 	}
 	if req.DisplayName == nil && req.Role == nil && req.Enabled == nil {
@@ -196,12 +199,16 @@ func (s *Server) handleResetUserPassword(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("缺少用户 ID"))
 		return
 	}
+	if p, ok := principalFromContext(r.Context()); ok && p.User.UserID == targetID {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("请使用「修改我的密码」接口变更当前登录账号密码，不能通过管理员重置接口重置自身"))
+		return
+	}
 
 	var req struct {
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("无效的请求体"))
+		writeDecodeErr(w, err, "无效的请求体")
 		return
 	}
 	if err := validatePassword(req.Password); err != nil {

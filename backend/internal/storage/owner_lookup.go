@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -100,7 +101,7 @@ func (a *SQLiteAdapter) LookupColumnValues(ctx context.Context, tableName, keyCo
 		return out, nil
 	}
 
-	colTypes := resolvePKColumnTypes(ctx, a, tableName)
+	colTypes := a.cachedPKColTypes(ctx, tableName)
 	keyType := colTypes[strings.ToLower(keyCol)]
 
 	a.mu.Lock()
@@ -256,11 +257,17 @@ func (a *PostgresAdapter) LookupColumnValues(ctx context.Context, tableName, key
 func coerceLookupKey(raw string, lt LogicalType) (any, bool) {
 	switch lt {
 	case LogicalInt, LogicalBigInt:
-		n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-		if err != nil {
-			return nil, false
+		trimmed := strings.TrimSpace(raw)
+		n, err := strconv.ParseInt(trimmed, 10, 64)
+		if err == nil {
+			return n, true
 		}
-		return n, true
+		if lt == LogicalBigInt && errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(trimmed, "-") {
+			if u, uErr := strconv.ParseUint(trimmed, 10, 64); uErr == nil {
+				return u, true
+			}
+		}
+		return nil, false
 	case LogicalFloat:
 		f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 		if err != nil {

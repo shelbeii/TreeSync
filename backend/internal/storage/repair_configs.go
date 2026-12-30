@@ -137,6 +137,8 @@ func (s repairConfigDB) reservePlan(ctx context.Context, tx *sql.Tx, budget Repa
 		}
 		// Uncharged legacy plans and permanent terminal markers participate
 		// in admission without requiring a rewrite on upgrade.
+		// Exclude paged detail records (`repair_job:<id>:<page>`) whose parent `<id>` is already charged
+		// under `repair_charge:<id>` so active paged plans are NEVER double-counted!
 		suffix := "CASE WHEN r.config_key LIKE 'repair!_job:%' ESCAPE '!' THEN SUBSTR(r.config_key, 12, 64) ELSE r.config_key END"
 		concat := "CONCAT('repair_charge:', " + suffix + ")"
 		bytes := "OCTET_LENGTH(r.payload_json)"
@@ -146,7 +148,8 @@ func (s repairConfigDB) reservePlan(ctx context.Context, tx *sql.Tx, budget Repa
 		}
 		query := "SELECT COALESCE((SELECT SUM(version) FROM " + s.table +
 			" WHERE config_key LIKE 'repair!_charge:%' ESCAPE '!'), 0) + " +
-			"COALESCE((SELECT SUM(" + bytes + ") FROM " + s.table + " r WHERE (r.config_key LIKE 'repair!_job:%' ESCAPE '!'" +
+			"COALESCE((SELECT SUM(" + bytes + ") FROM " + s.table + " r WHERE (" +
+			"(r.config_key LIKE 'repair!_job:%' ESCAPE '!' AND r.config_key NOT LIKE 'repair!_job:%:%' ESCAPE '!')" +
 			" OR r.config_key LIKE 'whole!_db!_noop:%' ESCAPE '!')" +
 			" AND NOT EXISTS (SELECT 1 FROM " + s.table +
 			" c WHERE c.config_key=" + concat + ")), 0)"

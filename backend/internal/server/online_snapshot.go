@@ -86,13 +86,21 @@ func (a *NodeAgent) openOnlineSnapshot(ctx context.Context, table, target string
 	}
 	lease := a.LeaseGuard()
 	var term int64
+	baseCtx := context.Background()
 	if lease != nil {
-		term = lease.FencingTerm()
-		if _, leader := a.LeaderWriteContext(ctx); !leader || term <= 0 {
+		leaderCtx, leader := a.LeaderWriteContext(ctx)
+		if !leader {
 			return nil, errSnapshotExpired
 		}
+		term = lease.FencingTerm()
+		if term <= 0 || a.LeaseGuard() != lease || !lease.IsLeader() {
+			return nil, errSnapshotExpired
+		}
+		// Preserve WithMySQLBinlogSource and WithLeaderFence values attached by LeaderWriteContext
+		// while decoupling cancellation from the opening HTTP request!
+		baseCtx = context.WithoutCancel(leaderCtx)
 	}
-	sessionCtx, cancel := context.WithTimeout(context.Background(), snapshotLifetime)
+	sessionCtx, cancel := context.WithTimeout(baseCtx, snapshotLifetime)
 	stopOpening := context.AfterFunc(ctx, cancel)
 	defer stopOpening()
 	s := &onlineSnapshot{
@@ -287,8 +295,8 @@ func (a *NodeAgent) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if int64(len(raw)) <= budget {
-			writeJSONBytesForReq(w, r, http.StatusOK, raw)
-			if id == "" && !page.HasMore {
+			writeErr := writeJSONBytesForReq(w, r, http.StatusOK, raw)
+			if !page.HasMore || (opening && (writeErr != nil || r.Context().Err() != nil)) {
 				a.closeOnlineSnapshot(s)
 			}
 			return
@@ -314,8 +322,11 @@ func (a *NodeAgent) PushSnapshotToTarget(ctx context.Context, table string, targ
 		return 0, err
 	}
 	defer a.closeOnlineSnapshot(s)
-	me, _ := s.cfg.Topology.Get(a.Engine.NodeID())
-	target, _ = s.cfg.Topology.Get(s.boundary.TargetNodeID)
+	me, okMe := s.cfg.Topology.Get(a.Engine.NodeID())
+	target, okTgt := s.cfg.Topology.Get(s.boundary.TargetNodeID)
+	if !okMe || me == nil || !okTgt || target == nil {
+		return 0, errSnapshotRule
+	}
 	canPushConfig := s.cfg.Topology.IsAncestor(me.ID, target.ID)
 	return copySnapshotPages(func(after string, limit int) (*model.SnapshotPage, error) {
 		return a.readOnlineSnapshot(ctx, s, after, limit)
@@ -345,6 +356,10 @@ func (a *NodeAgent) PushSnapshotToTarget(ctx context.Context, table string, targ
 
 // BootstrapTableSnapshot pulls and applies pages from a single source view.
 func (a *NodeAgent) BootstrapTableSnapshot(ctx context.Context, table string, source *topology.Node) (int, error) {
+	ctx, leader := a.LeaderWriteContext(ctx)
+	if !leader {
+		return 0, storage.ErrLeaseFenced
+	}
 	cfg := a.Engine.Config()
 	if cfg == nil || cfg.Topology == nil || source == nil {
 		return 0, errSnapshotRule
@@ -412,5 +427,8 @@ func copySnapshotPages(fetch func(string, int) (*model.SnapshotPage, error), app
 			return total, nil
 		}
 		after = page.NextPK
+		// Restore full page size after advancing past a wide row so one large record
+		// never permanently degrades multi-million-row snapshots to 1 row/RTT!
+		limit = snapshotPageSize
 	}
 }

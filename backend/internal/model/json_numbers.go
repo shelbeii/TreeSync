@@ -3,23 +3,45 @@ package model
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 )
 
-// DecodeJSONPreserveNumbers decodes JSON using json.Decoder.UseNumber() so 64-bit BIGINT / Snowflake IDs
-// inside dynamic map[string]any payloads are never silently rounded by IEEE-754 float64.
+// DecodeJSONPreserveNumbers decodes a single JSON value using json.Decoder.UseNumber() so 64-bit BIGINT / Snowflake IDs
+// inside dynamic map[string]any payloads are never silently rounded by IEEE-754 float64, rejecting trailing tokens.
 func DecodeJSONPreserveNumbers(data []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON data")
+		}
+		return err
+	}
+	return nil
 }
 
-// DecodeJSONReaderPreserveNumbers decodes JSON from an io.Reader with UseNumber() enabled.
+// DecodeJSONReaderPreserveNumbers decodes a single JSON value from an io.Reader with UseNumber() enabled,
+// rejecting unexpected trailing tokens after the root value.
 func DecodeJSONReaderPreserveNumbers(r io.Reader, dst any) error {
 	dec := json.NewDecoder(r)
 	dec.UseNumber()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON data")
+		}
+		return err
+	}
+	return nil
 }
 
 // NormalizeJSONMap converts json.Number entries in-place into exact int64 (for integers within int64 range),
@@ -60,11 +82,22 @@ func normalizeJSONNumber(x json.Number) any {
 		// Preserve integers exceeding int64 range verbatim as string rather than rounding to float64.
 		return raw
 	}
-	// Preserve high-precision decimals (>15 significant digits) as exact string instead of float64 rounding.
+	// Preserve high-precision decimals (>15 significant mantissa digits) as exact string instead of float64 rounding.
+	// Ignore leading zeros and stop before exponent ('e'/'E') so 0.0000000000000012 and 1.2e-15 behave consistently.
 	sigDigits := 0
+	seenNonZero := false
 	for i := 0; i < len(raw); i++ {
-		if raw[i] >= '0' && raw[i] <= '9' {
-			sigDigits++
+		ch := raw[i]
+		if ch == 'e' || ch == 'E' {
+			break
+		}
+		if ch >= '0' && ch <= '9' {
+			if ch != '0' {
+				seenNonZero = true
+			}
+			if seenNonZero {
+				sigDigits++
+			}
 		}
 	}
 	if sigDigits > 15 {
@@ -92,7 +125,14 @@ func NormalizeJSONValue(v any) any {
 	}
 }
 
+func isJSONNull(data []byte) bool {
+	return bytes.Equal(bytes.TrimSpace(data), []byte("null"))
+}
+
 func (r *RawChange) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) {
+		return nil
+	}
 	type alias RawChange
 	var aux alias
 	if err := DecodeJSONPreserveNumbers(data, &aux); err != nil {
@@ -105,6 +145,9 @@ func (r *RawChange) UnmarshalJSON(data []byte) error {
 }
 
 func (e *SyncEvent) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) {
+		return nil
+	}
 	type alias SyncEvent
 	var aux alias
 	if err := DecodeJSONPreserveNumbers(data, &aux); err != nil {
@@ -117,6 +160,9 @@ func (e *SyncEvent) UnmarshalJSON(data []byte) error {
 }
 
 func (c *ConflictRecord) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) {
+		return nil
+	}
 	type alias ConflictRecord
 	var aux alias
 	if err := DecodeJSONPreserveNumbers(data, &aux); err != nil {
@@ -130,6 +176,9 @@ func (c *ConflictRecord) UnmarshalJSON(data []byte) error {
 }
 
 func (p *SnapshotPage) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) {
+		return nil
+	}
 	type alias SnapshotPage
 	var aux alias
 	if err := DecodeJSONPreserveNumbers(data, &aux); err != nil {
@@ -143,6 +192,9 @@ func (p *SnapshotPage) UnmarshalJSON(data []byte) error {
 }
 
 func (d *AuditRowDiff) UnmarshalJSON(data []byte) error {
+	if isJSONNull(data) {
+		return nil
+	}
 	type alias AuditRowDiff
 	var aux alias
 	if err := DecodeJSONPreserveNumbers(data, &aux); err != nil {

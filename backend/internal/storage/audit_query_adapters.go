@@ -30,13 +30,15 @@ func (a *SQLiteAdapter) QueryConflictsPaged(ctx context.Context, q ConflictQuery
 	if err := a.db.QueryRowContext(qCtx, `SELECT COUNT(*) FROM _sync_conflicts`+whereSQL, args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	if err := a.db.QueryRowContext(qCtx, `SELECT COUNT(*) FROM _sync_conflicts WHERE status = 'PENDING'`).Scan(&pending); err != nil {
+	if status == "PENDING" && strings.TrimSpace(q.Search) == "" {
+		pending = total
+	} else if err := a.db.QueryRowContext(qCtx, `SELECT COUNT(*) FROM _sync_conflicts WHERE status = 'PENDING'`).Scan(&pending); err != nil {
 		return nil, err
 	}
 
 	pageArgs := append(append([]any(nil), args...), q.Limit, q.Offset)
 	rows, err := a.db.QueryContext(qCtx, `
-		SELECT conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+		SELECT conflict_id, event_id, table_name, pk_column, pk_value, COALESCE(remote_op,''), owner_node_id, strategy, status,
 		       COALESCE(local_json,''), COALESCE(remote_json,''), COALESCE(merged_json,''),
 		       local_hlc, remote_hlc, local_node, remote_node, remote_level,
 		       resolution, COALESCE(summary,''), created_at, resolved_at
@@ -79,7 +81,9 @@ func (a *SQLiteAdapter) QueryDLQPaged(ctx context.Context, q DLQQuery) (*DLQPage
 	if err := a.db.QueryRowContext(qCtx, `SELECT COUNT(*) FROM _sync_dlq`+whereSQL, args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	if err := a.db.QueryRowContext(qCtx, `SELECT COUNT(*) FROM _sync_dlq WHERE status = 'PENDING'`).Scan(&pending); err != nil {
+	if status == "PENDING" && strings.TrimSpace(q.Search) == "" {
+		pending = total
+	} else if err := a.db.QueryRowContext(qCtx, `SELECT COUNT(*) FROM _sync_dlq WHERE status = 'PENDING'`).Scan(&pending); err != nil {
 		return nil, err
 	}
 
@@ -130,7 +134,7 @@ func (a *SQLiteAdapter) QueryEventsPaged(ctx context.Context, q EventQuery) (*Ev
 	rows, err := a.db.QueryContext(qCtx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       %s, %s, COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM _sync_outbox%s ORDER BY seq_id DESC LIMIT ? OFFSET ?`, beforeExpr, afterExpr, whereSQL), pageArgs...)
@@ -158,7 +162,7 @@ func (a *SQLiteAdapter) GetEventByID(ctx context.Context, eventID string) (*mode
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       COALESCE(before_json,''), COALESCE(after_json,''), COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM _sync_outbox WHERE event_id = ? LIMIT 1`, eventID)
@@ -187,13 +191,15 @@ func (a *MySQLAdapter) QueryConflictsPaged(ctx context.Context, q ConflictQuery)
 	if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s%s`, tbl, whereSQL), args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE status = 'PENDING'`, tbl)).Scan(&pending); err != nil {
+	if status == "PENDING" && strings.TrimSpace(q.Search) == "" {
+		pending = total
+	} else if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE status = 'PENDING'`, tbl)).Scan(&pending); err != nil {
 		return nil, err
 	}
 
 	pageArgs := append(append([]any(nil), args...), q.Limit, q.Offset)
 	rows, err := a.db.QueryContext(qCtx, fmt.Sprintf(`
-		SELECT conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+		SELECT conflict_id, event_id, table_name, pk_column, pk_value, COALESCE(remote_op,''), owner_node_id, strategy, status,
 		       COALESCE(local_json,''), COALESCE(remote_json,''), COALESCE(merged_json,''),
 		       local_hlc, remote_hlc, local_node, remote_node, remote_level,
 		       resolution, COALESCE(summary,''), created_at, resolved_at
@@ -234,7 +240,9 @@ func (a *MySQLAdapter) QueryDLQPaged(ctx context.Context, q DLQQuery) (*DLQPage,
 	if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s%s`, tbl, whereSQL), args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE status = 'PENDING'`, tbl)).Scan(&pending); err != nil {
+	if status == "PENDING" && strings.TrimSpace(q.Search) == "" {
+		pending = total
+	} else if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE status = 'PENDING'`, tbl)).Scan(&pending); err != nil {
 		return nil, err
 	}
 
@@ -283,7 +291,7 @@ func (a *MySQLAdapter) QueryEventsPaged(ctx context.Context, q EventQuery) (*Eve
 	rows, err := a.db.QueryContext(qCtx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       %s, %s, COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s%s ORDER BY seq_id DESC LIMIT ? OFFSET ?`, beforeExpr, afterExpr, tbl, whereSQL), pageArgs...)
@@ -309,7 +317,7 @@ func (a *MySQLAdapter) GetEventByID(ctx context.Context, eventID string) (*model
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       COALESCE(before_json,''), COALESCE(after_json,''), COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s WHERE event_id = ? LIMIT 1`, a.sysTable("_sync_outbox")), eventID)
@@ -338,13 +346,15 @@ func (a *PostgresAdapter) QueryConflictsPaged(ctx context.Context, q ConflictQue
 	if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s%s`, tbl, whereSQL), args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE status = 'PENDING'`, tbl)).Scan(&pending); err != nil {
+	if status == "PENDING" && strings.TrimSpace(q.Search) == "" {
+		pending = total
+	} else if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE status = 'PENDING'`, tbl)).Scan(&pending); err != nil {
 		return nil, err
 	}
 
 	pageArgs := append(append([]any(nil), args...), q.Limit, q.Offset)
 	rows, err := a.db.QueryContext(qCtx, fmt.Sprintf(`
-		SELECT conflict_id, event_id, table_name, pk_column, pk_value, owner_node_id, strategy, status,
+		SELECT conflict_id, event_id, table_name, pk_column, pk_value, COALESCE(remote_op,''), owner_node_id, strategy, status,
 		       COALESCE(local_json,''), COALESCE(remote_json,''), COALESCE(merged_json,''),
 		       local_hlc, remote_hlc, local_node, remote_node, remote_level,
 		       resolution, COALESCE(summary,''), created_at, resolved_at
@@ -385,7 +395,9 @@ func (a *PostgresAdapter) QueryDLQPaged(ctx context.Context, q DLQQuery) (*DLQPa
 	if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s%s`, tbl, whereSQL), args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE status = 'PENDING'`, tbl)).Scan(&pending); err != nil {
+	if status == "PENDING" && strings.TrimSpace(q.Search) == "" {
+		pending = total
+	} else if err := a.db.QueryRowContext(qCtx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE status = 'PENDING'`, tbl)).Scan(&pending); err != nil {
 		return nil, err
 	}
 
@@ -434,7 +446,7 @@ func (a *PostgresAdapter) QueryEventsPaged(ctx context.Context, q EventQuery) (*
 	rows, err := a.db.QueryContext(qCtx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       %s, %s, COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s%s ORDER BY seq_id DESC LIMIT $%d OFFSET $%d`, beforeExpr, afterExpr, tbl, whereSQL, nextIdx, nextIdx+1), pageArgs...)
@@ -460,7 +472,7 @@ func (a *PostgresAdapter) GetEventByID(ctx context.Context, eventID string) (*mo
 	rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`
 		SELECT seq_id, event_id, table_name, op, pk_column, pk_value,
 		       owner_node_id, old_owner_node_id, COALESCE(target_nodes_json,''),
-		       origin_node_id, origin_level, received_from, COALESCE(hops_json,'[]'),
+		       origin_node_id, origin_level, COALESCE(origin_priority,0), received_from, COALESCE(source_edge_id,''), COALESCE(hops_json,'[]'),
 		       hlc_ts, hlc_logical, hlc_node, COALESCE(base_hlc,''),
 		       COALESCE(before_json,''), COALESCE(after_json,''), COALESCE(changed_cols_json,'[]'), config_version, created_at
 		FROM %s WHERE event_id = $1 LIMIT 1`, a.sysTable("_sync_outbox")), eventID)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/treesync/treesync/internal/model"
@@ -50,11 +51,91 @@ type AuditDetails struct {
 }
 
 func OpenAuditDetails(ctx context.Context) (*AuditDetails, error) {
-	return openAuditDetails(ctx, true)
+	return openAuditDetailsInDir(ctx, "", true)
+}
+
+// InteractiveAuditTempDir returns a kernel-locked per-process subdirectory under
+// `<RepairTempDir>/treesync-repair-<hash>/interactive-audit/proc-*` when RepairTempDir is configured
+// (falling back to "" / os.TempDir() when unset) so interactive audit reports and compare spools
+// respect operator-mounted temp storage volumes AND orphan crash files are reclaimed by sweepRepairTemp!
+func (a *NodeAgent) InteractiveAuditTempDir() string {
+	if a == nil {
+		return ""
+	}
+	t := a.Tuning()
+	if strings.TrimSpace(t.RepairTempDir) == "" {
+		return ""
+	}
+	root := a.repairTempRoot(t)
+	a.interactiveTempMu.Lock()
+	defer a.interactiveTempMu.Unlock()
+	if a.interactiveTempDir != "" && a.interactiveTempRoot == root {
+		if _, err := os.Stat(a.interactiveTempDir); err == nil {
+			return a.interactiveTempDir
+		}
+	}
+	if a.interactiveTempLock != nil {
+		_ = a.interactiveTempLock.Close()
+		a.interactiveTempLock = nil
+		a.interactiveTempDir = ""
+		a.interactiveTempRoot = ""
+	}
+	parent := filepath.Join(root, "interactive-audit")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return ""
+	}
+	dir, err := os.MkdirTemp(parent, "proc-")
+	if err != nil {
+		return ""
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return ""
+	}
+	locked, err := tryRepairFileLock(lock)
+	if err != nil || !locked {
+		_ = lock.Close()
+		_ = os.RemoveAll(dir)
+		return ""
+	}
+	a.interactiveTempDir = dir
+	a.interactiveTempRoot = root
+	a.interactiveTempLock = lock
+	return dir
+}
+
+func (a *NodeAgent) closeInteractiveAuditTempDir() {
+	if a == nil {
+		return
+	}
+	a.interactiveTempMu.Lock()
+	dir := a.interactiveTempDir
+	lock := a.interactiveTempLock
+	a.interactiveTempDir = ""
+	a.interactiveTempRoot = ""
+	a.interactiveTempLock = nil
+	a.interactiveTempMu.Unlock()
+	if lock != nil {
+		_ = lock.Close()
+	}
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+// OpenAuditDetails opens an interactive paged audit details SQLite store scoped to the node's
+// configured RepairTempDir (when set).
+func (a *NodeAgent) OpenAuditDetails(ctx context.Context) (*AuditDetails, error) {
+	return openAuditDetailsInDir(ctx, a.InteractiveAuditTempDir(), true)
 }
 
 func openAuditDetails(ctx context.Context, retained bool) (*AuditDetails, error) {
-	var dir string
+	return openAuditDetailsInDir(ctx, "", retained)
+}
+
+func openAuditDetailsInDir(ctx context.Context, fallbackDir string, retained bool) (*AuditDetails, error) {
+	dir := fallbackDir
 	work := repairWorkspace(ctx)
 	if work != nil {
 		dir = work.dir
@@ -212,8 +293,13 @@ func (d *AuditDetails) Seal() (int64, error) {
 }
 
 func (d *AuditDetails) Close() {
+	if d.insert != nil {
+		_ = d.insert.Close()
+		d.insert = nil
+	}
 	if d.tx != nil {
 		_ = d.tx.Rollback()
+		d.tx = nil
 	}
 	_ = d.db.Close()
 	_ = os.Remove(d.path)

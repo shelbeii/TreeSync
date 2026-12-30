@@ -194,15 +194,19 @@ func (cb *PeerCircuitBreaker) RecordFailure(peerID string, err error) {
 		ent = &peerBreakerEntry{state: CircuitClosed}
 		cb.peers[peerID] = ent
 	}
+	wasHalfOpen := ent.state == CircuitHalfOpen
 	ent.failures++
 	ent.halfOpenInFlight = false
 	ent.halfOpenStartedAt = time.Time{}
 	if err != nil {
 		ent.lastErr = err.Error()
 	}
-	if ent.failures >= cb.threshold {
+	if wasHalfOpen || ent.failures >= cb.threshold {
 		ent.state = CircuitOpen
 		shift := ent.failures - cb.threshold
+		if shift < 0 {
+			shift = 0
+		}
 		if shift > 6 {
 			shift = 6
 		}
@@ -220,22 +224,30 @@ func (cb *PeerCircuitBreaker) RecordFailure(peerID string, err error) {
 }
 
 // MarkForcedOffline sets or clears an operator-declared offline status (e.g. topology node paused).
+// Clearing forcedOffline is a no-op when the peer was NOT forced offline so active CircuitOpen/HalfOpen
+// backoff states are never accidentally wiped by routine sync cycles!
 func (cb *PeerCircuitBreaker) MarkForcedOffline(peerID string, offline bool) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
 	ent, ok := cb.peers[peerID]
-	if !ok {
-		ent = &peerBreakerEntry{state: CircuitClosed}
-		cb.peers[peerID] = ent
-	}
-	ent.forcedOffline = offline
-	ent.halfOpenInFlight = false
 	if !offline {
+		if !ok || !ent.forcedOffline {
+			return
+		}
+		ent.forcedOffline = false
+		ent.halfOpenInFlight = false
 		ent.state = CircuitClosed
 		ent.failures = 0
 		ent.nextRetryAt = time.Time{}
 		ent.lastErr = ""
+		return
 	}
+	if !ok {
+		ent = &peerBreakerEntry{state: CircuitClosed}
+		cb.peers[peerID] = ent
+	}
+	ent.forcedOffline = true
+	ent.halfOpenInFlight = false
 }
 
 // IsForcedOffline reports in O(1) under RLock whether peerID is currently marked operator-forced offline.

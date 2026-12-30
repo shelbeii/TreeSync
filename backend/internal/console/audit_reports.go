@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -28,10 +29,13 @@ type retainedAuditReport struct {
 	bytes   int64
 	expires time.Time
 	timer   *time.Timer
+	refs    int
+	removed bool
 }
 
 type auditReportCache struct {
-	mu      sync.RWMutex
+	mu      sync.Mutex
+	closed  bool
 	files   map[string]*retainedAuditReport
 	bytes   int64
 	builds  atomic.Int32
@@ -39,8 +43,15 @@ type auditReportCache struct {
 }
 
 func (c *auditReportCache) publish(file *server.AuditDetails, size int64) string {
+	var toClose []*server.AuditDetails
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	if c.closed {
+		c.mu.Unlock()
+		if file != nil {
+			file.Close()
+		}
+		return ""
+	}
 	if c.files == nil {
 		c.files = make(map[string]*retainedAuditReport)
 	}
@@ -52,36 +63,86 @@ func (c *auditReportCache) publish(file *server.AuditDetails, size int64) string
 				oldestID, oldestTime = id, entry.expires
 			}
 		}
-		c.removeLocked(oldestID)
+		if oldestID == "" {
+			break
+		}
+		if f := c.removeLocked(oldestID); f != nil {
+			toClose = append(toClose, f)
+		}
 	}
 	id := uuid.NewString()
 	entry := &retainedAuditReport{file: file, bytes: size, expires: time.Now().Add(auditReportTTL)}
 	c.files[id] = entry
 	c.bytes += size
 	entry.timer = time.AfterFunc(auditReportTTL, func() { c.remove(id) })
+	c.mu.Unlock()
+	for _, f := range toClose {
+		f.Close()
+	}
 	return id
 }
 
-func (c *auditReportCache) removeLocked(id string) {
+func (c *auditReportCache) removeLocked(id string) *server.AuditDetails {
 	if entry := c.files[id]; entry != nil {
 		delete(c.files, id)
 		c.bytes -= entry.bytes
 		entry.timer.Stop()
+		entry.removed = true
+		if entry.refs == 0 {
+			return entry.file
+		}
+	}
+	return nil
+}
+
+func (c *auditReportCache) acquire(id string) *retainedAuditReport {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	entry := c.files[id]
+	if entry == nil || !time.Now().Before(entry.expires) {
+		return nil
+	}
+	entry.refs++
+	return entry
+}
+
+func (c *auditReportCache) release(entry *retainedAuditReport) {
+	if entry == nil {
+		return
+	}
+	c.mu.Lock()
+	entry.refs--
+	shouldClose := entry.removed && entry.refs == 0
+	c.mu.Unlock()
+	if shouldClose {
 		entry.file.Close()
 	}
 }
 
 func (c *auditReportCache) remove(id string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.removeLocked(id)
+	f := c.removeLocked(id)
+	c.mu.Unlock()
+	if f != nil {
+		f.Close()
+	}
 }
 
 func (c *auditReportCache) close() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.closed = true
+	toClose := make([]*server.AuditDetails, 0, len(c.files))
 	for id := range c.files {
-		c.removeLocked(id)
+		if f := c.removeLocked(id); f != nil {
+			toClose = append(toClose, f)
+		}
+	}
+	c.mu.Unlock()
+	for _, f := range toClose {
+		f.Close()
 	}
 }
 
@@ -95,7 +156,15 @@ func (s *Server) writePagedAudit(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	defer s.auditReports.builds.Add(-1)
-	file, err := server.OpenAuditDetails(r.Context())
+	var (
+		file *server.AuditDetails
+		err  error
+	)
+	if root := s.mgr.RootAgent(); root != nil {
+		file, err = root.OpenAuditDetails(r.Context())
+	} else {
+		file, err = server.OpenAuditDetails(r.Context())
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -117,6 +186,7 @@ func (s *Server) writePagedAudit(w http.ResponseWriter, r *http.Request,
 			drifted = append(drifted, table)
 		}
 	}
+	var publishedID string
 	if len(drifted) != 0 {
 		size, err := file.Seal()
 		if err != nil {
@@ -130,13 +200,25 @@ func (s *Server) writePagedAudit(w http.ResponseWriter, r *http.Request,
 		if r.Context().Err() != nil {
 			return
 		}
-		id := s.auditReports.publish(file, size)
+		publishedID = s.auditReports.publish(file, size)
 		published = true
 		for _, table := range drifted {
-			table.DetailID = id
+			table.DetailID = publishedID
 		}
 	}
-	writeJSON(w, http.StatusOK, report)
+	encoded, mErr := json.Marshal(report)
+	if mErr != nil {
+		if publishedID != "" {
+			s.auditReports.remove(publishedID)
+		}
+		writeErr(w, http.StatusInternalServerError, mErr)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	if _, wErr := w.Write(encoded); wErr != nil && publishedID != "" {
+		s.auditReports.remove(publishedID)
+	}
 }
 
 func (s *Server) handleAuditReportDetails(w http.ResponseWriter, r *http.Request) {
@@ -164,12 +246,11 @@ func (s *Server) handleAuditReportDetails(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) readAuditReportDetails(ctx context.Context, r *http.Request, table string) (any, int, error) {
-	s.auditReports.mu.RLock()
-	defer s.auditReports.mu.RUnlock()
-	entry := s.auditReports.files[r.PathValue("id")]
-	if entry == nil || !time.Now().Before(entry.expires) {
+	entry := s.auditReports.acquire(r.PathValue("id"))
+	if entry == nil {
 		return nil, http.StatusGone, errors.New("对账报告已失效，请重新对账")
 	}
+	defer s.auditReports.release(entry)
 	if raw := r.PathValue("row"); raw != "" {
 		id, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || id < 1 {

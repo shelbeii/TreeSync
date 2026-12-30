@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/treesync/treesync/internal/conflict"
 	"github.com/treesync/treesync/internal/hlc"
@@ -46,18 +47,23 @@ func (a *SQLiteAdapter) BatchGetRowsByPK(ctx context.Context, tableName, pkCol s
 	}
 	a.mu.Lock()
 	var colTypes map[string]LogicalType
-	if a.pkTypeCache != nil {
+	now := time.Now()
+	if a.pkTypeCache != nil && a.pkTypeCacheAt != nil && now.Before(a.pkTypeCacheAt[tableName]) {
 		colTypes = a.pkTypeCache[tableName]
 	}
 	a.mu.Unlock()
 	if colTypes == nil {
 		colTypes = resolvePKColumnTypes(ctx, a, tableName)
-		a.mu.Lock()
-		if a.pkTypeCache == nil {
-			a.pkTypeCache = make(map[string]map[string]LogicalType)
+		if len(colTypes) > 0 {
+			a.mu.Lock()
+			if a.pkTypeCache == nil {
+				a.pkTypeCache = make(map[string]map[string]LogicalType)
+				a.pkTypeCacheAt = make(map[string]time.Time)
+			}
+			a.pkTypeCache[tableName] = colTypes
+			a.pkTypeCacheAt[tableName] = now.Add(30 * time.Second)
+			a.mu.Unlock()
 		}
-		a.pkTypeCache[tableName] = colTypes
-		a.mu.Unlock()
 	}
 	col := pkCols[0]
 
@@ -178,15 +184,15 @@ func (a *SQLiteAdapter) BatchGetRowMeta(ctx context.Context, tableName string, p
 			args = append(args, pk)
 		}
 		rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`
-			SELECT pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
+			SELECT pk_value, last_hlc, last_origin_node, last_origin_level, COALESCE(last_origin_priority,0), last_event_id, COALESCE(owner_node_id,''), COALESCE(col_stamps_json,'{}')
 			FROM _sync_row_meta WHERE table_name = ? AND pk_value IN (%s)`, strings.Join(ph, ",")), args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var pk, lastHLC, originNode, eventID, ownerNode, colJSON string
-			var originLevel int
-			if err := rows.Scan(&pk, &lastHLC, &originNode, &originLevel, &eventID, &ownerNode, &colJSON); err != nil {
+			var originLevel, originPriority int
+			if err := rows.Scan(&pk, &lastHLC, &originNode, &originLevel, &originPriority, &eventID, &ownerNode, &colJSON); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -194,14 +200,15 @@ func (a *SQLiteAdapter) BatchGetRowMeta(ctx context.Context, tableName string, p
 			stamps := map[string]conflict.ColStamp{}
 			_ = json.Unmarshal([]byte(colJSON), &stamps)
 			result[pk] = &conflict.RowMeta{
-				TableName:       tableName,
-				PKValue:         pk,
-				LastHLC:         ts,
-				LastOriginNode:  originNode,
-				LastOriginLevel: originLevel,
-				LastEventID:     eventID,
-				OwnerNodeID:     ownerNode,
-				ColStamps:       stamps,
+				TableName:          tableName,
+				PKValue:            pk,
+				LastHLC:            ts,
+				LastOriginNode:     originNode,
+				LastOriginLevel:    originLevel,
+				LastOriginPriority: originPriority,
+				LastEventID:        eventID,
+				OwnerNodeID:        ownerNode,
+				ColStamps:          stamps,
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -225,6 +232,19 @@ func (a *SQLiteAdapter) commitLocalCaptureBatchInternal(ctx context.Context, ite
 	if len(items) == 0 && deleteRawUpTo <= 0 && len(deleteRawIDs) == 0 {
 		return 0, nil
 	}
+	var emitted int
+	err := RetryTransient(ctx, 4, func() error {
+		n, txErr := a.commitLocalCaptureBatchOnce(ctx, items, deleteRawUpTo, deleteRawIDs)
+		if txErr != nil {
+			return txErr
+		}
+		emitted = n
+		return nil
+	})
+	return emitted, err
+}
+
+func (a *SQLiteAdapter) commitLocalCaptureBatchOnce(ctx context.Context, items []BatchCaptureItem, deleteRawUpTo int64, deleteRawIDs []int64) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -240,6 +260,7 @@ func (a *SQLiteAdapter) commitLocalCaptureBatchInternal(ctx context.Context, ite
 
 	emitted := 0
 	var clockFloor hlc.Timestamp
+	assignedSeqs := make(map[*model.SyncEvent]int64, len(items))
 	for _, it := range items {
 		clockFloor = rowMetaClock(clockFloor, it.RowMeta)
 		if it.RowMeta != nil {
@@ -248,19 +269,20 @@ func (a *SQLiteAdapter) commitLocalCaptureBatchInternal(ctx context.Context, ite
 				isDel = 1
 			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO _sync_row_meta(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+				INSERT INTO _sync_row_meta(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_origin_priority, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 				ON CONFLICT(table_name, pk_value) DO UPDATE SET
 					last_hlc = excluded.last_hlc,
 					last_origin_node = excluded.last_origin_node,
 					last_origin_level = excluded.last_origin_level,
+					last_origin_priority = excluded.last_origin_priority,
 					last_event_id = excluded.last_event_id,
 					owner_node_id = CASE WHEN excluded.owner_node_id != '' THEN excluded.owner_node_id ELSE _sync_row_meta.owner_node_id END,
 					col_stamps_json = excluded.col_stamps_json,
 					is_deleted = excluded.is_deleted,
 					updated_at = CURRENT_TIMESTAMP`,
 				it.RowMeta.TableName, it.RowMeta.PKValue, it.RowMeta.LastHLC.String(),
-				it.RowMeta.LastOriginNode, it.RowMeta.LastOriginLevel, it.RowMeta.LastEventID,
+				it.RowMeta.LastOriginNode, it.RowMeta.LastOriginLevel, it.RowMeta.LastOriginPriority, it.RowMeta.LastEventID,
 				it.RowMeta.OwnerNodeID, marshalJSON(it.RowMeta.ColStamps), isDel); err != nil {
 				return 0, err
 			}
@@ -272,12 +294,12 @@ func (a *SQLiteAdapter) commitLocalCaptureBatchInternal(ctx context.Context, ite
 			res, err := tx.ExecContext(ctx, `
 				INSERT OR IGNORE INTO _sync_outbox(
 					event_id, table_name, op, pk_column, pk_value, owner_node_id, old_owner_node_id,
-					target_nodes_json, origin_node_id, origin_level, received_from, hops_json,
+					target_nodes_json, origin_node_id, origin_level, origin_priority, received_from, source_edge_id, hops_json,
 					hlc_ts, hlc_logical, hlc_node, base_hlc, before_json, after_json, changed_cols_json, config_version
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				evt.EventID, evt.TableName, evt.Op, evt.PKColumn, evt.PKValue,
 				evt.OwnerNodeID, evt.OldOwnerNodeID, marshalJSON(evt.TargetNodes),
-				evt.OriginNodeID, evt.OriginLevel, evt.ReceivedFrom, marshalJSON(evt.Hops),
+				evt.OriginNodeID, evt.OriginLevel, evt.OriginPriority, evt.ReceivedFrom, evt.SourceEdgeID, marshalJSON(evt.Hops),
 				evt.HLC.PhysicalMS, evt.HLC.Logical, evt.HLC.NodeID, evt.BaseHLC.String(),
 				marshalJSON(evt.BeforeData), marshalJSON(evt.AfterData), marshalJSON(evt.ChangedCols), evt.ConfigVersion)
 			if err != nil {
@@ -285,7 +307,7 @@ func (a *SQLiteAdapter) commitLocalCaptureBatchInternal(ctx context.Context, ite
 			}
 			if ra, _ := res.RowsAffected(); ra > 0 {
 				if id, idErr := res.LastInsertId(); idErr == nil && id > 0 {
-					evt.SeqID = id
+					assignedSeqs[evt] = id
 				}
 			}
 			emitted++
@@ -331,6 +353,7 @@ func (a *SQLiteAdapter) commitLocalCaptureBatchInternal(ctx context.Context, ite
 		return 0, err
 	}
 	tx = nil
+	applyCommittedSeqIDs(assignedSeqs)
 	return emitted, nil
 }
 
@@ -349,6 +372,19 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 		}
 	}
 
+	var res BatchApplyResult
+	err := RetryTransient(ctx, 4, func() error {
+		r, txErr := a.applyRemoteBatchTxOnce(ctx, items)
+		if txErr != nil {
+			return txErr
+		}
+		res = r
+		return nil
+	})
+	return res, err
+}
+
+func (a *SQLiteAdapter) applyRemoteBatchTxOnce(ctx context.Context, items []BatchApplyItem) (BatchApplyResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -395,10 +431,12 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 	}
 
 	var clockFloor hlc.Timestamp
+	assignedRelaySeqs := make(map[*model.SyncEvent]int64, len(pending))
 	for _, it := range pending {
 		if it.CheckTarget != nil {
 			pkCols, _ := ParsePrimaryKeys(it.Event.PKColumn)
-			where, args, err := sqlitePKWhere(pkCols, it.Event.PKValue)
+			colTypes := a.cachedSQLiteColTypesLocked(ctx, tx, it.Event.TableName)
+			where, args, err := sqlitePKWhereWithTypes(pkCols, it.Event.PKValue, colTypes)
 			if err != nil {
 				return BatchApplyResult{}, err
 			}
@@ -429,7 +467,8 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 			switch it.Event.Op {
 			case model.OpDelete, model.OpRevokeDelete:
 				pkCols, _ := ParsePrimaryKeys(it.Event.PKColumn)
-				where, args, wErr := sqlitePKWhere(pkCols, it.Event.PKValue)
+				colTypes := a.cachedSQLiteColTypesLocked(ctx, tx, it.Event.TableName)
+				where, args, wErr := sqlitePKWhereWithTypes(pkCols, it.Event.PKValue, colTypes)
 				if wErr != nil {
 					return BatchApplyResult{}, wErr
 				}
@@ -472,19 +511,20 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 				isDel = 1
 			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO _sync_row_meta(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+				INSERT INTO _sync_row_meta(table_name, pk_value, last_hlc, last_origin_node, last_origin_level, last_origin_priority, last_event_id, owner_node_id, col_stamps_json, is_deleted, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 				ON CONFLICT(table_name, pk_value) DO UPDATE SET
 					last_hlc = excluded.last_hlc,
 					last_origin_node = excluded.last_origin_node,
 					last_origin_level = excluded.last_origin_level,
+					last_origin_priority = excluded.last_origin_priority,
 					last_event_id = excluded.last_event_id,
 					owner_node_id = CASE WHEN excluded.owner_node_id != '' THEN excluded.owner_node_id ELSE _sync_row_meta.owner_node_id END,
 					col_stamps_json = excluded.col_stamps_json,
 					is_deleted = excluded.is_deleted,
 					updated_at = CURRENT_TIMESTAMP`,
 				it.NewMeta.TableName, it.NewMeta.PKValue, it.NewMeta.LastHLC.String(),
-				it.NewMeta.LastOriginNode, it.NewMeta.LastOriginLevel, it.NewMeta.LastEventID,
+				it.NewMeta.LastOriginNode, it.NewMeta.LastOriginLevel, it.NewMeta.LastOriginPriority, it.NewMeta.LastEventID,
 				it.NewMeta.OwnerNodeID, marshalJSON(it.NewMeta.ColStamps), isDel); err != nil {
 				return BatchApplyResult{}, err
 			}
@@ -495,12 +535,12 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 			rRes, err := tx.ExecContext(ctx, `
 				INSERT OR IGNORE INTO _sync_outbox(
 					event_id, table_name, op, pk_column, pk_value, owner_node_id, old_owner_node_id,
-					target_nodes_json, origin_node_id, origin_level, received_from, hops_json,
+					target_nodes_json, origin_node_id, origin_level, origin_priority, received_from, source_edge_id, hops_json,
 					hlc_ts, hlc_logical, hlc_node, base_hlc, before_json, after_json, changed_cols_json, config_version
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				re.EventID, re.TableName, re.Op, re.PKColumn, re.PKValue,
 				re.OwnerNodeID, re.OldOwnerNodeID, marshalJSON(re.TargetNodes),
-				re.OriginNodeID, re.OriginLevel, re.ReceivedFrom, marshalJSON(re.Hops),
+				re.OriginNodeID, re.OriginLevel, re.OriginPriority, re.ReceivedFrom, re.SourceEdgeID, marshalJSON(re.Hops),
 				re.HLC.PhysicalMS, re.HLC.Logical, re.HLC.NodeID, re.BaseHLC.String(),
 				marshalJSON(re.BeforeData), marshalJSON(re.AfterData), marshalJSON(re.ChangedCols), re.ConfigVersion)
 			if err != nil {
@@ -508,7 +548,7 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 			}
 			if ra, _ := rRes.RowsAffected(); ra > 0 {
 				if id, idErr := rRes.LastInsertId(); idErr == nil && id > 0 {
-					re.SeqID = id
+					assignedRelaySeqs[re] = id
 				}
 			}
 			res.Relayed++
@@ -527,6 +567,7 @@ func (a *SQLiteAdapter) ApplyRemoteBatchTx(ctx context.Context, items []BatchApp
 		return BatchApplyResult{}, err
 	}
 	tx = nil
+	applyCommittedSeqIDs(assignedRelaySeqs)
 	return res, nil
 }
 

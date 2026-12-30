@@ -140,10 +140,30 @@ func (a *NodeAgent) checkRepairCapacity(ctx context.Context) error {
 
 func (a *NodeAgent) capacityBlockedNeighbors() int {
 	cfg := a.Engine.Config()
-	if cfg == nil || cfg.Topology == nil {
+	if cfg == nil {
 		return 0
 	}
 	count := 0
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		seen := make(map[string]bool)
+		for _, outView := range cfg.Graph.LogicalOutEdges(a.Engine.NodeID()) {
+			if outView.Edge == nil || !outView.Edge.Enabled {
+				continue
+			}
+			ck := storage.EdgeCheckpointKey(outView.Edge.ID)
+			if seen[ck] {
+				continue
+			}
+			seen[ck] = true
+			if _, blocked := a.peerCapacityBlocked.Load(ck); blocked {
+				count++
+			}
+		}
+		return count
+	}
+	if cfg.Topology == nil {
+		return 0
+	}
 	for _, peer := range cfg.Topology.NeighborsOf(a.Engine.NodeID()) {
 		if _, blocked := a.peerCapacityBlocked.Load(peer.ID); blocked {
 			count++

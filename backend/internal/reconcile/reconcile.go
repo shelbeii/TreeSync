@@ -1,15 +1,17 @@
 package reconcile
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,8 +83,8 @@ func CanonicalValue(v any) string {
 		}
 		return "0"
 	case time.Time:
-		if x.Nanosecond() != 0 {
-			return strings.TrimRight(x.UTC().Format("2006-01-02 15:04:05.000000"), "0")
+		if x.Nanosecond()/1000 != 0 {
+			return strings.TrimRight(strings.TrimRight(x.UTC().Format("2006-01-02 15:04:05.000000"), "0"), ".")
 		}
 		return x.UTC().Format("2006-01-02 15:04:05")
 	case []byte:
@@ -201,12 +203,47 @@ func CanonicalValueV2(v any, logicalType storage.LogicalType) (byte, string) {
 				return 'B', "1"
 			}
 			return 'B', "0"
+		case int:
+			if x != 0 {
+				return 'B', "1"
+			}
+			return 'B', "0"
+		case int8:
+			if x != 0 {
+				return 'B', "1"
+			}
+			return 'B', "0"
+		case int16:
+			if x != 0 {
+				return 'B', "1"
+			}
+			return 'B', "0"
+		case int32:
+			if x != 0 {
+				return 'B', "1"
+			}
+			return 'B', "0"
 		case int64:
 			if x != 0 {
 				return 'B', "1"
 			}
 			return 'B', "0"
-		case int:
+		case uint:
+			if x != 0 {
+				return 'B', "1"
+			}
+			return 'B', "0"
+		case uint8:
+			if x != 0 {
+				return 'B', "1"
+			}
+			return 'B', "0"
+		case uint16:
+			if x != 0 {
+				return 'B', "1"
+			}
+			return 'B', "0"
+		case uint32:
 			if x != 0 {
 				return 'B', "1"
 			}
@@ -216,7 +253,38 @@ func CanonicalValueV2(v any, logicalType storage.LogicalType) (byte, string) {
 				return 'B', "1"
 			}
 			return 'B', "0"
+		case float64:
+			if x != 0 {
+				return 'B', "1"
+			}
+			return 'B', "0"
+		case float32:
+			if x != 0 {
+				return 'B', "1"
+			}
+			return 'B', "0"
+		case json.Number:
+			s := strings.TrimSpace(x.String())
+			if s == "1" || s == "true" {
+				return 'B', "1"
+			}
+			if s == "0" || s == "false" {
+				return 'B', "0"
+			}
+			if f, err := strconv.ParseFloat(s, 64); err == nil {
+				if f != 0 {
+					return 'B', "1"
+				}
+				return 'B', "0"
+			}
 		case []byte:
+			// Support MySQL BIT(1) raw single-byte values (0x00 / 0x01) as well as ASCII bool strings.
+			if len(x) == 1 && (x[0] == 0 || x[0] == 1) {
+				if x[0] == 1 {
+					return 'B', "1"
+				}
+				return 'B', "0"
+			}
 			s := strings.ToLower(strings.TrimSpace(string(x)))
 			if s == "1" || s == "true" || s == "t" {
 				return 'B', "1"
@@ -225,6 +293,12 @@ func CanonicalValueV2(v any, logicalType storage.LogicalType) (byte, string) {
 				return 'B', "0"
 			}
 		case string:
+			if raw, ok := decodeWireBytesString(x); ok && len(raw) == 1 && (raw[0] == 0 || raw[0] == 1) {
+				if raw[0] == 1 {
+					return 'B', "1"
+				}
+				return 'B', "0"
+			}
 			s := strings.ToLower(strings.TrimSpace(x))
 			if s == "1" || s == "true" || s == "t" {
 				return 'B', "1"
@@ -235,6 +309,27 @@ func CanonicalValueV2(v any, logicalType storage.LogicalType) (byte, string) {
 		}
 	}
 
+	if logicalType == storage.LogicalBytes {
+		switch x := v.(type) {
+		case []byte:
+			if raw, ok := decodeWireBytesString(string(x)); ok {
+				return 'X', base64.StdEncoding.EncodeToString(raw)
+			}
+			return 'X', base64.StdEncoding.EncodeToString(x)
+		case string:
+			if raw, ok := decodeWireBytesString(x); ok {
+				return 'X', base64.StdEncoding.EncodeToString(raw)
+			}
+			return 'X', base64.StdEncoding.EncodeToString([]byte(x))
+		}
+	}
+
+	if logicalType == storage.LogicalJSON {
+		if canon, ok := canonicalizeJSONValue(v); ok {
+			return 'S', canon
+		}
+	}
+
 	switch x := v.(type) {
 	case bool:
 		if x {
@@ -242,8 +337,12 @@ func CanonicalValueV2(v any, logicalType storage.LogicalType) (byte, string) {
 		}
 		return 'B', "0"
 	case time.Time:
-		if x.Nanosecond() != 0 {
-			return 'T', strings.TrimRight(x.UTC().Format("2006-01-02 15:04:05.000000"), "0")
+		if logicalType == storage.LogicalDate {
+			// Calendar DATE has no timezone; calling .UTC() shifts local midnight backward by 1 day!
+			return 'T', x.Format("2006-01-02")
+		}
+		if x.Nanosecond()/1000 != 0 {
+			return 'T', strings.TrimRight(strings.TrimRight(x.UTC().Format("2006-01-02 15:04:05.000000"), "0"), ".")
 		}
 		return 'T', x.UTC().Format("2006-01-02 15:04:05")
 	case json.Number:
@@ -293,16 +392,22 @@ func CanonicalValueV2(v any, logicalType storage.LogicalType) (byte, string) {
 		if isNumericCol {
 			return 'D', canonicalizeNumericText(s)
 		}
-		if logicalType == storage.LogicalDateTime || logicalType == storage.LogicalDate {
-			return 'T', s
+		if logicalType == storage.LogicalDateTime {
+			return 'T', canonicalizeDateTimeText(s)
+		}
+		if logicalType == storage.LogicalDate {
+			return 'T', canonicalizeDateText(s)
 		}
 		return 'S', s
 	case string:
 		if isNumericCol {
 			return 'D', canonicalizeNumericText(x)
 		}
-		if logicalType == storage.LogicalDateTime || logicalType == storage.LogicalDate {
-			return 'T', x
+		if logicalType == storage.LogicalDateTime {
+			return 'T', canonicalizeDateTimeText(x)
+		}
+		if logicalType == storage.LogicalDate {
+			return 'T', canonicalizeDateText(x)
 		}
 		return 'S', x
 	default:
@@ -310,46 +415,326 @@ func CanonicalValueV2(v any, logicalType storage.LogicalType) (byte, string) {
 	}
 }
 
+func decodeWireBytesString(s string) ([]byte, bool) {
+	if strings.HasPrefix(s, "base64:type") {
+		rest := s[len("base64:type"):]
+		colon := strings.IndexByte(rest, ':')
+		if colon > 0 {
+			allDigits := true
+			for i := 0; i < colon; i++ {
+				if rest[i] < '0' || rest[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				b64 := strings.ReplaceAll(strings.ReplaceAll(rest[colon+1:], "\n", ""), "\r", "")
+				if raw, err := base64.StdEncoding.DecodeString(b64); err == nil {
+					return raw, true
+				}
+			}
+		}
+	}
+	if strings.HasPrefix(s, "hex:sqlite:") {
+		if raw, err := hex.DecodeString(s[len("hex:sqlite:"):]); err == nil {
+			return raw, true
+		}
+	}
+	if strings.HasPrefix(s, `\x`) && len(s)%2 == 0 {
+		if raw, err := hex.DecodeString(s[2:]); err == nil {
+			return raw, true
+		}
+	}
+	return nil, false
+}
+
+func canonicalizeDateTimeText(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 19 {
+		return trimmed
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05.999999999-0700",
+		"2006-01-02 15:04:05-0700",
+		"2006-01-02 15:04:05.999999999 -0700",
+		"2006-01-02 15:04:05 -0700",
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05 -0700 MST",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05-07",
+		"2006-01-02 15:04:05.999999999Z",
+		"2006-01-02 15:04:05Z",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+	} {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			u := t.UTC()
+			if u.Nanosecond()/1000 != 0 {
+				return strings.TrimRight(strings.TrimRight(u.Format("2006-01-02 15:04:05.000000"), "0"), ".")
+			}
+			return u.Format("2006-01-02 15:04:05")
+		}
+	}
+	return trimmed
+}
+
+func canonicalizeDateText(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) >= 10 && trimmed[4] == '-' && trimmed[7] == '-' {
+		if len(trimmed) == 10 {
+			return trimmed
+		}
+		if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+			// Calendar DATE has no timezone semantics; preserve the date part without UTC day-shift.
+			return t.Format("2006-01-02")
+		}
+		if len(trimmed) >= 19 {
+			if t, err := time.Parse("2006-01-02 15:04:05", trimmed[:19]); err == nil {
+				return t.Format("2006-01-02")
+			}
+			if t, err := time.Parse("2006-01-02T15:04:05", trimmed[:19]); err == nil {
+				return t.Format("2006-01-02")
+			}
+		} else if len(trimmed) >= 16 {
+			if t, err := time.Parse("2006-01-02 15:04", trimmed[:16]); err == nil {
+				return t.Format("2006-01-02")
+			}
+			if t, err := time.Parse("2006-01-02T15:04", trimmed[:16]); err == nil {
+				return t.Format("2006-01-02")
+			}
+		}
+		if t, err := time.Parse("2006-01-02", trimmed[:10]); err == nil && (trimmed[10] == ' ' || trimmed[10] == 'T') {
+			return t.Format("2006-01-02")
+		}
+	}
+	return trimmed
+}
+
 func canonicalizeNumericText(s string) string {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
 		return trimmed
 	}
-	if strings.ContainsRune(trimmed, '.') {
-		return canonicalizeDecimalString(trimmed)
+	switch trimmed {
+	case "Infinity", "+Infinity", "Inf", "+Inf":
+		return "+Inf"
+	case "-Infinity", "-Inf":
+		return "-Inf"
+	case "NaN", "+NaN", "-NaN":
+		return "NaN"
 	}
-	if trimmed == "-0" {
-		return "0"
+	if canon, ok := canonicalizeExactDecimalOrSci(trimmed); ok {
+		return canon
 	}
 	return trimmed
+}
+
+// canonicalizeExactDecimalOrSci normalizes arbitrary-precision base-10 decimal and scientific
+// notation strings (including leading '+', leading zeros, '.50', '10.', '-00.00', and >15-digit
+// mantissas like "12345678901234567890e-2") without float64 precision loss.
+func canonicalizeExactDecimalOrSci(raw string) (string, bool) {
+	if len(raw) == 0 || len(raw) > 256 {
+		return "", false
+	}
+	i := 0
+	neg := false
+	if raw[i] == '-' {
+		neg = true
+		i++
+	} else if raw[i] == '+' {
+		i++
+	}
+	mantStart := i
+	dotIdx := -1
+	digitCount := 0
+	for i < len(raw) {
+		ch := raw[i]
+		if ch >= '0' && ch <= '9' {
+			digitCount++
+			i++
+			continue
+		}
+		if ch == '.' && dotIdx < 0 {
+			dotIdx = i
+			i++
+			continue
+		}
+		break
+	}
+	if digitCount == 0 {
+		return "", false
+	}
+	mantEnd := i
+	exp := 0
+	if i < len(raw) {
+		if raw[i] != 'e' && raw[i] != 'E' {
+			return "", false
+		}
+		i++
+		if i >= len(raw) {
+			return "", false
+		}
+		expVal, err := strconv.ParseInt(raw[i:], 10, 64)
+		if err != nil || expVal < -1000 || expVal > 1000 {
+			return "", false
+		}
+		exp = int(expVal)
+	}
+	// Collect mantissa digits and compute initial decimal-point position (digits before '.')
+	digits := make([]byte, 0, digitCount)
+	var intDigits int
+	if dotIdx < 0 {
+		digits = append(digits, raw[mantStart:mantEnd]...)
+		intDigits = len(digits)
+	} else {
+		digits = append(digits, raw[mantStart:dotIdx]...)
+		intDigits = len(digits)
+		digits = append(digits, raw[dotIdx+1:mantEnd]...)
+	}
+	// Shift decimal point by exp
+	point := intDigits + exp
+	// Strip leading zeros from digits
+	firstNonZero := 0
+	for firstNonZero < len(digits) && digits[firstNonZero] == '0' {
+		firstNonZero++
+	}
+	if firstNonZero == len(digits) {
+		return "0", true
+	}
+	digits = digits[firstNonZero:]
+	point -= firstNonZero
+	// Strip trailing zeros after the decimal point
+	lastNonZero := len(digits) - 1
+	for lastNonZero >= 0 && digits[lastNonZero] == '0' {
+		lastNonZero--
+	}
+	digits = digits[:lastNonZero+1]
+	// Assemble canonical decimal string
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	switch {
+	case point <= 0:
+		b.WriteString("0.")
+		for z := 0; z < -point; z++ {
+			b.WriteByte('0')
+		}
+		b.Write(digits)
+	case point >= len(digits):
+		b.Write(digits)
+		for z := 0; z < point-len(digits); z++ {
+			b.WriteByte('0')
+		}
+	default:
+		b.Write(digits[:point])
+		b.WriteByte('.')
+		b.Write(digits[point:])
+	}
+	return b.String(), true
+}
+
+func normalizeJSONNode(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = normalizeJSONNode(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = normalizeJSONNode(val)
+		}
+		return out
+	case json.Number:
+		return json.Number(canonicalizeNumericText(x.String()))
+	case float64:
+		if x == 0 {
+			return json.Number("0")
+		}
+		return json.Number(canonicalizeNumericText(strconv.FormatFloat(x, 'g', -1, 64)))
+	case float32:
+		if x == 0 {
+			return json.Number("0")
+		}
+		return json.Number(canonicalizeNumericText(strconv.FormatFloat(float64(x), 'g', -1, 32)))
+	default:
+		return v
+	}
+}
+
+func canonicalizeJSONValue(v any) (string, bool) {
+	var parsed any
+	switch x := v.(type) {
+	case string:
+		raw := []byte(strings.TrimSpace(x))
+		if len(raw) == 0 {
+			return "", false
+		}
+		if err := model.DecodeJSONPreserveNumbers(raw, &parsed); err != nil {
+			return "", false
+		}
+	case []byte:
+		raw := bytes.TrimSpace(x)
+		if len(raw) == 0 {
+			return "", false
+		}
+		if err := model.DecodeJSONPreserveNumbers(raw, &parsed); err != nil {
+			return "", false
+		}
+	default:
+		parsed = v
+	}
+	norm := normalizeJSONNode(parsed)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(norm); err != nil {
+		return "", false
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), true
 }
 
 // HashProjectedRowV2 computes a collision-free SHA-256 row digest using typed canonicalization
 // and explicit byte-length framing per column name and value.
 func HashProjectedRowV2(projected map[string]any, colTypes map[string]storage.LogicalType) string {
-	keys := make([]string, 0, len(projected))
+	var stackKeys [16]string
+	var keys []string
+	if len(projected) <= len(stackKeys) {
+		keys = stackKeys[:0]
+	} else {
+		keys = make([]string, 0, len(projected))
+	}
 	for k := range projected {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
-	var sb strings.Builder
-	sb.WriteString("v2;")
+	var stackBuf [512]byte
+	buf := append(stackBuf[:0], "v2;"...)
 	for _, k := range keys {
 		tag, val := CanonicalValueV2(projected[k], lookupLogicalType(colTypes, k))
-		sb.WriteString(strconv.Itoa(len(k)))
-		sb.WriteByte(':')
-		sb.WriteString(k)
-		sb.WriteByte('=')
-		sb.WriteByte(tag)
-		sb.WriteByte(':')
-		sb.WriteString(strconv.Itoa(len(val)))
-		sb.WriteByte(':')
-		sb.WriteString(val)
-		sb.WriteByte(';')
+		buf = strconv.AppendInt(buf, int64(len(k)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, k...)
+		buf = append(buf, '=', tag, ':')
+		buf = strconv.AppendInt(buf, int64(len(val)), 10)
+		buf = append(buf, ':')
+		buf = append(buf, val...)
+		buf = append(buf, ';')
 	}
-	sum := sha256.Sum256([]byte(sb.String()))
-	return hex.EncodeToString(sum[:])
+	sum := sha256.Sum256(buf)
+	var hexOut [64]byte
+	hex.Encode(hexOut[:], sum[:])
+	return string(hexOut[:])
 }
 
 // HashProjectedRowVersioned dispatches to HashVersion2 (typed + length-prefixed) or legacy HashVersion1.
@@ -372,7 +757,7 @@ func HashProjectedRow(projected map[string]any) string {
 	for k := range projected {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	var sb strings.Builder
 	for _, k := range keys {
@@ -393,12 +778,11 @@ type multisetBucketAcc struct {
 }
 
 func (a *multisetBucketAcc) Add(pkVal, rowHash string) {
-	h := sha256.New()
-	_, _ = h.Write([]byte(pkVal))
-	_, _ = h.Write([]byte{':'})
-	_, _ = h.Write([]byte(rowHash))
-	var digest [32]byte
-	h.Sum(digest[:0])
+	var stackBuf [192]byte
+	buf := append(stackBuf[:0], pkVal...)
+	buf = append(buf, ':')
+	buf = append(buf, rowHash...)
+	digest := sha256.Sum256(buf)
 
 	var c uint64
 	a.limbs[0], c = bits.Add64(a.limbs[0], binary.LittleEndian.Uint64(digest[0:8]), 0)
@@ -418,14 +802,17 @@ func (a *multisetBucketAcc) FinalizeHex(rowCount int) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// BucketOf maps a PK value deterministically into [0, bucketCount).
+// BucketOf maps a PK value deterministically into [0, bucketCount) using zero-alloc inline FNV-1a 32-bit.
 func BucketOf(pkVal string, bucketCount int) int {
 	if bucketCount <= 0 {
 		bucketCount = DefaultBucketCount
 	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(pkVal))
-	return int(h.Sum32() % uint32(bucketCount))
+	var h uint32 = 2166136261
+	for i := 0; i < len(pkVal); i++ {
+		h ^= uint32(pkVal[i])
+		h *= 16777619
+	}
+	return int(h % uint32(bucketCount))
 }
 
 // BatchOwnerResolver resolves pk -> ownerNodeID for a batch of business rows (supporting AUTO_ORIGIN sidecar,
@@ -579,7 +966,11 @@ func computeScopedBuckets(ctx context.Context, db storage.DBAdapter, topo *topol
 	}
 
 	// Hoist primary-key column parsing ONCE outside the full-table scan loop!
-	pkCols, _ := storage.ParsePrimaryKeys(rule.PrimaryKey)
+	pkCols, err := storage.ParsePrimaryKeys(rule.PrimaryKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid primary key %q for table %s: %w", rule.PrimaryKey, rule.TableName, err)
+	}
+	canSkipProjectClone := !includeRowHashes && visit == nil && len(rule.IncludeColumns) == 0 && len(rule.ExcludeColumns) == 0
 
 	afterPK := ""
 	for {
@@ -640,7 +1031,12 @@ func computeScopedBuckets(ctx context.Context, db storage.DBAdapter, topo *topol
 					continue
 				}
 			}
-			projected := rule.ProjectColumns(row)
+			var projected map[string]any
+			if canSkipProjectClone {
+				projected = row
+			} else {
+				projected = rule.ProjectColumns(row)
+			}
 			rh := HashProjectedRowVersioned(projected, hashVersion, colTypes)
 			buckets[b].RowCount++
 			accs[b].Add(pkVal, rh)
@@ -697,8 +1093,10 @@ func CompareBuckets(
 		targetByID[tb.BucketID] = tb
 	}
 
+	seenSourceBucket := make(map[int]bool, len(sourceBuckets))
 	for i := range sourceBuckets {
 		sb := sourceBuckets[i]
+		seenSourceBucket[sb.BucketID] = true
 		tb := targetByID[sb.BucketID]
 		report.SourceRowCount += sb.RowCount
 		report.TargetRowCount += tb.RowCount
@@ -744,6 +1142,31 @@ func CompareBuckets(
 					TargetRow:  targetRows[pk],
 				})
 			}
+		}
+	}
+
+	// Include any non-empty target buckets absent from sourceBuckets so extra target rows never hide behind Consistent=true.
+	for _, tb := range targetBuckets {
+		if seenSourceBucket[tb.BucketID] {
+			continue
+		}
+		if tb.RowCount == 0 && len(tb.RowHash) == 0 && tb.Hash == "" {
+			continue
+		}
+		report.TargetRowCount += tb.RowCount
+		report.Consistent = false
+		report.Buckets = append(report.Buckets, model.AuditBucket{
+			BucketID:  tb.BucketID,
+			RowCount:  0,
+			Hash:      "",
+			Divergent: true,
+		})
+		for pk, th := range tb.RowHash {
+			report.ExtraOnTarget = append(report.ExtraOnTarget, model.AuditRowDiff{
+				PKValue:    pk,
+				TargetHash: th,
+				TargetRow:  targetRows[pk],
+			})
 		}
 	}
 
@@ -878,8 +1301,7 @@ func fetchScopedSnapshotPage(
 					owner = rule.ResolveOwnerNodeWithTopo(row, topo)
 				}
 			}
-			scope := rule.ComputeTargetScope(topo, owner)
-			if !scope[targetNodeID] {
+			if !rule.IsNodeInRawScope(topo, targetNodeID, owner) {
 				continue
 			}
 			matched = append(matched, rule.ProjectColumns(row))

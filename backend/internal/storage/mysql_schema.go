@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 )
 
@@ -65,7 +66,7 @@ func (a *MySQLAdapter) GetTableSchema(ctx context.Context, tableName string) (*T
 		lt, maxLen, prec, scale := ClassifyRawSQLType(colType)
 		extraLower := strings.ToLower(extra)
 		autoInc := strings.Contains(extraLower, "auto_increment")
-		generated := strings.Contains(extraLower, "generated") && (strings.Contains(extraLower, "virtual") || strings.Contains(extraLower, "stored"))
+		generated := strings.Contains(extraLower, "generated") && (strings.Contains(extraLower, "virtual") || strings.Contains(extraLower, "stored") || strings.Contains(extraLower, "persistent"))
 		onUpdate := NormalizeSafeMySQLOnUpdate(extra)
 		normDef := ""
 		if defVal.Valid && !autoInc && !generated {
@@ -112,29 +113,35 @@ func (a *MySQLAdapter) GetTableSchema(ctx context.Context, tableName string) (*T
 	fkRows, err := a.db.QueryContext(ctx, `
 		SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
 		FROM information_schema.KEY_COLUMN_USAGE
-		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL
+		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+		  AND REFERENCED_TABLE_SCHEMA = DATABASE()
+		  AND REFERENCED_TABLE_NAME IS NOT NULL
 		ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION`, tableName)
-	if err == nil {
-		defer fkRows.Close()
-		fkMap := make(map[string]*ForeignKeyRef)
-		var fkOrder []string
-		for fkRows.Next() {
-			var cname, col, refTbl, refCol string
-			if err := fkRows.Scan(&cname, &col, &refTbl, &refCol); err != nil {
-				break
-			}
-			ref, ok := fkMap[cname]
-			if !ok {
-				ref = &ForeignKeyRef{ConstraintName: cname, RefTable: refTbl}
-				fkMap[cname] = ref
-				fkOrder = append(fkOrder, cname)
-			}
-			ref.Columns = append(ref.Columns, col)
-			ref.RefColumns = append(ref.RefColumns, refCol)
+	if err != nil {
+		return nil, fmt.Errorf("inspect mysql foreign keys on %s: %w", tableName, err)
+	}
+	defer fkRows.Close()
+	fkMap := make(map[string]*ForeignKeyRef)
+	var fkOrder []string
+	for fkRows.Next() {
+		var cname, col, refTbl, refCol string
+		if sErr := fkRows.Scan(&cname, &col, &refTbl, &refCol); sErr != nil {
+			return nil, fmt.Errorf("scan mysql foreign key on %s: %w", tableName, sErr)
 		}
-		for _, cname := range fkOrder {
-			fks = append(fks, *fkMap[cname])
+		ref, ok := fkMap[cname]
+		if !ok {
+			ref = &ForeignKeyRef{ConstraintName: cname, RefTable: refTbl}
+			fkMap[cname] = ref
+			fkOrder = append(fkOrder, cname)
 		}
+		ref.Columns = append(ref.Columns, col)
+		ref.RefColumns = append(ref.RefColumns, refCol)
+	}
+	if rErr := fkRows.Err(); rErr != nil {
+		return nil, fmt.Errorf("iterate mysql foreign keys on %s: %w", tableName, rErr)
+	}
+	for _, cname := range fkOrder {
+		fks = append(fks, *fkMap[cname])
 	}
 
 	// Non-primary indexes (preserve SUB_PART prefix lengths and INDEX_TYPE; skip functional indexes with NULL COLUMN_NAME)
@@ -144,60 +151,64 @@ func (a *MySQLAdapter) GetTableSchema(ctx context.Context, tableName string) (*T
 		FROM information_schema.STATISTICS
 		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME != 'PRIMARY'
 		ORDER BY INDEX_NAME, SEQ_IN_INDEX`, tableName)
-	if err == nil {
-		defer idxRows.Close()
-		idxMap := make(map[string]*IndexSchema)
-		invalidIdx := make(map[string]bool)
-		var idxOrder []string
-		for idxRows.Next() {
-			var (
-				idxName, idxType string
-				colName          sql.NullString
-				subPart          sql.NullInt64
-				nonUnique        int
-			)
-			if err := idxRows.Scan(&idxName, &nonUnique, &colName, &subPart, &idxType); err != nil {
+	if err != nil {
+		return nil, fmt.Errorf("inspect mysql indexes on %s: %w", tableName, err)
+	}
+	defer idxRows.Close()
+	idxMap := make(map[string]*IndexSchema)
+	invalidIdx := make(map[string]bool)
+	var idxOrder []string
+	for idxRows.Next() {
+		var (
+			idxName, idxType string
+			colName          sql.NullString
+			subPart          sql.NullInt64
+			nonUnique        int
+		)
+		if sErr := idxRows.Scan(&idxName, &nonUnique, &colName, &subPart, &idxType); sErr != nil {
+			return nil, fmt.Errorf("scan mysql index on %s: %w", tableName, sErr)
+		}
+		if !colName.Valid || strings.TrimSpace(colName.String) == "" {
+			// MySQL 8 functional index expression: skip this index cleanly without aborting remaining indexes.
+			invalidIdx[idxName] = true
+			continue
+		}
+		idx, ok := idxMap[idxName]
+		if !ok {
+			idx = &IndexSchema{
+				Name:      idxName,
+				Unique:    nonUnique == 0,
+				IndexType: strings.ToUpper(strings.TrimSpace(idxType)),
+			}
+			idxMap[idxName] = idx
+			idxOrder = append(idxOrder, idxName)
+		}
+		idx.Columns = append(idx.Columns, colName.String)
+		sp := 0
+		if subPart.Valid && subPart.Int64 > 0 {
+			sp = int(subPart.Int64)
+		}
+		idx.SubParts = append(idx.SubParts, sp)
+	}
+	if rErr := idxRows.Err(); rErr != nil {
+		return nil, fmt.Errorf("iterate mysql indexes on %s: %w", tableName, rErr)
+	}
+	for _, name := range idxOrder {
+		if invalidIdx[name] {
+			continue
+		}
+		idx := idxMap[name]
+		hasSubPart := false
+		for _, sp := range idx.SubParts {
+			if sp > 0 {
+				hasSubPart = true
 				break
 			}
-			if !colName.Valid || strings.TrimSpace(colName.String) == "" {
-				// MySQL 8 functional index expression: skip this index cleanly without aborting remaining indexes.
-				invalidIdx[idxName] = true
-				continue
-			}
-			idx, ok := idxMap[idxName]
-			if !ok {
-				idx = &IndexSchema{
-					Name:      idxName,
-					Unique:    nonUnique == 0,
-					IndexType: strings.ToUpper(strings.TrimSpace(idxType)),
-				}
-				idxMap[idxName] = idx
-				idxOrder = append(idxOrder, idxName)
-			}
-			idx.Columns = append(idx.Columns, colName.String)
-			sp := 0
-			if subPart.Valid && subPart.Int64 > 0 {
-				sp = int(subPart.Int64)
-			}
-			idx.SubParts = append(idx.SubParts, sp)
 		}
-		for _, name := range idxOrder {
-			if invalidIdx[name] {
-				continue
-			}
-			idx := idxMap[name]
-			hasSubPart := false
-			for _, sp := range idx.SubParts {
-				if sp > 0 {
-					hasSubPart = true
-					break
-				}
-			}
-			if !hasSubPart {
-				idx.SubParts = nil
-			}
-			idxs = append(idxs, *idx)
+		if !hasSubPart {
+			idx.SubParts = nil
 		}
+		idxs = append(idxs, *idx)
 	}
 
 	return &TableSchema{
@@ -216,8 +227,9 @@ func (a *MySQLAdapter) GetForeignKeyDeps(ctx context.Context) (map[string][]stri
 		SELECT DISTINCT TABLE_NAME, REFERENCED_TABLE_NAME
 		FROM information_schema.KEY_COLUMN_USAGE
 		WHERE TABLE_SCHEMA = DATABASE()
+		  AND REFERENCED_TABLE_SCHEMA = DATABASE()
 		  AND REFERENCED_TABLE_NAME IS NOT NULL
-		  AND TABLE_NAME NOT LIKE '\_sync\_%'`)
+		  AND TABLE_NAME NOT LIKE '!_sync!_%' ESCAPE '!'`)
 	if err != nil {
 		return nil, err
 	}
@@ -228,9 +240,9 @@ func (a *MySQLAdapter) GetForeignKeyDeps(ctx context.Context) (map[string][]stri
 		if err := rows.Scan(&child, &parent); err != nil {
 			return nil, err
 		}
-		if child != parent {
-			deps[child] = append(deps[child], parent)
-		}
+		// Keep self-referencing FKs (child == parent) so batch_engine forces single-shard arrival order;
+		// SortTablesByFKDeps / ComputeFKLevelsChecked skip self-edges during cross-table topological sort.
+		deps[child] = append(deps[child], parent)
 	}
 	return deps, rows.Err()
 }
@@ -263,7 +275,7 @@ func (a *MySQLAdapter) ListManagedTriggerTables(ctx context.Context) (map[string
 		FROM information_schema.TRIGGERS
 		WHERE TRIGGER_SCHEMA = DATABASE()
 		  AND ACTION_TIMING = 'AFTER'
-		  AND (TRIGGER_NAME LIKE '\_sync\_trg\_%' OR TRIGGER_NAME LIKE '\_sync\_gen\_%')
+		  AND (TRIGGER_NAME LIKE '!_sync!_trg!_%' ESCAPE '!' OR TRIGGER_NAME LIKE '!_sync!_gen!_%' ESCAPE '!')
 		GROUP BY EVENT_OBJECT_TABLE`)
 	if err != nil {
 		return nil, err
@@ -293,7 +305,8 @@ func (a *MySQLAdapter) ListTableSummaries(ctx context.Context) ([]TableSummary, 
 		  ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
 		WHERE t.TABLE_SCHEMA = DATABASE()
 		  AND t.TABLE_TYPE = 'BASE TABLE'
-		  AND t.TABLE_NAME NOT LIKE '\_sync\_%'
+		  AND t.TABLE_NAME NOT LIKE '!_sync!_%' ESCAPE '!'
+		  AND COALESCE(c.EXTRA, '') NOT LIKE '%GENERATED%'
 		ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION`)
 	if err != nil {
 		return nil, err
@@ -336,7 +349,7 @@ func (a *MySQLAdapter) ListTableSummaries(ctx context.Context) ([]TableSummary, 
 		FROM information_schema.KEY_COLUMN_USAGE
 		WHERE TABLE_SCHEMA = DATABASE()
 		  AND CONSTRAINT_NAME = 'PRIMARY'
-		  AND TABLE_NAME NOT LIKE '\_sync\_%'
+		  AND TABLE_NAME NOT LIKE '!_sync!_%' ESCAPE '!'
 		ORDER BY TABLE_NAME, ORDINAL_POSITION`)
 	if err != nil {
 		return nil, err

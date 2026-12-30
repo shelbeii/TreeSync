@@ -14,6 +14,7 @@ import (
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/rules"
 	"github.com/treesync/treesync/internal/storage"
+	"github.com/treesync/treesync/internal/topology"
 )
 
 const scopeTransitionKey = "config_scope_transition"
@@ -102,7 +103,7 @@ func (e *NodeEngine) loadScopeTransition(ctx context.Context, before, after *mod
 		}
 		return &job, nil
 	}
-	if before == nil || before.Version >= after.Version {
+	if before == nil || before.Version >= after.Version || before.IsGraphMode() || before.Topology == nil {
 		return nil, nil
 	}
 	job := &scopeTransition{Before: before, Digest: digest}
@@ -128,14 +129,38 @@ func changesScope(a, b *rules.SyncRule) bool {
 		!reflect.DeepEqual(a.RowFilters, b.RowFilters)
 }
 
+func topologyRoutingChanged(before, after *topology.Topology) bool {
+	if before == nil || after == nil {
+		return false
+	}
+	if len(before.Nodes) != len(after.Nodes) {
+		return true
+	}
+	for id, bn := range before.Nodes {
+		an, ok := after.Nodes[id]
+		if !ok || bn == nil || an == nil {
+			return true
+		}
+		if bn.ParentID != an.ParentID || bn.Path != an.Path || !reflect.DeepEqual(bn.BizCodes, an.BizCodes) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *NodeEngine) queueScopeTransition(ctx context.Context, job *scopeTransition, next *model.ClusterConfig, active []*rules.SyncRule) error {
 	if job == nil || job.Done {
 		return nil
 	}
+	topoChanged := topologyRoutingChanged(job.Before.Topology, next.Topology)
 	old, _, _, _, _ := e.expandRulesForLocalDB(ctx, job.Before.Rules)
 	var changed []*rules.SyncRule
 	for _, rule := range active {
-		if previous := old[rule.TableName]; previous != nil && previous.Enabled && rule.Enabled && changesScope(previous, rule) {
+		previous := old[rule.TableName]
+		if previous == nil || !previous.Enabled || !rule.Enabled {
+			continue
+		}
+		if changesScope(previous, rule) || (topoChanged && rule.ScopeType == rules.ScopeSubtreeRouted) {
 			changed = append(changed, rule)
 		}
 	}
@@ -193,7 +218,7 @@ func (e *NodeEngine) queueScopeTransition(ctx context.Context, job *scopeTransit
 					return err
 				}
 				for _, it := range items {
-					if it.Event.SeqID > 0 {
+					if it.Event != nil && it.Event.SeqID > 0 {
 						e.outboxRing.Push(*it.Event)
 					}
 				}
@@ -245,13 +270,20 @@ func (e *NodeEngine) scopeTransitionEvents(ctx context.Context, old, next *model
 		OriginLevel: meta.LastOriginLevel, HLC: meta.LastHLC, ConfigVersion: next.Version,
 		CreatedAt: time.Now(), Hops: []string{e.nodeID},
 	}
+	var updatedMeta *conflict.RowMeta
+	if newOwner != "" && newOwner != meta.OwnerNodeID {
+		cp := *meta
+		cp.OwnerNodeID = newOwner
+		updatedMeta = &cp
+	}
 	var events []storage.BatchCaptureItem
 	if len(added) > 0 {
 		sort.Strings(added)
 		upsert := base
 		upsert.EventID = fmt.Sprintf("scope-add-%x", identity[:16])
 		upsert.Op, upsert.TargetNodes, upsert.AfterData = model.OpRepairUpsert, added, rule.ProjectColumns(row)
-		events = append(events, storage.BatchCaptureItem{Event: &upsert})
+		events = append(events, storage.BatchCaptureItem{Event: &upsert, RowMeta: updatedMeta})
+		updatedMeta = nil
 	}
 	if len(removed) > 0 {
 		sort.Strings(removed)
@@ -265,7 +297,11 @@ func (e *NodeEngine) scopeTransitionEvents(ctx context.Context, old, next *model
 		for _, col := range cols {
 			revoke.BeforeData[col] = row[col]
 		}
-		events = append(events, storage.BatchCaptureItem{Event: &revoke})
+		events = append(events, storage.BatchCaptureItem{Event: &revoke, RowMeta: updatedMeta})
+		updatedMeta = nil
+	}
+	if updatedMeta != nil {
+		events = append(events, storage.BatchCaptureItem{RowMeta: updatedMeta})
 	}
 	return events
 }

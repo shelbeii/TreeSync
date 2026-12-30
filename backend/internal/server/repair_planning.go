@@ -11,6 +11,7 @@ import (
 	"github.com/treesync/treesync/internal/rules"
 	"github.com/treesync/treesync/internal/storage"
 	"github.com/treesync/treesync/internal/topology"
+	"github.com/treesync/treesync/internal/transport"
 )
 
 func (a *NodeAgent) loadOrBuildRepairPlan(ctx context.Context, cfg *model.ClusterConfig, rule *rules.SyncRule,
@@ -167,30 +168,131 @@ func (a *NodeAgent) stageRepairRows(ctx context.Context, cfg *model.ClusterConfi
 ) error {
 	job := staging.job
 	hashVersion := max(report.HashVersion, reconcile.HashVersion1)
-	upsert := func(dir repairDirection, diff model.AuditRowDiff) error {
+	needOriginOwnerMeta := rule != nil && rule.ScopeType == rules.ScopeSubtreeRouted && rule.EffectiveOwnerMode() != rules.OwnerModeColumn
+
+	upsertWithMeta := func(dir repairDirection, diff model.AuditRowDiff, originMeta *conflict.RowMeta, hasMeta bool) error {
 		origin, dest := source, target
 		body, originHash, destHash := diff.SourceRow, diff.SourceHash, diff.TargetHash
 		if dir == repairToSource {
 			origin, dest = target, source
 			body, originHash, destHash = diff.TargetRow, diff.TargetHash, diff.SourceHash
 		}
-		evt := a.buildRepairEvent(ctx, cfg, rule, job.ID, job.Table, model.OpRepairUpsert, origin, dest, diff.PKValue, body)
+		evt := a.buildRepairEventWithMeta(ctx, cfg, rule, job.ID, job.Table, model.OpRepairUpsert, origin, dest, diff.PKValue, body, originMeta, hasMeta)
 		evt.ExpectedHashVersion, evt.ExpectedTargetHash, evt.ExpectedAbsent = hashVersion, destHash, destHash == ""
 		return staging.add(dir, repairOperation{Event: evt, SourceHash: originHash})
 	}
+	emitUpsertsBatched := func(dir repairDirection, diffs []model.AuditRowDiff) error {
+		if len(diffs) == 0 {
+			return nil
+		}
+		var originMetas map[string]*conflict.RowMeta
+		if needOriginOwnerMeta {
+			origin := source
+			if dir == repairToSource {
+				origin = target
+			}
+			keys := make([]string, len(diffs))
+			for i, d := range diffs {
+				keys[i] = d.PKValue
+			}
+			// Best-effort batched prefetch from actual origin node (eliminating coordinator-DB ownership corruption & N+1 SQL).
+			originMetas, _ = a.repairNodeMetas(ctx, cfg, local, origin, job.Table, keys)
+		}
+		for _, d := range diffs {
+			var om *conflict.RowMeta
+			if originMetas != nil {
+				om = originMetas[d.PKValue]
+			}
+			if err := upsertWithMeta(dir, d, om, needOriginOwnerMeta); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if job.Phase != "deletes" {
-		if err := visitRepairDiffs(ctx, report, details, AuditMissing, false, func(diff model.AuditRowDiff, _ int) error {
-			return upsert(repairToTarget, diff)
-		}); err != nil {
-			return err
+		if job.Mode == model.RepairModeSourceWins {
+			var batch []model.AuditRowDiff
+			if err := visitRepairDiffs(ctx, report, details, AuditMissing, false, func(diff model.AuditRowDiff, _ int) error {
+				batch = append(batch, diff)
+				if len(batch) >= repairPageSize {
+					if err := emitUpsertsBatched(repairToTarget, batch); err != nil {
+						return err
+					}
+					batch = batch[:0]
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := emitUpsertsBatched(repairToTarget, batch); err != nil {
+				return err
+			}
+		} else {
+			// In MERGE_KEEP_SOURCE / MERGE_KEEP_TARGET (including background RunAutoReconcilePass),
+			// check target's _sync_row_meta deletion tombstones before pushing AuditMissing rows so
+			// rows intentionally deleted on target are never resurrected cluster-wide!
+			var missingBatch []model.AuditRowDiff
+			var missingBytes int
+			flushMissing := func() error {
+				if len(missingBatch) == 0 {
+					return nil
+				}
+				keys := make([]string, len(missingBatch))
+				for i, diff := range missingBatch {
+					keys[i] = diff.PKValue
+				}
+				metas, err := a.repairNodeMetas(ctx, cfg, local, target, job.Table, keys)
+				if err != nil {
+					return err
+				}
+				live := make([]model.AuditRowDiff, 0, len(missingBatch))
+				for _, diff := range missingBatch {
+					if conflict.IsDeletedRowMeta(metas[diff.PKValue]) {
+						job.Summary.TombstoneProtectedCount++
+						continue
+					}
+					live = append(live, diff)
+				}
+				if err := emitUpsertsBatched(repairToTarget, live); err != nil {
+					return err
+				}
+				clear(missingBatch)
+				missingBatch, missingBytes = missingBatch[:0], 0
+				return nil
+			}
+			if err := visitRepairDiffs(ctx, report, details, AuditMissing, false, func(diff model.AuditRowDiff, size int) error {
+				if len(missingBatch) == repairPageSize || (len(missingBatch) > 0 && missingBytes+size > repairPlanPageBytes) {
+					if err := flushMissing(); err != nil {
+						return err
+					}
+				}
+				missingBatch, missingBytes = append(missingBatch, diff), missingBytes+size
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := flushMissing(); err != nil {
+				return err
+			}
 		}
 		dir := repairToTarget
 		if job.Mode == model.RepairModeMergeKeepTarget {
 			dir = repairToSource
 		}
+		var misBatch []model.AuditRowDiff
 		if err := visitRepairDiffs(ctx, report, details, AuditMismatch, dir == repairToSource, func(diff model.AuditRowDiff, _ int) error {
-			return upsert(dir, diff)
+			misBatch = append(misBatch, diff)
+			if len(misBatch) >= repairPageSize {
+				if err := emitUpsertsBatched(dir, misBatch); err != nil {
+					return err
+				}
+				misBatch = misBatch[:0]
+			}
+			return nil
 		}); err != nil {
+			return err
+		}
+		if err := emitUpsertsBatched(dir, misBatch); err != nil {
 			return err
 		}
 	}
@@ -198,15 +300,155 @@ func (a *NodeAgent) stageRepairRows(ctx context.Context, cfg *model.ClusterConfi
 		return nil
 	}
 	if job.Mode == model.RepairModeSourceWins {
-		return visitRepairDiffs(ctx, report, details, AuditExtra, true, func(diff model.AuditRowDiff, _ int) error {
-			if a.isUnassignedLegacyAutoOriginRow(ctx, source, rule, diff.PKValue) {
-				job.Summary.TombstoneProtectedCount++
+		needAutoOriginCheck := source != nil &&
+			rule.ScopeType == rules.ScopeSubtreeRouted && rule.EffectiveOwnerMode() == rules.OwnerModeAutoOrigin
+		if !needAutoOriginCheck {
+			var delBatch []model.AuditRowDiff
+			flushDel := func() error {
+				if len(delBatch) == 0 {
+					return nil
+				}
+				var originMetas map[string]*conflict.RowMeta
+				if needOriginOwnerMeta {
+					keys := make([]string, len(delBatch))
+					for i, d := range delBatch {
+						keys[i] = d.PKValue
+					}
+					originMetas, _ = a.repairNodeMetas(ctx, cfg, local, source, job.Table, keys)
+				}
+				for _, diff := range delBatch {
+					var om *conflict.RowMeta
+					if originMetas != nil {
+						om = originMetas[diff.PKValue]
+					}
+					evt := a.buildRepairEventWithMeta(ctx, cfg, rule, job.ID, job.Table, model.OpRevokeDelete, source, target, diff.PKValue, diff.TargetRow, om, needOriginOwnerMeta)
+					evt.BeforeData, evt.ExpectedHashVersion, evt.ExpectedTargetHash = diff.TargetRow, hashVersion, diff.TargetHash
+					if err := staging.add(repairToTarget, repairOperation{Event: evt}); err != nil {
+						return err
+					}
+				}
+				delBatch = delBatch[:0]
 				return nil
 			}
-			evt := a.buildRepairEvent(ctx, cfg, rule, job.ID, job.Table, model.OpRevokeDelete, source, target, diff.PKValue, diff.TargetRow)
-			evt.BeforeData, evt.ExpectedHashVersion, evt.ExpectedTargetHash = diff.TargetRow, hashVersion, diff.TargetHash
-			return staging.add(repairToTarget, repairOperation{Event: evt})
-		})
+			if err := visitRepairDiffs(ctx, report, details, AuditExtra, true, func(diff model.AuditRowDiff, _ int) error {
+				delBatch = append(delBatch, diff)
+				if len(delBatch) >= repairPageSize {
+					return flushDel()
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			return flushDel()
+		}
+		// Batch AUTO_ORIGIN legacy-row protection in repairPageSize (100) chunks (for BOTH local AND remote
+		// sources, failing closed on DB/RPC errors!) so unassigned legacy rows physically present on source
+		// are never destroyed via OpRevokeDelete during SOURCE_WINS repair!
+		chunk := make([]model.AuditRowDiff, 0, repairPageSize)
+		flushChunk := func() error {
+			if len(chunk) == 0 {
+				return nil
+			}
+			pks := make([]string, len(chunk))
+			for i, d := range chunk {
+				pks[i] = d.PKValue
+			}
+			var metas map[string]*conflict.RowMeta
+			if source.ID == a.Engine.NodeID() {
+				if batchDB, ok := a.Engine.DB().(storage.BatchCapableAdapter); ok {
+					var err error
+					metas, err = batchDB.BatchGetRowMeta(ctx, rule.TableName, pks)
+					if err != nil {
+						return fmt.Errorf("batch check AUTO_ORIGIN metadata for %s: %w", rule.TableName, err)
+					}
+				}
+			} else {
+				var err error
+				metas, err = a.repairNodeMetas(ctx, cfg, local, source, rule.TableName, pks)
+				if err != nil {
+					return fmt.Errorf("batch check remote AUTO_ORIGIN metadata on %s for %s: %w", source.ID, rule.TableName, err)
+				}
+			}
+			var unassignedPKs []string
+			if metas != nil {
+				for _, pk := range pks {
+					if m := metas[pk]; m == nil || m.OwnerNodeID == "" {
+						unassignedPKs = append(unassignedPKs, pk)
+					}
+				}
+			}
+			var existingRows map[string]map[string]any
+			var remoteExistingHashes map[string]string
+			if len(unassignedPKs) > 0 {
+				if source.ID == a.Engine.NodeID() {
+					if rowDB, ok := a.Engine.DB().(storage.BatchRowLookupAdapter); ok {
+						var err error
+						existingRows, err = rowDB.BatchGetRowsByPK(ctx, rule.TableName, rule.PrimaryKey, unassignedPKs)
+						if err != nil {
+							return fmt.Errorf("batch check AUTO_ORIGIN legacy rows for %s: %w", rule.TableName, err)
+						}
+					}
+				} else {
+					probeRes, pErr := a.Client.ProbeRepair(ctx, cfg.Topology, source, local, transport.RepairProbeRequest{
+						TableName:     rule.TableName,
+						ConfigVersion: cfg.Version,
+						HashVersion:   hashVersion,
+						PKValues:      unassignedPKs,
+					})
+					if pErr != nil {
+						return fmt.Errorf("probe remote AUTO_ORIGIN legacy rows on %s for %s: %w", source.ID, rule.TableName, pErr)
+					}
+					remoteExistingHashes = probeRes.Hashes
+				}
+			}
+			for _, diff := range chunk {
+				var protected bool
+				var srcMeta *conflict.RowMeta
+				if metas != nil {
+					srcMeta = metas[diff.PKValue]
+					if srcMeta == nil || srcMeta.OwnerNodeID == "" {
+						if source.ID != a.Engine.NodeID() {
+							protected = remoteExistingHashes[diff.PKValue] != ""
+						} else if existingRows != nil {
+							protected = existingRows[diff.PKValue] != nil
+						} else {
+							row, rErr := a.Engine.DB().GetRowByPK(ctx, rule.TableName, rule.PrimaryKey, diff.PKValue)
+							if rErr != nil {
+								return fmt.Errorf("check AUTO_ORIGIN legacy row %s/%s: %w", rule.TableName, diff.PKValue, rErr)
+							}
+							protected = row != nil
+						}
+					}
+				} else {
+					var pErr error
+					protected, pErr = a.isUnassignedLegacyAutoOriginRow(ctx, source, rule, diff.PKValue)
+					if pErr != nil {
+						return pErr
+					}
+				}
+				if protected {
+					job.Summary.TombstoneProtectedCount++
+					continue
+				}
+				evt := a.buildRepairEventWithMeta(ctx, cfg, rule, job.ID, job.Table, model.OpRevokeDelete, source, target, diff.PKValue, diff.TargetRow, srcMeta, metas != nil)
+				evt.BeforeData, evt.ExpectedHashVersion, evt.ExpectedTargetHash = diff.TargetRow, hashVersion, diff.TargetHash
+				if err := staging.add(repairToTarget, repairOperation{Event: evt}); err != nil {
+					return err
+				}
+			}
+			chunk = chunk[:0]
+			return nil
+		}
+		if err := visitRepairDiffs(ctx, report, details, AuditExtra, true, func(diff model.AuditRowDiff, _ int) error {
+			chunk = append(chunk, diff)
+			if len(chunk) >= repairPageSize {
+				return flushChunk()
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return flushChunk()
 	}
 	// A history gap can also have removed the source's tombstone.
 	if job.GapRecovery {
@@ -227,18 +469,20 @@ func (a *NodeAgent) stageRepairRows(ctx context.Context, cfg *model.ClusterConfi
 		for i, diff := range batch {
 			keys[i] = diff.PKValue
 		}
-		metas, err := a.repairSourceMetas(ctx, cfg, local, source, job.Table, keys)
+		metas, err := a.repairNodeMetas(ctx, cfg, local, source, job.Table, keys)
 		if err != nil {
 			return err
 		}
+		live := make([]model.AuditRowDiff, 0, len(batch))
 		for _, diff := range batch {
 			if conflict.IsDeletedRowMeta(metas[diff.PKValue]) {
 				job.Summary.TombstoneProtectedCount++
 				continue
 			}
-			if err := upsert(repairToSource, diff); err != nil {
-				return err
-			}
+			live = append(live, diff)
+		}
+		if err := emitUpsertsBatched(repairToSource, live); err != nil {
+			return err
 		}
 		clear(batch)
 		batch, bytes = batch[:0], 0
@@ -259,14 +503,14 @@ func (a *NodeAgent) stageRepairRows(ctx context.Context, cfg *model.ClusterConfi
 	return flush()
 }
 
-func (a *NodeAgent) repairSourceMetas(ctx context.Context, cfg *model.ClusterConfig, local, source *topology.Node, table string, keys []string) (map[string]*conflict.RowMeta, error) {
-	if source.ID != a.Engine.NodeID() {
-		return a.Client.FetchRowMetaBatch(ctx, cfg.Topology, source, local, table, keys)
+func (a *NodeAgent) repairNodeMetas(ctx context.Context, cfg *model.ClusterConfig, local, node *topology.Node, table string, keys []string) (map[string]*conflict.RowMeta, error) {
+	if node.ID != a.Engine.NodeID() {
+		return a.Client.FetchRowMetaBatch(ctx, cfg.Topology, node, local, table, keys)
 	}
 	if db, ok := a.Engine.DB().(storage.BatchCapableAdapter); ok {
 		return db.BatchGetRowMeta(ctx, table, keys)
 	}
-	return nil, fmt.Errorf("source adapter cannot check deletion evidence")
+	return nil, fmt.Errorf("adapter on %s cannot check deletion evidence", node.ID)
 }
 
 func visitRepairDiffs(ctx context.Context, report *model.AuditReport, details *AuditDetails, kind AuditDifferenceKind, useTarget bool,

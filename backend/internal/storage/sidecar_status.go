@@ -61,6 +61,8 @@ func readOutboxStats(ctx context.Context, db *sql.DB, query string, afterSeq int
 }
 
 func (a *SQLiteAdapter) UnconfirmedOutboxStats(ctx context.Context, afterSeq int64) (OutboxStats, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return readOutboxStats(ctx, a.db, "SELECT COUNT(*), unixepoch(MIN(created_at)) FROM _sync_outbox WHERE seq_id > ?", afterSeq)
 }
 
@@ -79,6 +81,8 @@ type OutboxReplayRangeAdapter interface {
 }
 
 func (a *SQLiteAdapter) CountOutboxRange(ctx context.Context, afterSeq, throughSeq int64) (int64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return countOutboxRange(ctx, a.db, "SELECT COUNT(*) FROM _sync_outbox WHERE seq_id > ? AND seq_id <= ?", afterSeq, throughSeq)
 }
 
@@ -128,6 +132,8 @@ func ProbeSidecarCapacity(ctx context.Context, db DBAdapter, path string) (Sidec
 }
 
 func (a *SQLiteAdapter) capacity(ctx context.Context) (string, bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	conn, err := a.db.Conn(ctx)
 	if err != nil {
 		return "", false, err

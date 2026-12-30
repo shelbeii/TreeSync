@@ -117,6 +117,21 @@ func (e *NodeEngine) ClearOwnerLookupCache(tableName string) {
 }
 
 // InvalidateOwnerLookupKey evicts a single lookup key from all cached buckets belonging to tableName
+func (e *NodeEngine) bumpLookupBucketGenLocked(bucketKey string) {
+	if e.lookupInvGenByBucket == nil {
+		e.lookupInvGenByBucket = make(map[string]uint64)
+	}
+	e.lookupInvGenByBucket[bucketKey]++
+}
+
+func (e *NodeEngine) lookupBucketGenLocked(bucketKey string) uint64 {
+	if e.lookupInvGenByBucket == nil {
+		return e.lookupInvGen
+	}
+	return e.lookupInvGen + e.lookupInvGenByBucket[bucketKey]
+}
+
+// InvalidateOwnerLookupKey surgically removes a single cached key for a given dimension table
 // (across both curr and prev generations), preserving all other warm dimension entries.
 func (e *NodeEngine) InvalidateOwnerLookupKey(tableName, key string) {
 	key = strings.TrimSpace(key)
@@ -126,9 +141,11 @@ func (e *NodeEngine) InvalidateOwnerLookupKey(tableName, key string) {
 	prefix := tableName + "\x00"
 	e.lookupCacheMu.Lock()
 	defer e.lookupCacheMu.Unlock()
-	e.lookupInvGen++
+	matchedAny := false
 	for bucketKey, entries := range e.lookupCacheCurr {
 		if strings.HasPrefix(bucketKey, prefix) {
+			matchedAny = true
+			e.bumpLookupBucketGenLocked(bucketKey)
 			if _, ok := entries[key]; ok {
 				delete(entries, key)
 				e.lookupCurrCount--
@@ -137,8 +154,14 @@ func (e *NodeEngine) InvalidateOwnerLookupKey(tableName, key string) {
 	}
 	for bucketKey, entries := range e.lookupCachePrev {
 		if strings.HasPrefix(bucketKey, prefix) {
+			matchedAny = true
+			e.bumpLookupBucketGenLocked(bucketKey)
 			delete(entries, key)
 		}
+	}
+	if !matchedAny {
+		// No cached bucket yet for this table: bump bucket-agnostic fallback so any cold in-flight fetch on this table stays safe.
+		e.bumpLookupBucketGenLocked(prefix)
 	}
 	if e.lookupCurrCount < 0 {
 		e.lookupCurrCount = 0
@@ -154,13 +177,14 @@ func (e *NodeEngine) InvalidateOwnerLookupRow(tableName, pkValue string, beforeR
 	prefix := tableName + "\x00"
 	e.lookupCacheMu.Lock()
 	defer e.lookupCacheMu.Unlock()
-	e.lookupInvGen++
+	e.bumpLookupBucketGenLocked(prefix)
 
 	invalidateInGen := func(gen map[string]map[string]ownerLookupCacheEntry, trackCount bool) {
 		for bucketKey, entries := range gen {
 			if !strings.HasPrefix(bucketKey, prefix) {
 				continue
 			}
+			e.bumpLookupBucketGenLocked(bucketKey)
 			parts := strings.Split(bucketKey, "\x00")
 			if len(parts) < 3 {
 				if trackCount {
@@ -254,6 +278,7 @@ func (e *NodeEngine) lookupOwnerCodesBatchErr(ctx context.Context, cfg *rules.Ow
 	}
 
 	bKey := lookupCacheBucketKey(cfg)
+	tblPrefix := cfg.Table + "\x00"
 	now := time.Now()
 	misses := make([]string, 0, len(keys))
 	seenMiss := make(map[string]struct{}, len(keys))
@@ -264,7 +289,7 @@ func (e *NodeEngine) lookupOwnerCodesBatchErr(ctx context.Context, cfg *rules.Ow
 	var promote []promotedItem
 
 	e.lookupCacheMu.RLock()
-	readGen := e.lookupInvGen
+	readGen := e.lookupBucketGenLocked(bKey) + e.lookupBucketGenLocked(tblPrefix)
 	currBucket := e.lookupCacheCurr[bKey]
 	prevBucket := e.lookupCachePrev[bKey]
 	for _, raw := range keys {
@@ -297,10 +322,10 @@ func (e *NodeEngine) lookupOwnerCodesBatchErr(ctx context.Context, cfg *rules.Ow
 	e.lookupCacheMu.RUnlock()
 
 	// Promote active hits from prev -> curr so hot dimension keys survive generation rotations,
-	// ONLY if no concurrent invalidation occurred since RLock (prevents resurrecting evicted stale keys!).
+	// ONLY if no concurrent invalidation occurred on THIS bucket/table since RLock.
 	if len(promote) > 0 && len(misses) == 0 {
 		e.lookupCacheMu.Lock()
-		if e.lookupInvGen == readGen {
+		if e.lookupBucketGenLocked(bKey)+e.lookupBucketGenLocked(tblPrefix) == readGen {
 			for _, p := range promote {
 				e.putLookupEntryLocked(bKey, p.key, p.ent)
 			}
@@ -312,10 +337,21 @@ func (e *NodeEngine) lookupOwnerCodesBatchErr(ctx context.Context, cfg *rules.Ow
 		return out, nil
 	}
 
-	fetched, err := storage.LookupColumnValues(ctx, e.db, cfg.Table, cfg.KeyColumn, cfg.ValueColumn, misses)
+	sort.Strings(misses)
+	sfKey := bKey + "\x01" + strings.Join(misses, "\x02")
+	sfVal, err, _ := e.lookupSF.Do(sfKey, func() (any, error) {
+		// Detach singleflight DB lookup from any single caller's tight cancellation while enforcing a bounded timeout.
+		qCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return storage.LookupColumnValues(qCtx, e.db, cfg.Table, cfg.KeyColumn, cfg.ValueColumn, misses)
+	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		return out, fmt.Errorf("lookup owner codes from %s.%s: %w", cfg.Table, cfg.KeyColumn, err)
 	}
+	fetched := sfVal.(map[string]string)
 
 	ttl := lookupTTL(cfg)
 	negTTL := defaultOwnerLookupNegTTL
@@ -327,7 +363,7 @@ func (e *NodeEngine) lookupOwnerCodesBatchErr(ctx context.Context, cfg *rules.Ow
 	negExpires := nowAfter.Add(negTTL)
 
 	e.lookupCacheMu.Lock()
-	allowCacheWrite := e.lookupInvGen == readGen
+	allowCacheWrite := e.lookupBucketGenLocked(bKey)+e.lookupBucketGenLocked(tblPrefix) == readGen
 	if allowCacheWrite {
 		for _, p := range promote {
 			e.putLookupEntryLocked(bKey, p.key, p.ent)
@@ -489,13 +525,13 @@ func (e *NodeEngine) resolveCaptureOwners(
 			oldOwner = e.resolveRowOwnerForOp(ctx, rule, model.OpDelete, rc.BeforeData, meta, true, prefetchedLookup)
 			return oldOwner, ""
 		}
-		// UPDATE: resolve both before and after; if dimension table changed mapping since last write,
-		// prefer stored sidecar owner as oldOwner so old subtree receives REVOKE_DELETE cleanly.
+		// UPDATE: resolve after; ALWAYS prefer stored sidecar meta.OwnerNodeID as oldOwner when present
+		// so both dimension-table mutations AND FK column updates send REVOKE_DELETE to the actual previous owner subtree!
 		newOwner = e.resolveRowOwnerForOp(ctx, rule, model.OpUpdate, rc.AfterData, meta, true, prefetchedLookup)
-		oldOwner = e.resolveRowOwnerForOp(ctx, rule, model.OpUpdate, rc.BeforeData, meta, true, prefetchedLookup)
-		if meta != nil && meta.OwnerNodeID != "" && meta.OwnerNodeID != newOwner &&
-			rule.ExtractOwnerKey(rc.BeforeData) == rule.ExtractOwnerKey(rc.AfterData) {
+		if meta != nil && meta.OwnerNodeID != "" {
 			oldOwner = meta.OwnerNodeID
+		} else {
+			oldOwner = e.resolveRowOwnerForOp(ctx, rule, model.OpUpdate, rc.BeforeData, meta, true, prefetchedLookup)
 		}
 		return oldOwner, newOwner
 
@@ -682,6 +718,11 @@ func (e *NodeEngine) AssignRowOwner(ctx context.Context, tableName, pkVal, newOw
 	}
 	if rule.EffectiveOwnerMode() == rules.OwnerModeColumn {
 		return nil, fmt.Errorf("table %q uses COLUMN owner_mode (%s); edit the business column or switch rule to AUTO_ORIGIN/LOOKUP", tableName, rule.OwnerColumn)
+	}
+
+	// Drain pending local capture BEFORE locking & reading row/meta so we never invert HLC against an uncaptured write.
+	if _, err := e.DrainLocalChanges(ctx, 500, 100); err != nil {
+		return nil, fmt.Errorf("drain local changes before assign owner: %w", err)
 	}
 
 	unlock := e.lockApplyKeys([]string{tableName + "\x00" + pkVal})

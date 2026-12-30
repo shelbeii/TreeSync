@@ -3,11 +3,49 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// decodeBinaryWireValue decodes MySQL JSON_OBJECT binary encoding ("base64:type<N>:<b64>"),
+// SQLite trigger blob encoding ("hex:sqlite:<hex>"), and PostgreSQL bytea hex encoding ("\x<hex>")
+// back into raw bytes. Callers must only invoke this on binary-typed columns (or untyped fallback).
+func decodeBinaryWireValue(s string) ([]byte, bool) {
+	if strings.HasPrefix(s, "base64:type") {
+		rest := s[len("base64:type"):]
+		colon := strings.IndexByte(rest, ':')
+		if colon > 0 {
+			typeNum := rest[:colon]
+			allDigits := true
+			for i := 0; i < len(typeNum); i++ {
+				if typeNum[i] < '0' || typeNum[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				if b, err := base64.StdEncoding.DecodeString(rest[colon+1:]); err == nil {
+					return b, true
+				}
+			}
+		}
+	}
+	if strings.HasPrefix(s, "hex:sqlite:") {
+		if b, err := hex.DecodeString(s[len("hex:sqlite:"):]); err == nil {
+			return b, true
+		}
+	}
+	if len(s) >= 2 && strings.HasPrefix(s, `\x`) && len(s)%2 == 0 {
+		if b, err := hex.DecodeString(s[2:]); err == nil {
+			return b, true
+		}
+	}
+	return nil, false
+}
 
 // LeaseStoreAdapter provides database-atomic Compare-And-Swap leader election backed by the database
 // server's own UTC clock (when nowMs <= 0), eliminating host NTP clock-skew split-brain and RMW races
@@ -66,7 +104,7 @@ func CoerceMySQLValueForTypeInLoc(v any, rawDataType string, loc *time.Location)
 		}
 	case bool:
 		switch lt {
-		case LogicalString, LogicalText:
+		case LogicalString, LogicalText, LogicalJSON:
 			if x {
 				return "true"
 			}
@@ -108,6 +146,16 @@ func CoerceMySQLValueForTypeInLoc(v any, rawDataType string, loc *time.Location)
 			case "false", "f", "0":
 				return int64(0)
 			}
+		case LogicalBytes:
+			if b, ok := decodeBinaryWireValue(x); ok {
+				return b
+			}
+		default:
+			if strings.HasPrefix(dt, "bit") {
+				if b, ok := decodeBinaryWireValue(x); ok {
+					return b
+				}
+			}
 		}
 		return x
 	default:
@@ -148,17 +196,54 @@ func mysqlWriteParameter(ctx context.Context, tx *sql.Tx, v any, rawDataType str
 }
 
 func formatMySQLDateTime(t time.Time) string {
-	if t.Nanosecond() != 0 {
-		return strings.TrimRight(t.Format("2006-01-02 15:04:05.000000"), "0")
+	if t.Nanosecond()/1000 != 0 {
+		return strings.TrimRight(strings.TrimRight(t.Format("2006-01-02 15:04:05.000000"), "0"), ".")
 	}
 	return t.Format("2006-01-02 15:04:05")
+}
+
+// isHighPrecisionJSONDecimal reports whether s has more than 15 significant digits (where IEEE-754 float64
+// would silently round/truncate decimal precision or large uint64 integers).
+func isHighPrecisionJSONDecimal(s string) bool {
+	digits := 0
+	started := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if c >= '0' && c <= '9' {
+			if c != '0' {
+				started = true
+			}
+			if started {
+				digits++
+				if digits > 15 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // CoerceSQLiteValue safely converts cross-dialect Go values (JSON maps/slices, json.Number)
 // into SQLite-driver-compatible SQL parameters.
 func CoerceSQLiteValue(v any) any {
+	return CoerceSQLiteValueForType(v, "")
+}
+
+// CoerceSQLiteValueForType converts v according to the target SQLite column declared type so plain
+// TEXT/VARCHAR/JSON columns NEVER misinterpret string literals like "hex:sqlite:..." or "\x..." as BLOBs,
+// and high-precision DECIMAL/uint64 json.Numbers preserve exact string precision instead of rounding via float64.
+func CoerceSQLiteValueForType(v any, rawDataType string) any {
 	if v == nil {
 		return nil
+	}
+	dt := strings.ToLower(strings.TrimSpace(rawDataType))
+	var lt LogicalType
+	if dt != "" {
+		lt, _, _, _ = ClassifyRawSQLType(dt)
 	}
 	switch x := v.(type) {
 	case map[string]any, []any:
@@ -166,14 +251,35 @@ func CoerceSQLiteValue(v any) any {
 			return string(b)
 		}
 		return v
+	case string:
+		// Only decode binary wire prefixes when column is explicitly binary OR untyped (dt == "").
+		// Note: for untyped columns, skip PG `\x` decoding so untyped text like "\xdead" stays text.
+		if lt == LogicalBytes || strings.HasPrefix(dt, "bit") {
+			if b, ok := decodeBinaryWireValue(x); ok {
+				return b
+			}
+		} else if dt == "" && (strings.HasPrefix(x, "base64:type") || strings.HasPrefix(x, "hex:sqlite:")) {
+			if b, ok := decodeBinaryWireValue(x); ok {
+				return b
+			}
+		}
+		return x
 	case json.Number:
+		if lt == LogicalString || lt == LogicalText || lt == LogicalJSON || lt == LogicalDecimal {
+			return x.String()
+		}
 		if i, err := x.Int64(); err == nil {
 			return i
+		}
+		// Preserve large uint64 (> MaxInt64) and >15-digit decimals losslessly as TEXT rather than rounding via float64.
+		s := x.String()
+		if isHighPrecisionJSONDecimal(s) {
+			return s
 		}
 		if f, err := x.Float64(); err == nil {
 			return f
 		}
-		return x.String()
+		return s
 	default:
 		return v
 	}

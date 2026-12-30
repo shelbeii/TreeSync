@@ -119,7 +119,9 @@ func (e *NodeEngine) HealPendingCaptureTablesIfDue(ctx context.Context, minInter
 	}
 	e.lastPendingHealNano.Store(nowNano)
 
+	e.captureMu.Lock()
 	healed, err := healer.EnsurePendingTables(ctx, e.db)
+	e.captureMu.Unlock()
 	if len(healed) > 0 {
 		e.InvalidateSchemaCache()
 		log.Printf("[TreeSync CDC] node=%s auto-installed capture triggers for newly appeared table(s): %s",
@@ -163,6 +165,11 @@ func (e *NodeEngine) NeedsLocalSchemaWatch() bool {
 			return true
 		}
 	}
+	for _, wr := range e.wildcardRules {
+		if wr != nil && wr.Enabled {
+			return true
+		}
+	}
 	return false
 }
 
@@ -182,7 +189,8 @@ func (e *NodeEngine) MatchRuleTemplate(tableName string) (*rules.SyncRule, bool)
 	return nil, false
 }
 
-// GetFKDepsCached returns the local database foreign-key dependency graph (childTable -> []parentTables), cached for schemaCacheTTL.
+// GetFKDepsCached returns the local database foreign-key dependency graph (childTable -> []parentTables),
+// cached for schemaCacheTTL and protected by singleflight against 30s-expiry stampedes across apply shards.
 func (e *NodeEngine) GetFKDepsCached(ctx context.Context) map[string][]string {
 	e.fkCacheMu.RLock()
 	if e.fkDepsCache != nil && time.Since(e.fkDepsFetched) < schemaCacheTTL {
@@ -196,15 +204,23 @@ func (e *NodeEngine) GetFKDepsCached(ctx context.Context) map[string][]string {
 	if !ok {
 		return nil
 	}
-	deps, err := intro.GetForeignKeyDeps(ctx)
-	if err != nil {
+	v, err, _ := e.fkCacheSF.Do("fk_deps", func() (any, error) {
+		qCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		deps, dErr := intro.GetForeignKeyDeps(qCtx)
+		if dErr != nil {
+			return nil, dErr
+		}
+		e.fkCacheMu.Lock()
+		e.fkDepsCache = deps
+		e.fkDepsFetched = time.Now()
+		e.fkCacheMu.Unlock()
+		return deps, nil
+	})
+	if err != nil || v == nil {
 		return nil
 	}
-	e.fkCacheMu.Lock()
-	e.fkDepsCache = deps
-	e.fkDepsFetched = time.Now()
-	e.fkCacheMu.Unlock()
-	return deps
+	return v.(map[string][]string)
 }
 
 // expandRulesForLocalDB resolves explicit + wildcard rules against local business tables,
@@ -271,40 +287,87 @@ func (e *NodeEngine) resolveLocalRuleMap(ctx context.Context, declaredRules []*r
 		}
 		sort.Strings(catalog)
 	}
+	// Sort wildcards by descending specificity ("biz_*" before "*") so broad wildcards never shadow specific ones!
+	sort.SliceStable(wildcards, func(i, j int) bool {
+		si, sj := rules.WildcardSpecificity(wildcards[i].TableName), rules.WildcardSpecificity(wildcards[j].TableName)
+		if si != sj {
+			return si > sj
+		}
+		return wildcards[i].TableName < wildcards[j].TableName
+	})
 	for _, table := range catalog {
 		if _, exists := concrete[table]; exists {
 			continue
 		}
+		var expanded *rules.SyncRule
 		for _, wildcard := range wildcards {
 			if !wildcard.MatchesTable(table) {
 				continue
 			}
-			primaryKey := strings.TrimSpace(wildcard.PrimaryKey)
-			if primaryKey == "" && hasIntro {
-				pks, err := intro.GetTablePrimaryKeys(ctx, table)
-				if err == nil {
-					primaryKey = strings.Join(pks, ",")
+			if expanded == nil {
+				primaryKey := strings.TrimSpace(wildcard.PrimaryKey)
+				if primaryKey == "" && hasIntro {
+					pks, err := intro.GetTablePrimaryKeys(ctx, table)
+					if err == nil {
+						primaryKey = strings.Join(pks, ",")
+					}
 				}
-			}
-			if primaryKey == "" {
-				skippedNoPK = append(skippedNoPK, table)
+				if primaryKey == "" {
+					skippedNoPK = append(skippedNoPK, table)
+					break
+				}
+				expanded = wildcard.DeepCopy()
+				expanded.ID = fmt.Sprintf("%s:%s", wildcard.ID, table)
+				expanded.DeclaredRuleID = wildcard.ID
+				expanded.TableName = table
+				expanded.PrimaryKey = primaryKey
+				expanded.ExcludeTables = nil
+				expanded.Normalize()
+			} else if strings.HasPrefix(wildcard.ID, "union:") {
+				// In Graph mode, merge broadest capture capabilities across overlapping union wildcards!
+				if wildcard.ConflictStrategy == rules.ConflictFieldMerge {
+					expanded.ConflictStrategy = rules.ConflictFieldMerge
+				}
+				if wildcard.SyncDDL {
+					expanded.SyncDDL = true
+				}
+				if wildcard.AutoDiscover {
+					expanded.AutoDiscover = true
+				}
+				if wildcard.Direction == rules.DirectionBidirectional {
+					expanded.Direction = rules.DirectionBidirectional
+				}
+			} else {
 				break
 			}
-			expanded := wildcard.DeepCopy()
-			expanded.ID = fmt.Sprintf("%s:%s", wildcard.ID, table)
-			expanded.DeclaredRuleID = wildcard.ID
-			expanded.TableName = table
-			expanded.PrimaryKey = primaryKey
-			expanded.ExcludeTables = nil
-			expanded.Normalize()
+		}
+		if expanded != nil {
 			concrete[table] = expanded
-			break
 		}
 	}
 	return concrete, wildcards, skippedNoPK
 }
 
-// seedKnownSchemasLocked snapshots currently existing synced tables so initial tables do not emit spurious DDL storms.
+// mergeUnionWildcardCapabilities widens an expanded concrete rule with all matching Graph-mode
+// `union:` wildcards so overlapping wildcards (e.g. `union:biz_*` + `union:*`) never drop FIELD_MERGE,
+// SyncDDL, AutoDiscover, or Bidirectional capabilities at runtime discovery or post-DDL expansion.
+func mergeUnionWildcardCapabilities(expanded, wildcard *rules.SyncRule) {
+	if expanded == nil || wildcard == nil || !strings.HasPrefix(wildcard.ID, "union:") {
+		return
+	}
+	if wildcard.ConflictStrategy == rules.ConflictFieldMerge {
+		expanded.ConflictStrategy = rules.ConflictFieldMerge
+	}
+	if wildcard.SyncDDL {
+		expanded.SyncDDL = true
+	}
+	if wildcard.AutoDiscover {
+		expanded.AutoDiscover = true
+	}
+	if wildcard.Direction == rules.DirectionBidirectional {
+		expanded.Direction = rules.DirectionBidirectional
+	}
+}
 func (e *NodeEngine) seedKnownSchemas(ctx context.Context, concreteRules []*rules.SyncRule) {
 	intro, ok := e.db.(storage.SchemaIntrospectAdapter)
 	if !ok {
@@ -355,7 +418,7 @@ type BootstrapScope struct {
 // a single ruleID (exact or wildcard rule), verified against expectedConfigVersion, and/or narrowed to explicitTables.
 func (e *NodeEngine) ResolveBootstrapScope(ctx context.Context, ruleID string, expectedConfigVersion int64, explicitTables []string) (*BootstrapScope, error) {
 	cfg := e.Config()
-	if cfg == nil || cfg.Topology == nil {
+	if cfg == nil || (cfg.Topology == nil && !cfg.IsGraphMode()) {
 		return nil, fmt.Errorf("missing cluster config")
 	}
 	if expectedConfigVersion > 0 && cfg.Version != expectedConfigVersion {
@@ -385,33 +448,86 @@ func (e *NodeEngine) ResolveBootstrapScope(ctx context.Context, ruleID string, e
 	allowedSet := make(map[string]bool, len(activeRules))
 
 	if scope.RuleID != "" {
-		var rawRule *rules.SyncRule
-		for _, r := range cfg.Rules {
-			if r != nil && r.ID == scope.RuleID {
-				rawRule = r
-				break
+		if cfg.IsGraphMode() {
+			var matchedEdgeRule *rules.EdgeTableRule
+			for _, tpl := range cfg.RuleTemplates {
+				if tpl == nil {
+					continue
+				}
+				for _, er := range tpl.TableRules {
+					if er != nil && er.ID == scope.RuleID {
+						matchedEdgeRule = er
+						break
+					}
+				}
+				if matchedEdgeRule != nil {
+					break
+				}
 			}
-		}
-		if rawRule == nil {
-			return nil, fmt.Errorf("rule %q not found in active config v%d", scope.RuleID, cfg.Version)
-		}
-		if !rawRule.Enabled {
-			return nil, fmt.Errorf("rule %q (%s) is disabled", scope.RuleID, rawRule.TableName)
-		}
-		scope.RuleName = rawRule.Name
-		scope.TablePattern = rawRule.TableName
+			if matchedEdgeRule == nil {
+				bKeys := make([]string, 0, len(cfg.EdgeBindings))
+				for eid := range cfg.EdgeBindings {
+					bKeys = append(bKeys, eid)
+				}
+				sort.Strings(bKeys)
+				for _, eid := range bKeys {
+					b := cfg.EdgeBindings[eid]
+					if b == nil {
+						continue
+					}
+					for _, er := range b.TableRules {
+						if er != nil && er.ID == scope.RuleID {
+							matchedEdgeRule = er
+							break
+						}
+					}
+					if matchedEdgeRule != nil {
+						break
+					}
+				}
+			}
+			if matchedEdgeRule == nil {
+				return nil, fmt.Errorf("rule %q not found in active graph config v%d", scope.RuleID, cfg.Version)
+			}
+			if !matchedEdgeRule.Enabled {
+				return nil, fmt.Errorf("rule %q (%s) is disabled", scope.RuleID, matchedEdgeRule.SourceTable)
+			}
+			scope.RuleName = matchedEdgeRule.Name
+			scope.TablePattern = matchedEdgeRule.SourceTable
+			for tbl := range schemaByName {
+				if matchedEdgeRule.MatchesSourceTable(tbl) {
+					allowedSet[tbl] = true
+				}
+			}
+		} else {
+			var rawRule *rules.SyncRule
+			for _, r := range cfg.Rules {
+				if r != nil && r.ID == scope.RuleID {
+					rawRule = r
+					break
+				}
+			}
+			if rawRule == nil {
+				return nil, fmt.Errorf("rule %q not found in active config v%d", scope.RuleID, cfg.Version)
+			}
+			if !rawRule.Enabled {
+				return nil, fmt.Errorf("rule %q (%s) is disabled", scope.RuleID, rawRule.TableName)
+			}
+			scope.RuleName = rawRule.Name
+			scope.TablePattern = rawRule.TableName
 
-		for _, r := range activeRules {
-			if r == nil || !r.Enabled {
-				continue
-			}
-			originID := r.ID
-			if r.DeclaredRuleID != "" {
-				originID = r.DeclaredRuleID
-			}
-			if originID == scope.RuleID {
-				if _, ok := schemaByName[r.TableName]; ok {
-					allowedSet[r.TableName] = true
+			for _, r := range activeRules {
+				if r == nil || !r.Enabled {
+					continue
+				}
+				originID := r.ID
+				if r.DeclaredRuleID != "" {
+					originID = r.DeclaredRuleID
+				}
+				if originID == scope.RuleID {
+					if _, ok := schemaByName[r.TableName]; ok {
+						allowedSet[r.TableName] = true
+					}
 				}
 			}
 		}
@@ -485,6 +601,40 @@ func (e *NodeEngine) ListLocalSchemas(ctx context.Context) ([]*storage.TableSche
 	return schemas, deps, nil
 }
 
+// ListAllBusinessSchemas introspects EVERY business table present in the local database (excluding _sync_* sidecar tables),
+// used by GraphSync Studio's remote table catalog so operators can bind rules to any existing or newly added remote node.
+func (e *NodeEngine) ListAllBusinessSchemas(ctx context.Context) ([]*storage.TableSchema, map[string][]string, error) {
+	tables, err := e.db.ListTables(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	sort.Strings(tables)
+	intro, hasIntro := e.db.(storage.SchemaIntrospectAdapter)
+	var deps map[string][]string
+	if hasIntro {
+		deps, _ = intro.GetForeignKeyDeps(ctx)
+	}
+	schemas := make([]*storage.TableSchema, 0, len(tables))
+	for _, tbl := range tables {
+		if hasIntro {
+			if sch, sErr := intro.GetTableSchema(ctx, tbl); sErr == nil && sch != nil {
+				schemas = append(schemas, sch)
+				continue
+			}
+		}
+		cols, _ := e.db.GetTableColumns(ctx, tbl)
+		colDefs := make([]storage.ColumnSchema, 0, len(cols))
+		for _, c := range cols {
+			colDefs = append(colDefs, storage.ColumnSchema{Name: c})
+		}
+		schemas = append(schemas, &storage.TableSchema{
+			TableName: tbl,
+			Columns:   colDefs,
+		})
+	}
+	return schemas, deps, nil
+}
+
 // DiscoverAndSyncLocalSchema scans the local DB for newly created tables matching wildcard/AutoDiscover rules,
 // safe additive/widening column changes, destructive local DDL (DROP/MODIFY/RENAME COLUMN), and dropped/recreated
 // tables whose CDC triggers disappeared. It rebuilds/heals local triggers immediately and, when SyncDDL=true,
@@ -501,7 +651,7 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 		return rep, nil
 	}
 	cfg := e.Config()
-	if cfg == nil || cfg.Topology == nil {
+	if cfg == nil || (cfg.Topology == nil && !cfg.IsGraphMode()) {
 		return rep, nil
 	}
 
@@ -527,6 +677,7 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 	orderedTables, _ := storage.SortTablesByFKDeps(tables, deps)
 
 	e.cfgMu.RLock()
+	origCfg := e.cfg
 	wildcards := make([]*rules.SyncRule, len(e.wildcardRules))
 	copy(wildcards, e.wildcardRules)
 	existingRules := make(map[string]*rules.SyncRule, len(e.ruleByTable))
@@ -574,9 +725,11 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 	}
 	if len(staleWildcardTables) > 0 {
 		e.cfgMu.Lock()
-		for _, tbl := range staleWildcardTables {
-			if cur, exists := e.ruleByTable[tbl]; exists && cur != nil && cur.DeclaredRuleID != "" {
-				delete(e.ruleByTable, tbl)
+		if e.cfg == origCfg {
+			for _, tbl := range staleWildcardTables {
+				if cur, exists := e.ruleByTable[tbl]; exists && cur != nil && cur.DeclaredRuleID != "" {
+					delete(e.ruleByTable, tbl)
+				}
 			}
 		}
 		e.cfgMu.Unlock()
@@ -585,11 +738,13 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 		e.InvalidateSchemaCache()
 	}
 
-	// 1. Detect newly created tables matching wildcard rules (guarded by AutoDiscover/SyncDDL)
+	// 1. Detect newly created tables matching wildcard rules (guarded by AutoDiscover/SyncDDL),
+	// merging all matching Graph `union:` wildcards so broadest capabilities (FIELD_MERGE / SyncDDL) are preserved!
 	for _, tbl := range orderedTables {
 		if _, known := existingRules[tbl]; known {
 			continue
 		}
+		var expanded *rules.SyncRule
 		for _, wr := range wildcards {
 			if !wr.AutoDiscover && !wr.SyncDDL {
 				continue
@@ -597,34 +752,49 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 			if !wr.MatchesTable(tbl) {
 				continue
 			}
-			pks, pkErr := intro.GetTablePrimaryKeys(ctx, tbl)
-			if pkErr != nil || len(pks) == 0 {
-				skippedNoPK = append(skippedNoPK, tbl)
+			if expanded == nil {
+				pks, pkErr := intro.GetTablePrimaryKeys(ctx, tbl)
+				if pkErr != nil || len(pks) == 0 {
+					skippedNoPK = append(skippedNoPK, tbl)
+					break
+				}
+				expanded = wr.DeepCopy()
+				expanded.ID = fmt.Sprintf("%s:%s", wr.ID, tbl)
+				expanded.DeclaredRuleID = wr.ID
+				expanded.TableName = tbl
+				expanded.PrimaryKey = strings.Join(pks, ",")
+				expanded.ExcludeTables = nil
+				expanded.Normalize()
+			} else if strings.HasPrefix(wr.ID, "union:") {
+				mergeUnionWildcardCapabilities(expanded, wr)
+			} else {
 				break
 			}
-			expanded := wr.DeepCopy()
-			expanded.ID = fmt.Sprintf("%s:%s", wr.ID, tbl)
-			expanded.DeclaredRuleID = wr.ID
-			expanded.TableName = tbl
-			expanded.PrimaryKey = strings.Join(pks, ",")
-			expanded.ExcludeTables = nil
-			expanded.Normalize()
-
+		}
+		if expanded != nil {
 			existingRules[tbl] = expanded
 			newlyDiscoveredRules = append(newlyDiscoveredRules, expanded)
 			rep.DiscoveredTables = append(rep.DiscoveredTables, tbl)
 			markNeedsTrigger(tbl)
-			break
 		}
 	}
 
-	// Register newly discovered rules before emitting DDL or configuring capture
-	if len(newlyDiscoveredRules) > 0 {
-		e.cfgMu.Lock()
+	// Register newly discovered rules before emitting DDL or configuring capture (guarded against concurrent HotReloadConfig!)
+	cfgChanged := false
+	e.cfgMu.Lock()
+	if e.cfg != origCfg {
+		cfgChanged = true
+		newlyDiscoveredRules = nil
+	} else if len(newlyDiscoveredRules) > 0 {
 		for _, r := range newlyDiscoveredRules {
 			e.ruleByTable[r.TableName] = r
 		}
-		e.cfgMu.Unlock()
+	}
+	e.cfgMu.Unlock()
+	if cfgChanged {
+		return rep, nil
+	}
+	if len(newlyDiscoveredRules) > 0 {
 		e.InvalidateSchemaCache()
 	}
 
@@ -774,15 +944,22 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 		}
 	}
 
-	// 3. Reconfigure capture plugin (rebuilds triggers for new tables, late-created explicit rule tables,
-	// tables with ADD/DROP/MODIFY/RENAME columns, and tables whose triggers disappeared after DROP+CREATE).
+	// 3. Reconfigure capture plugin serialized under captureMu (prevents racing HotReloadConfig and wiping v2 triggers!).
 	if len(tablesNeedingTrigger) > 0 || droppedTablesDetected {
-		allConcrete := e.ActiveRules(ctx)
-		if err := e.capture.Configure(ctx, e.db, allConcrete); err != nil {
-			return rep, fmt.Errorf("reconfigure capture after schema discovery on %s: %w", e.nodeID, err)
+		e.captureMu.Lock()
+		if e.Config() == origCfg {
+			allConcrete := e.ActiveRules(ctx)
+			if err := e.capture.Configure(ctx, e.db, allConcrete); err != nil {
+				e.captureMu.Unlock()
+				return rep, fmt.Errorf("reconfigure capture after schema discovery on %s: %w", e.nodeID, err)
+			}
 		}
+		e.captureMu.Unlock()
 	} else if healer, ok := e.capture.(cdc.PendingTriggerHealer); ok && healer.HasPendingTables() {
-		if healed, err := healer.EnsurePendingTables(ctx, e.db); err != nil {
+		e.captureMu.Lock()
+		healed, err := healer.EnsurePendingTables(ctx, e.db)
+		e.captureMu.Unlock()
+		if err != nil {
 			return rep, fmt.Errorf("heal pending triggers on %s: %w", e.nodeID, err)
 		} else if len(healed) > 0 {
 			e.InvalidateSchemaCache()
@@ -793,9 +970,7 @@ func (e *NodeEngine) DiscoverAndSyncLocalSchema(ctx context.Context) (model.Sche
 	}
 
 	e.schemaMu.Lock()
-	if len(skippedNoPK) > 0 {
-		e.skippedNoPK = skippedNoPK
-	}
+	e.skippedNoPK = skippedNoPK
 	e.autoIncWarnTables = autoIncWarns
 	e.schemaMu.Unlock()
 
@@ -1141,12 +1316,19 @@ func (e *NodeEngine) ensureLocalRuleAndTriggersAfterDDL(ctx context.Context, tab
 
 	// Inspect wildcard rules without holding cfgMu across DB introspection I/O.
 	e.cfgMu.RLock()
+	origCfg := e.cfg
 	concreteRule, exists := e.ruleByTable[tableName]
 	var matchedWildcard *rules.SyncRule
 	if !exists {
 		for _, wr := range e.wildcardRules {
-			if wr.MatchesTable(tableName) {
+			if !wr.MatchesTable(tableName) {
+				continue
+			}
+			if matchedWildcard == nil {
 				matchedWildcard = wr.DeepCopy()
+			} else if strings.HasPrefix(wr.ID, "union:") {
+				mergeUnionWildcardCapabilities(matchedWildcard, wr)
+			} else {
 				break
 			}
 		}
@@ -1172,13 +1354,15 @@ func (e *NodeEngine) ensureLocalRuleAndTriggersAfterDDL(ctx context.Context, tab
 			expanded.ExcludeTables = nil
 			expanded.Normalize()
 			e.cfgMu.Lock()
-			if existingRule, nowExists := e.ruleByTable[tableName]; nowExists {
-				concreteRule = existingRule
-				exists = true
-			} else {
-				e.ruleByTable[tableName] = expanded
-				concreteRule = expanded
-				exists = true
+			if e.cfg == origCfg {
+				if existingRule, nowExists := e.ruleByTable[tableName]; nowExists {
+					concreteRule = existingRule
+					exists = true
+				} else {
+					e.ruleByTable[tableName] = expanded
+					concreteRule = expanded
+					exists = true
+				}
 			}
 			e.cfgMu.Unlock()
 		}
@@ -1197,8 +1381,14 @@ func (e *NodeEngine) ensureLocalRuleAndTriggersAfterDDL(ctx context.Context, tab
 	}
 
 	if exists && concreteRule != nil && concreteRule.Enabled {
-		if err := e.capture.Configure(ctx, e.db, e.ActiveRules(ctx)); err != nil {
-			return fmt.Errorf("refresh capture triggers after DDL for %s: %w", tableName, err)
+		e.captureMu.Lock()
+		var cfgErr error
+		if e.Config() == origCfg {
+			cfgErr = e.capture.Configure(ctx, e.db, e.ActiveRules(ctx))
+		}
+		e.captureMu.Unlock()
+		if cfgErr != nil {
+			return fmt.Errorf("refresh capture triggers after DDL for %s: %w", tableName, cfgErr)
 		}
 	}
 	return nil
@@ -1241,13 +1431,24 @@ func (e *NodeEngine) applyDDLEventInternal(ctx context.Context, cfg *model.Clust
 		return nil
 	}
 
-	rule, ok := e.MatchRuleTemplate(evt.TableName)
+	var rule *rules.SyncRule
+	var ok bool
+	if cfg != nil && cfg.IsGraphMode() {
+		rule, ok = e.resolveApplyRule(ctx, cfg, evt)
+	} else {
+		rule, ok = e.MatchRuleTemplate(evt.TableName)
+	}
 	if !ok || !rule.Enabled || !rule.SyncDDL {
 		if err := e.db.MarkEventApplied(ctx, evt, "DDL_SKIPPED"); err != nil {
 			return err
 		}
 		resp.SkippedIdemp++
 		return nil
+	}
+
+	lowerEvtTbl := strings.ToLower(strings.TrimSpace(evt.TableName))
+	if lowerEvtTbl == "" || strings.HasPrefix(lowerEvtTbl, "_sync_") || strings.HasPrefix(lowerEvtTbl, "sqlite_") {
+		return fmt.Errorf("refused DDL targeting reserved system table %q", evt.TableName)
 	}
 
 	action, _ := evt.AfterData["ddl_action"].(string)
@@ -1260,8 +1461,15 @@ func (e *NodeEngine) applyDDLEventInternal(ctx context.Context, cfg *model.Clust
 			ddlErr = fmt.Errorf("marshal schema payload for %s: %w", evt.TableName, mErr)
 		} else if uErr := json.Unmarshal(b, remoteSchema); uErr != nil {
 			ddlErr = fmt.Errorf("unmarshal schema payload for %s: %w", evt.TableName, uErr)
-		} else if remoteSchema.SourceDriver == "" && sourceDriver != "" {
-			remoteSchema.SourceDriver = sourceDriver
+		} else {
+			if remoteSchema.SourceDriver == "" && sourceDriver != "" {
+				remoteSchema.SourceDriver = sourceDriver
+			}
+			if remoteSchema.TableName != "" && remoteSchema.TableName != evt.TableName {
+				ddlErr = fmt.Errorf("DDL schema table %q does not match authorized event table %q", remoteSchema.TableName, evt.TableName)
+			} else if strings.HasPrefix(strings.ToLower(remoteSchema.TableName), "_sync_") || strings.HasPrefix(strings.ToLower(remoteSchema.TableName), "sqlite_") {
+				ddlErr = fmt.Errorf("refused DDL schema targeting reserved system table %q", remoteSchema.TableName)
+			}
 		}
 	}
 
@@ -1350,7 +1558,7 @@ func (e *NodeEngine) applyDDLEventInternal(ctx context.Context, cfg *model.Clust
 		dlqPayload := evt
 		dlqPayload.ReceivedFrom = fromNodeID
 		dlqRec := model.DLQRecord{
-			DLQID:      uuid.NewString(),
+			DLQID:      e.dlqRecordID(evt.EventID),
 			EventID:    evt.EventID,
 			TableName:  evt.TableName,
 			PKValue:    evt.PKValue,
@@ -1370,12 +1578,26 @@ func (e *NodeEngine) applyDDLEventInternal(ctx context.Context, cfg *model.Clust
 		return nil
 	}
 
-	// Atomically record DDL_APPLIED AND relay onward across the tree in ONE transaction under outboxWriteTracker!
+	// Atomically record DDL_APPLIED AND relay onward across the tree/graph in ONE transaction under outboxWriteTracker!
 	var relayed *model.SyncEvent
-	if e.needsRelayEvent(cfg.Topology, fromNodeID, nil, evt) {
+	inEdgeID := incomingEdgeFromContext(ctx)
+	if inEdgeID == "" {
+		inEdgeID = evt.EdgeID
+	}
+	shouldRelayDDL := false
+	if cfg != nil && cfg.IsGraphMode() {
+		shouldRelayDDL = e.needsRelayForGraph(cfg, inEdgeID, fromNodeID, evt)
+	} else if cfg != nil && cfg.Topology != nil {
+		shouldRelayDDL = e.needsRelayEvent(cfg.Topology, fromNodeID, nil, evt)
+	}
+	if shouldRelayDDL {
 		rCopy := evt
 		rCopy.SeqID = 0
 		rCopy.ReceivedFrom = fromNodeID
+		if cfg != nil && cfg.IsGraphMode() {
+			rCopy.SourceEdgeID = inEdgeID
+			rCopy.EdgeID = ""
+		}
 		rCopy.Hops = append(append([]string(nil), evt.Hops...), e.nodeID)
 		relayed = &rCopy
 	}

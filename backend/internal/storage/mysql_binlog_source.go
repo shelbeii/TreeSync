@@ -135,12 +135,20 @@ func (a *MySQLAdapter) InstallHandoffCheckpoint(ctx context.Context, conn *sql.C
 		return fmt.Errorf("HA transfer disagrees with the replacement checkpoint")
 	}
 	return a.withHandoffWrite(ctx, conn, source, func(tx *sql.Tx) error {
+		schema := a.mysqlLeaseSchema()
+		schemaCond := "TABLE_SCHEMA=?"
+		args := []any{version, string(payload), previousVersion, previousHash}
+		if schema != "" {
+			args = append(args, schema)
+		} else {
+			schemaCond = "TABLE_SCHEMA=DATABASE()"
+		}
 		result, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET version=?, payload_json=?
 			WHERE config_key='binlog_checkpoint' AND version=? AND SHA2(payload_json, 256)=?
 			  AND @@GLOBAL.read_only=1 AND @@GLOBAL.super_read_only=0 AND @@GLOBAL.innodb_flush_log_at_trx_commit=1
 			  AND EXISTS (SELECT 1 FROM information_schema.TABLES
-			              WHERE TABLE_SCHEMA=? AND TABLE_NAME='_sync_config_store' AND ENGINE='InnoDB')`, a.sysTable("_sync_config_store")),
-			version, string(payload), previousVersion, previousHash, a.metaDB)
+			              WHERE %s AND TABLE_NAME='_sync_config_store' AND ENGINE='InnoDB')`, a.sysTable("_sync_config_store"), schemaCond),
+			args...)
 		if err := requireOneHandoffRow(result, err, "replacement checkpoint, transactional storage or its write window changed"); err != nil {
 			return fmt.Errorf("write replacement checkpoint: %w", err)
 		}

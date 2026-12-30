@@ -160,6 +160,10 @@ func (a *NodeAgent) PushWholeDatabaseToTarget(ctx context.Context, targetNode *t
 // PushWholeDatabaseToTargetWithOptions performs whole-DB or rule-scoped top-down bootstrap with
 // config-version verification, pre-write precision/length narrowing enforcement, and partial-failure reporting.
 func (a *NodeAgent) PushWholeDatabaseToTargetWithOptions(ctx context.Context, targetNode *topology.Node, opts WholeDBBootstrapOptions) (*model.WholeDBBootstrapReport, error) {
+	ctx, leader := a.LeaderWriteContext(ctx)
+	if !leader {
+		return nil, storage.ErrLeaseFenced
+	}
 	release, err := a.acquireWholeDBLock("push:" + targetNode.ID)
 	if err != nil {
 		return nil, err
@@ -258,6 +262,10 @@ func (a *NodeAgent) PushWholeDatabaseToTargetWithOptions(ctx context.Context, ta
 // BootstrapWholeDatabase pulls schemas and data for the entire synced database from sourceNode into this node
 // in FK topological order (parents before children).
 func (a *NodeAgent) BootstrapWholeDatabase(ctx context.Context, sourceNode *topology.Node, syncDDL bool) (*model.WholeDBBootstrapReport, error) {
+	ctx, leader := a.LeaderWriteContext(ctx)
+	if !leader {
+		return nil, storage.ErrLeaseFenced
+	}
 	release, err := a.acquireWholeDBLock("pull:" + sourceNode.ID)
 	if err != nil {
 		return nil, err
@@ -490,6 +498,12 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 			if err := a.saveWholeRepairRecord(ctx, key, group, cfg.Version, raw); err != nil {
 				return out, err
 			}
+			_ = a.retainRepairReceipt(ctx, key)
+		}
+		if out.VerifyStatus == "NOOP" || out.VerifyStatus == "CONSISTENT" || out.VerifyStatus == "DRIFT_REMAINING" || out.VerifyStatus == "VERIFY_FAILED" {
+			retainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = a.retainRepairReceipt(retainCtx, group)
+			cancel()
 		}
 		return out, nil
 	}
@@ -532,8 +546,7 @@ func (a *NodeAgent) RepairWholeDatabaseBetweenWithID(
 				out.Consistent = false
 				out.VerifyStatus = "VERIFY_FAILED"
 				out.VerifyError = ctx.Err().Error()
-				out.DurationMS = time.Since(start).Milliseconds()
-				return out, nil
+				return finish()
 			}
 			afterRep, err := a.verifyWholeRepairTable(ctx, tbl, sourceNode, targetNode)
 			if err != nil {
@@ -683,12 +696,21 @@ func (a *NodeAgent) handleGetSchema(w http.ResponseWriter, r *http.Request) {
 	if !a.verifyInbound(w, r, nil) {
 		return
 	}
-	schemas, deps, err := a.Engine.ListLocalSchemas(r.Context())
+	var (
+		schemas []*storage.TableSchema
+		deps    map[string][]string
+		err     error
+	)
+	if r.URL.Query().Get("all") == "1" {
+		schemas, deps, err = a.Engine.ListAllBusinessSchemas(r.Context())
+	} else {
+		schemas, deps, err = a.Engine.ListLocalSchemas(r.Context())
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, http.StatusOK, transport.SchemaSnapshotResponse{
+	writeJSONForReq(w, r, http.StatusOK, transport.SchemaSnapshotResponse{
 		NodeID:      a.Engine.NodeID(),
 		Schemas:     schemas,
 		FKDeps:      deps,

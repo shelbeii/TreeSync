@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -174,6 +175,12 @@ func EscapeLikePattern(s string) string {
 	return "%" + r.Replace(s) + "%"
 }
 
+// EscapeLikePatternBang escapes LIKE wildcards using '!' (safe on MySQL even under NO_BACKSLASH_ESCAPES).
+func EscapeLikePatternBang(s string) string {
+	r := strings.NewReplacer(`!`, `!!`, `%`, `!%`, `_`, `!_`)
+	return "%" + r.Replace(s) + "%"
+}
+
 // BuildSearchWhereClause constructs a parameterized cross-column case-insensitive LIKE/ILIKE filter.
 func BuildSearchWhereClause(dialect string, cols []string, startIdx int, search string) (string, []any) {
 	validCols := make([]string, 0, len(cols))
@@ -188,12 +195,12 @@ func BuildSearchWhereClause(dialect string, cols []string, startIdx int, search 
 
 	conds := make([]string, 0, len(validCols))
 	args := make([]any, 0, len(validCols))
-	pattern := EscapeLikePattern(strings.ToLower(strings.TrimSpace(search)))
 
 	switch dialect {
 	case "mysql":
+		pattern := EscapeLikePatternBang(strings.ToLower(strings.TrimSpace(search)))
 		for _, c := range validCols {
-			conds = append(conds, fmt.Sprintf("LOWER(CAST(`%s` AS CHAR)) LIKE ? ESCAPE '\\\\'", c))
+			conds = append(conds, fmt.Sprintf("LOWER(CAST(`%s` AS CHAR)) LIKE ? ESCAPE '!'", c))
 			args = append(args, pattern)
 		}
 	case "postgres":
@@ -203,6 +210,7 @@ func BuildSearchWhereClause(dialect string, cols []string, startIdx int, search 
 			args = append(args, pgPattern)
 		}
 	default: // sqlite
+		pattern := EscapeLikePattern(strings.ToLower(strings.TrimSpace(search)))
 		for _, c := range validCols {
 			conds = append(conds, fmt.Sprintf(`LOWER(CAST("%s" AS TEXT)) LIKE ? ESCAPE '\'`, c))
 			args = append(args, pattern)
@@ -224,11 +232,20 @@ func CoercePKValues(pkCols []string, rawVals []string, colTypes map[string]Logic
 		}
 		switch lt {
 		case LogicalInt, LogicalBigInt:
-			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			if err != nil {
-				return nil, false
+			trimmed := strings.TrimSpace(v)
+			n, err := strconv.ParseInt(trimmed, 10, 64)
+			if err == nil {
+				args[i] = n
+				break
 			}
-			args[i] = n
+			// Support BIGINT UNSIGNED primary keys (> MaxInt64) cleanly.
+			if lt == LogicalBigInt && errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(trimmed, "-") {
+				if u, uErr := strconv.ParseUint(trimmed, 10, 64); uErr == nil {
+					args[i] = u
+					break
+				}
+			}
+			return nil, false
 		case LogicalFloat:
 			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 			if err != nil {
@@ -248,6 +265,12 @@ func CoercePKValues(pkCols []string, rawVals []string, colTypes map[string]Logic
 				}
 			}
 			args[i] = b
+		case LogicalBytes:
+			if decoded, ok := decodeBinaryWireValue(v); ok {
+				args[i] = decoded
+			} else {
+				args[i] = []byte(v)
+			}
 		default:
 			args[i] = v
 		}
@@ -277,7 +300,8 @@ func FormatRowPK(row map[string]any, pkCols []string) string {
 	}
 	parts := make([]string, len(pkCols))
 	for i, c := range pkCols {
-		parts[i] = formatPKSegment(row[c])
+		v, _ := LookupRowField(row, c)
+		parts[i] = formatPKSegment(v)
 	}
 	return EncodePKValues(parts)
 }
@@ -300,7 +324,7 @@ func formatPKSegment(v any) string {
 	case uint64:
 		return strconv.FormatUint(x, 10)
 	case float64:
-		if math.Trunc(x) == x && !math.IsInf(x, 0) && !math.IsNaN(x) {
+		if math.Trunc(x) == x && !math.IsInf(x, 0) && !math.IsNaN(x) && x >= -9007199254740992 && x <= 9007199254740992 {
 			return strconv.FormatInt(int64(x), 10)
 		}
 		return strconv.FormatFloat(x, 'f', -1, 64)

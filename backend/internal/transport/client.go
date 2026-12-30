@@ -80,8 +80,11 @@ type PeerClient struct {
 	retryBaseDelay      atomic.Int64
 	tlsConfig           *tls.Config
 	directClient        atomic.Pointer[http.Client]
+	graphProvider       atomic.Pointer[func() *topology.GraphTopology]
 
 	bastionMu      sync.Mutex
+	closed         bool
+	tlsEpoch       uint64
 	bastionClients map[string]*http.Client
 	bastionDialers map[string]*BastionDialer
 	customClients  map[string]*http.Client
@@ -117,7 +120,7 @@ func NewPeerClient(localNodeID, secret string, enforceFirewall bool) *PeerClient
 			MaxIdleConnsPerHost:   32,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   8 * time.Second,
-			ResponseHeaderTimeout: 15 * time.Second,
+			ResponseHeaderTimeout: 0, // Bounded by http.Client.Timeout for normal calls and caller ctx for long-running ops
 			ForceAttemptHTTP2:     true,
 		},
 	})
@@ -128,6 +131,7 @@ func NewPeerClient(localNodeID, secret string, enforceFirewall bool) *PeerClient
 func (c *PeerClient) SetTLSConfig(cfg *tls.Config) {
 	c.bastionMu.Lock()
 	defer c.bastionMu.Unlock()
+	c.tlsEpoch++
 	if cfg != nil {
 		c.tlsConfig = cfg.Clone()
 	} else {
@@ -164,8 +168,100 @@ func (c *PeerClient) SetTLSConfig(cfg *tls.Config) {
 	c.customClients = make(map[string]*http.Client)
 }
 
+func bastionCacheKey(prefix string, bastionCfg topology.BastionConfig) string {
+	credHash := sha256.Sum256([]byte(bastionCfg.Password + "|" + bastionCfg.PrivateKeyPEM + "|" + bastionCfg.PrivateKeyPath + "|" + bastionCfg.KnownHostsPath + "|" + bastionCfg.HostKeyFingerprint))
+	return fmt.Sprintf("%s%s:%d:%s:%s", prefix, bastionCfg.Host, bastionCfg.Port, bastionCfg.Username, hex.EncodeToString(credHash[:8]))
+}
+
+// PruneCachedClients closes and clears all cached SSH bastion and custom HTTP clients.
+func (c *PeerClient) PruneCachedClients() {
+	c.PruneForConfig(nil)
+}
+
+// PruneForConfig closes and removes ONLY cached SSH bastion dialers and custom HTTP clients
+// that are no longer referenced by any active edge/node in cfg, keeping active tunnels warm
+// and preventing mid-flight net.ErrClosed errors during periodic reconciliation or unrelated reloads.
+func (c *PeerClient) PruneForConfig(cfg *model.ClusterConfig) {
+	c.bastionMu.Lock()
+	if len(c.bastionDialers) == 0 && len(c.bastionClients) == 0 && len(c.customClients) == 0 {
+		c.bastionMu.Unlock()
+		return
+	}
+	c.bastionMu.Unlock()
+
+	keepBastion := make(map[string]bool)
+	keepCustom := make(map[string]bool)
+	if cfg != nil {
+		if cfg.IsGraphMode() && cfg.Graph != nil {
+			for _, e := range cfg.Graph.Edges {
+				if e == nil || !e.Enabled {
+					continue
+				}
+				if e.TransportMode == topology.TransportSSHBastion && e.Bastion.Enabled {
+					keepBastion[bastionCacheKey("edge:", e.Bastion)] = true
+				} else if e.TransportMode != "" {
+					keepCustom[string(e.TransportMode)+":edge:"+e.ID] = true
+				}
+			}
+		} else if cfg.Topology != nil {
+			for _, n := range cfg.Topology.Nodes {
+				if n != nil && n.Online && n.TransportMode == topology.TransportSSHBastion && n.Bastion.Enabled {
+					keepBastion[bastionCacheKey("", n.Bastion)] = true
+				}
+			}
+			if ln := cfg.Topology.Nodes[c.localNodeID]; ln != nil && ln.TransportMode != "" {
+				for _, t := range cfg.Topology.Nodes {
+					if t != nil && t.Online {
+						keepCustom[string(ln.TransportMode)+":"+t.ID] = true
+					}
+				}
+			}
+		}
+	}
+
+	var staleDialers []*BastionDialer
+	var staleClients []*http.Client
+
+	c.bastionMu.Lock()
+	for k, d := range c.bastionDialers {
+		if !keepBastion[k] {
+			staleDialers = append(staleDialers, d)
+			delete(c.bastionDialers, k)
+		}
+	}
+	for k, hc := range c.bastionClients {
+		if !keepBastion[k] {
+			staleClients = append(staleClients, hc)
+			delete(c.bastionClients, k)
+		}
+	}
+	for k, hc := range c.customClients {
+		if !keepCustom[k] {
+			staleClients = append(staleClients, hc)
+			delete(c.customClients, k)
+		}
+	}
+	c.bastionMu.Unlock()
+
+	for _, d := range staleDialers {
+		_ = d.Close()
+	}
+	for _, hc := range staleClients {
+		hc.CloseIdleConnections()
+	}
+}
+
 func (c *PeerClient) getDirectClient() *http.Client {
 	return c.directClient.Load()
+}
+
+func longOpHTTPClient(hc *http.Client) *http.Client {
+	if hc == nil {
+		return nil
+	}
+	cp := *hc
+	cp.Timeout = 0 // Rely on caller ctx deadline for long-running audit/repair/snapshot operations
+	return &cp
 }
 
 func (c *PeerClient) getTLSConfigClone() *tls.Config {
@@ -310,7 +406,8 @@ func IsAuthOrConfigError(err error) bool {
 	var httpErr *PeerHTTPError
 	if errors.As(err, &httpErr) {
 		switch httpErr.StatusCode {
-		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestEntityTooLarge:
+		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+			http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusRequestEntityTooLarge:
 			return true
 		case http.StatusConflict:
 			switch httpErr.ErrorCode {
@@ -326,7 +423,18 @@ func IsAuthOrConfigError(err error) bool {
 	return false
 }
 
-func isRetryableHTTPStatus(code int) bool {
+func isRetryablePeerHTTPError(httpErr *PeerHTTPError) bool {
+	if httpErr == nil {
+		return false
+	}
+	// Do NOT amplify structured TreeSync backpressure / terminal errors (which are handled by outer sync loops
+	// or must preserve exact error semantics such as REQUEST_OUTCOME_UNKNOWN).
+	switch strings.TrimSpace(httpErr.ErrorCode) {
+	case "SIDECAR_CAPACITY", "LOCAL_CAPTURE_BACKLOG", "CDC_UNAVAILABLE", "SNAPSHOT_BUSY",
+		"REQUEST_OUTCOME_UNKNOWN", "REQUEST_STORE_UNAVAILABLE":
+		return false
+	}
+	code := httpErr.StatusCode
 	return code == http.StatusBadGateway ||
 		code == http.StatusServiceUnavailable ||
 		code == http.StatusGatewayTimeout ||
@@ -374,6 +482,7 @@ func (c *PeerClient) Close() {
 	}
 	c.bastionMu.Lock()
 	defer c.bastionMu.Unlock()
+	c.closed = true
 	for _, d := range c.bastionDialers {
 		_ = d.Close()
 	}
@@ -388,12 +497,49 @@ func (c *PeerClient) Close() {
 	c.customClients = map[string]*http.Client{}
 }
 
+// SetGraphProvider registers a live GraphTopology supplier so legacy PeerClient calls
+// (passing topo == nil in Graph mode) automatically enforce ZonePolicies and reuse edge SSH Bastions.
+func (c *PeerClient) SetGraphProvider(fn func() *topology.GraphTopology) {
+	if fn == nil {
+		c.graphProvider.Store(nil)
+		return
+	}
+	c.graphProvider.Store(&fn)
+}
+
+func (c *PeerClient) activeGraph() *topology.GraphTopology {
+	if fp := c.graphProvider.Load(); fp != nil && *fp != nil {
+		return (*fp)()
+	}
+	return nil
+}
+
 func (c *PeerClient) clientFor(topo *topology.Topology, target *topology.Node, localNode *topology.Node) (*http.Client, error) {
 	if target == nil {
 		return nil, fmt.Errorf("target node is nil")
 	}
 	if !target.Online {
 		return nil, fmt.Errorf("target node %s is offline", target.ID)
+	}
+	if topo == nil {
+		if g := c.activeGraph(); g != nil {
+			gTarget, ok := g.GetNode(target.ID)
+			if !ok || gTarget == nil {
+				return nil, fmt.Errorf("target graph node %s not found in active topology", target.ID)
+			}
+			var gLocal *topology.GraphNode
+			if localNode != nil {
+				gLocal, _ = g.GetNode(localNode.ID)
+			}
+			return c.clientForGraph(g, nil, gTarget, gLocal)
+		}
+		if c.enforceFirewall {
+			return nil, &PolicyBlockedError{
+				FromNodeID: c.localNodeID,
+				ToNodeID:   target.ID,
+				Reason:     "firewall policy enforced but neither tree nor graph topology is active",
+			}
+		}
 	}
 
 	useBastion := false
@@ -429,9 +575,18 @@ func (c *PeerClient) clientFor(topo *topology.Topology, target *topology.Node, l
 			if factory, ok := lookupCustomDialer(localNode.TransportMode); ok {
 				cKey := string(localNode.TransportMode) + ":" + target.ID
 				c.bastionMu.Lock()
+				if c.closed {
+					c.bastionMu.Unlock()
+					return nil, net.ErrClosed
+				}
 				if hc, exists := c.customClients[cKey]; exists {
 					c.bastionMu.Unlock()
 					return hc, nil
+				}
+				epoch := c.tlsEpoch
+				var tlsClone *tls.Config
+				if c.tlsConfig != nil {
+					tlsClone = c.tlsConfig.Clone()
 				}
 				c.bastionMu.Unlock()
 				dialFn, err := factory(localNode, target)
@@ -443,15 +598,24 @@ func (c *PeerClient) clientFor(topo *topology.Topology, target *topology.Node, l
 					CheckRedirect: disallowRedirects,
 					Transport: &http.Transport{
 						DialContext:           dialFn,
-						TLSClientConfig:       c.getTLSConfigClone(),
+						TLSClientConfig:       tlsClone,
 						MaxIdleConns:          64,
 						MaxIdleConnsPerHost:   16,
 						IdleConnTimeout:       90 * time.Second,
 						TLSHandshakeTimeout:   8 * time.Second,
-						ResponseHeaderTimeout: 15 * time.Second,
+						ResponseHeaderTimeout: 0, // Long-running audits/snapshots bound by caller ctx deadline
 					},
 				}
 				c.bastionMu.Lock()
+				if c.closed {
+					c.bastionMu.Unlock()
+					hc.CloseIdleConnections()
+					return nil, net.ErrClosed
+				}
+				if c.tlsEpoch != epoch {
+					c.bastionMu.Unlock()
+					return hc, nil
+				}
 				if existing, exists := c.customClients[cKey]; exists {
 					c.bastionMu.Unlock()
 					hc.CloseIdleConnections()
@@ -465,10 +629,12 @@ func (c *PeerClient) clientFor(topo *topology.Topology, target *topology.Node, l
 		return c.getDirectClient(), nil
 	}
 
-	credHash := sha256.Sum256([]byte(bastionCfg.Password + "|" + bastionCfg.PrivateKeyPEM + "|" + bastionCfg.PrivateKeyPath + "|" + bastionCfg.KnownHostsPath + "|" + bastionCfg.HostKeyFingerprint))
-	key := fmt.Sprintf("%s:%d:%s:%s", bastionCfg.Host, bastionCfg.Port, bastionCfg.Username, hex.EncodeToString(credHash[:8]))
+	key := bastionCacheKey("", bastionCfg)
 	c.bastionMu.Lock()
 	defer c.bastionMu.Unlock()
+	if c.closed {
+		return nil, net.ErrClosed
+	}
 	if hc, ok := c.bastionClients[key]; ok {
 		return hc, nil
 	}
@@ -487,7 +653,7 @@ func (c *PeerClient) clientFor(topo *topology.Topology, target *topology.Node, l
 			MaxIdleConnsPerHost:   16,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   8 * time.Second,
-			ResponseHeaderTimeout: 15 * time.Second,
+			ResponseHeaderTimeout: 0, // Long-running audits/snapshots bound by caller ctx deadline
 		},
 	}
 	c.bastionDialers[key] = dialer
@@ -496,12 +662,17 @@ func (c *PeerClient) clientFor(topo *topology.Topology, target *topology.Node, l
 }
 
 func isIdempotentRequest(method, path string) bool {
+	p, query, _ := strings.Cut(path, "?")
 	if method == http.MethodGet || method == http.MethodHead {
+		// Opening an online snapshot (GET /api/v1/sync/snapshot without snapshot_id/snapshot_hlc)
+		// allocates a stateful server session and pins a Repeatable-Read transaction (max 2 slots).
+		// Retrying a failed page-1 open leaks sessions and exhausts slots for 3 minutes!
+		if p == "/api/v1/sync/snapshot" &&
+			!strings.Contains(query, "snapshot_id=") &&
+			!strings.Contains(query, "snapshot_hlc=") {
+			return false
+		}
 		return true
-	}
-	p := path
-	if idx := strings.IndexByte(p, '?'); idx >= 0 {
-		p = p[:idx]
 	}
 	switch p {
 	case "/api/v1/sync/push",
@@ -521,19 +692,28 @@ func (c *PeerClient) doJSON(ctx context.Context, topo *topology.Topology, target
 	if err != nil {
 		return err
 	}
-	baseURL := strings.TrimRight(target.Endpoint, "/")
+	return c.doJSONWithClient(ctx, hc, target.ID, target.Endpoint, method, path, reqBody, respOut)
+}
+
+func (c *PeerClient) doJSONWithClient(ctx context.Context, hc *http.Client, targetID, targetEndpoint, method, path string, reqBody any, respOut any) error {
+	baseURL := strings.TrimRight(targetEndpoint, "/")
 	fullURL := baseURL + path
+	var err error
 
 	var rawBody []byte
 	var sendBody []byte
 	compressed := false
 	if reqBody != nil {
-		rawBody, err = json.Marshal(reqBody)
-		if err != nil {
-			return err
+		if rm, isRaw := reqBody.(json.RawMessage); isRaw {
+			rawBody = []byte(rm)
+		} else {
+			rawBody, err = json.Marshal(reqBody)
+			if err != nil {
+				return err
+			}
 		}
 		if len(rawBody) > 1024 {
-			if gz, gzErr := GzipCompress(rawBody); gzErr == nil {
+			if gz, gzErr := GzipCompress(rawBody); gzErr == nil && len(gz) < len(rawBody) {
 				sendBody = gz
 				compressed = true
 			}
@@ -568,7 +748,14 @@ func (c *PeerClient) doJSON(ctx context.Context, topo *topology.Topology, target
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			wait := baseDelay << (attempt - 1)
+			shift := attempt - 1
+			if shift > 10 {
+				shift = 10
+			}
+			wait := baseDelay << shift
+			if wait <= 0 || wait > 5*time.Second {
+				wait = 5 * time.Second
+			}
 			jitter := time.Duration(rand.Int64N(int64(wait/2) + 1))
 			timer := time.NewTimer(wait + jitter)
 			select {
@@ -604,6 +791,39 @@ func (c *PeerClient) doJSON(ctx context.Context, topo *topology.Topology, target
 			return err
 		}
 
+		// Inspect HTTP status BEFORE reading up to maxBody so huge 502/503 proxy/WAF error pages
+		// never get misclassified as PayloadTooLargeError (which skips retries & circuit breaking) or blow RAM!
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			errLimit := int64(64 * 1024)
+			if maxBody > 0 && maxBody < errLimit {
+				errLimit = maxBody
+			}
+			errBytes, _ := ReadMaybeGzipLimited(io.LimitReader(resp.Body, errLimit), resp.Header.Get("Content-Encoding"), errLimit)
+			_ = resp.Body.Close()
+			httpErr := &PeerHTTPError{
+				PeerID:     targetID,
+				StatusCode: resp.StatusCode,
+				ErrorCode:  resp.Header.Get("X-TreeSync-Error"),
+				Body:       strings.TrimSpace(string(errBytes)),
+			}
+			if rawHint := strings.TrimSpace(resp.Header.Get("X-TreeSync-Max-Body-Bytes")); rawHint != "" {
+				if hint, pErr := strconv.ParseInt(rawHint, 10, 64); pErr == nil && hint > 0 {
+					httpErr.MaxBodyBytesHint = hint
+				}
+			}
+			if resp.StatusCode == http.StatusRequestEntityTooLarge && resp.Header.Get("X-TreeSync-Error") == "OVERSIZED_EVENT" {
+				var ov OversizedEventError
+				if uErr := json.Unmarshal(errBytes, &ov); uErr == nil && (ov.EventID != "" || ov.TableName != "" || ov.EventBytes > 0) {
+					httpErr.OversizedEvent = &ov
+				}
+			}
+			lastErr = httpErr
+			if attempt+1 < maxAttempts && isRetryablePeerHTTPError(httpErr) {
+				continue
+			}
+			return lastErr
+		}
+
 		bodyBytes, readErr := ReadMaybeGzipLimited(resp.Body, resp.Header.Get("Content-Encoding"), maxBody)
 		_ = resp.Body.Close()
 		if readErr != nil {
@@ -613,31 +833,10 @@ func (c *PeerClient) doJSON(ctx context.Context, topo *topology.Topology, target
 			}
 			return readErr
 		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			httpErr := &PeerHTTPError{
-				PeerID:     target.ID,
-				StatusCode: resp.StatusCode,
-				ErrorCode:  resp.Header.Get("X-TreeSync-Error"),
-				Body:       strings.TrimSpace(string(bodyBytes)),
+		if respOut != nil {
+			if len(bodyBytes) == 0 {
+				return fmt.Errorf("peer %s returned empty response body for %s %s", targetID, method, path)
 			}
-			if rawHint := strings.TrimSpace(resp.Header.Get("X-TreeSync-Max-Body-Bytes")); rawHint != "" {
-				if hint, pErr := strconv.ParseInt(rawHint, 10, 64); pErr == nil && hint > 0 {
-					httpErr.MaxBodyBytesHint = hint
-				}
-			}
-			if resp.StatusCode == http.StatusRequestEntityTooLarge && resp.Header.Get("X-TreeSync-Error") == "OVERSIZED_EVENT" {
-				var ov OversizedEventError
-				if uErr := json.Unmarshal(bodyBytes, &ov); uErr == nil && (ov.EventID != "" || ov.TableName != "" || ov.EventBytes > 0) {
-					httpErr.OversizedEvent = &ov
-				}
-			}
-			lastErr = httpErr
-			if attempt+1 < maxAttempts && isRetryableHTTPStatus(resp.StatusCode) {
-				continue
-			}
-			return lastErr
-		}
-		if respOut != nil && len(bodyBytes) > 0 {
 			return json.Unmarshal(bodyBytes, respOut)
 		}
 		return nil
@@ -720,6 +919,29 @@ func (c *PeerClient) PushFrom(ctx context.Context, topo *topology.Topology, targ
 	return &out, nil
 }
 
+// PushFromRaw sends a pre-marshaled JSON PushRequest payload (avoiding double json.Marshal on packed batches).
+func (c *PeerClient) PushFromRaw(ctx context.Context, topo *topology.Topology, target, local *topology.Node, payload json.RawMessage, eventCount int) (*model.PushResponse, error) {
+	var receipt struct {
+		model.PushResponse
+		Applied      *int `json:"applied"`
+		SkippedIdemp *int `json:"skipped_idempotent"`
+		DLQCount     *int `json:"dlq_count"`
+	}
+	if err := c.doJSON(ctx, topo, target, local, http.MethodPost, "/api/v1/sync/push", payload, &receipt); err != nil {
+		return nil, err
+	}
+	out := receipt.PushResponse
+	if out.NodeID != target.ID || out.Error != "" || receipt.Applied == nil || receipt.SkippedIdemp == nil || receipt.DLQCount == nil ||
+		*receipt.Applied < 0 || *receipt.SkippedIdemp < 0 || *receipt.DLQCount < 0 {
+		return nil, fmt.Errorf("peer %s returned no valid push receipt", target.ID)
+	}
+	if out.ReceivedEvents != nil && *out.ReceivedEvents != eventCount {
+		return nil, fmt.Errorf("peer %s confirmed %d of %d pushed events", target.ID, *out.ReceivedEvents, eventCount)
+	}
+	out.Applied, out.SkippedIdemp, out.DLQCount = *receipt.Applied, *receipt.SkippedIdemp, *receipt.DLQCount
+	return &out, nil
+}
+
 // PushConfig propagates a new versioned ClusterConfig down to target for zero-downtime hot reload.
 func (c *PeerClient) PushConfig(ctx context.Context, topo *topology.Topology, target, local *topology.Node, cfg *model.ClusterConfig) error {
 	_, err := c.PushConfigWithReceipt(ctx, topo, target, local, cfg)
@@ -780,18 +1002,23 @@ func (c *PeerClient) CloseSnapshot(ctx context.Context, topo *topology.Topology,
 // When BucketIDs is specified (Phase 2 of Two-Phase Merkle), only row hashes and rows belonging
 // to the requested divergent buckets are computed and returned.
 type AuditBucketsRequest struct {
-	ConsistentSnapshot bool   `json:"consistent_snapshot,omitempty"`
-	TableName          string `json:"table_name"`
-	ScopeNodeID        string `json:"scope_node_id"`
-	IncludeRowHashes   bool   `json:"include_row_hashes"`
-	BucketIDs          []int  `json:"bucket_ids,omitempty"`
-	HashVersion        int    `json:"hash_version,omitempty"`
+	ConsistentSnapshot bool     `json:"consistent_snapshot,omitempty"`
+	TableName          string   `json:"table_name"`
+	ScopeNodeID        string   `json:"scope_node_id"`
+	EdgeID             string   `json:"edge_id,omitempty"`
+	EdgeRole           string   `json:"edge_role,omitempty"` // "source" (apply edge projection) | "target" (read target table)
+	IncludeRowHashes   bool     `json:"include_row_hashes"`
+	BucketIDs          []int    `json:"bucket_ids,omitempty"`
+	HashVersion        int      `json:"hash_version,omitempty"`
+	ExpectedColumns    []string `json:"expected_columns,omitempty"` // Optional projected source column set for IGNORE_EXTRA_COLS parity
 }
 
 type AuditBucketsResponse struct {
 	ConsistentSnapshot bool                      `json:"consistent_snapshot,omitempty"`
 	NodeID             string                    `json:"node_id"`
 	HashVersion        int                       `json:"hash_version,omitempty"`
+	ResolvedPK         string                    `json:"resolved_pk,omitempty"`
+	ProjectedColumns   []string                  `json:"projected_columns,omitempty"`
 	Buckets            []model.AuditBucket       `json:"buckets"`
 	Rows               map[string]map[string]any `json:"rows,omitempty"`
 }
@@ -824,9 +1051,17 @@ func (r *AuditBucketsResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func (c *PeerClient) doJSONLong(ctx context.Context, topo *topology.Topology, target, local *topology.Node, method, path string, reqBody any, respOut any) error {
+	hc, err := c.clientFor(topo, target, local)
+	if err != nil {
+		return err
+	}
+	return c.doJSONWithClient(ctx, longOpHTTPClient(hc), target.ID, target.Endpoint, method, path, reqBody, respOut)
+}
+
 func (c *PeerClient) FetchAuditBuckets(ctx context.Context, topo *topology.Topology, target, local *topology.Node, req AuditBucketsRequest) (*AuditBucketsResponse, error) {
 	var out AuditBucketsResponse
-	if err := c.doJSON(ctx, topo, target, local, http.MethodPost, "/api/v1/sync/audit/buckets", req, &out); err != nil {
+	if err := c.doJSONLong(ctx, topo, target, local, http.MethodPost, "/api/v1/sync/audit/buckets", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -1208,7 +1443,7 @@ func (c *PeerClient) TriggerRemoteSnapshot(ctx context.Context, topo *topology.T
 	var out struct {
 		AppliedRows int `json:"applied_rows"`
 	}
-	err := c.doJSON(ctx, topo, target, local, http.MethodPost, "/api/v1/sync/snapshot/bootstrap", map[string]string{
+	err := c.doJSONLong(ctx, topo, target, local, http.MethodPost, "/api/v1/sync/snapshot/bootstrap", map[string]string{
 		"table_name":     tableName,
 		"source_node_id": sourceNodeID,
 	}, &out)

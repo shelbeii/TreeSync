@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/treesync/treesync/internal/storage"
 )
@@ -51,6 +52,7 @@ type watermarkState struct {
 // BinlogRecoveryWatermark holds an exclusive SQLite connection to a file on
 // storage independent of the source database and its backups.
 type BinlogRecoveryWatermark struct {
+	mu   sync.Mutex
 	db   *sql.DB
 	conn *sql.Conn
 }
@@ -67,6 +69,12 @@ func InitializeBinlogRecoveryWatermark(ctx context.Context, path, nodeID string)
 	if err != nil {
 		return fmt.Errorf("%w: create %s: %w", errBinlogWatermark, path, err)
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(path)
+		}
+	}()
 	if err := file.Close(); err != nil {
 		return fmt.Errorf("%w: close new file: %w", errBinlogWatermark, err)
 	}
@@ -93,6 +101,7 @@ func InitializeBinlogRecoveryWatermark(ctx context.Context, path, nodeID string)
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%w: commit initialization: %w", errBinlogWatermark, err)
 	}
+	committed = true
 	return nil
 }
 
@@ -154,10 +163,18 @@ func openWatermarkDB(ctx context.Context, path string) (*BinlogRecoveryWatermark
 }
 
 func (w *BinlogRecoveryWatermark) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return errors.Join(w.conn.Close(), w.db.Close())
 }
 
 func (w *BinlogRecoveryWatermark) read(ctx context.Context) (watermarkState, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.readLocked(ctx)
+}
+
+func (w *BinlogRecoveryWatermark) readLocked(ctx context.Context) (watermarkState, error) {
 	var data string
 	var state watermarkState
 	if err := w.conn.QueryRowContext(ctx, `SELECT state FROM recovery_watermark WHERE id=1`).Scan(&data); err != nil {
@@ -216,6 +233,12 @@ func (p watermarkCheckpoint) valid() bool {
 }
 
 func (w *BinlogRecoveryWatermark) write(ctx context.Context, state watermarkState) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.writeLocked(ctx, state)
+}
+
+func (w *BinlogRecoveryWatermark) writeLocked(ctx context.Context, state watermarkState) error {
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
@@ -246,15 +269,19 @@ func (s watermarkState) check(source watermarkSource, local watermarkCheckpoint)
 // reconcile is called after verifying the source stream. It resolves a crash
 // between the SQLite proposal, the MySQL write, and finalization in SQLite.
 func (w *BinlogRecoveryWatermark) reconcile(ctx context.Context, s watermarkState, source watermarkSource, local watermarkCheckpoint) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if s.Source != nil && s.Pending == nil {
 		return nil
 	}
 	s.Source, s.Confirmed, s.Pending = &source, local, nil
-	return w.write(ctx, s)
+	return w.writeLocked(ctx, s)
 }
 
 func (w *BinlogRecoveryWatermark) advance(ctx context.Context, next watermarkCheckpoint, persist func(watermarkCheckpoint) error) error {
-	state, err := w.read(ctx)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	state, err := w.readLocked(ctx)
 	if err != nil {
 		return err
 	}
@@ -265,14 +292,14 @@ func (w *BinlogRecoveryWatermark) advance(ctx context.Context, next watermarkChe
 		return fmt.Errorf("%w: cannot advance from version %d to %d", errBinlogWatermarkMismatch, state.Confirmed.Version, next.Version)
 	}
 	state.Pending = &next
-	if err := w.write(ctx, state); err != nil {
+	if err := w.writeLocked(ctx, state); err != nil {
 		return err
 	}
 	if err := persist(state.Confirmed); err != nil {
 		return err
 	}
 	state.Confirmed, state.Pending = next, nil
-	return w.write(ctx, state)
+	return w.writeLocked(ctx, state)
 }
 
 func (c *MySQLBinlogCapture) inspectWatermark(ctx context.Context, db *storage.MySQLAdapter, conn *sql.Conn, source string, version int64, raw []byte, found bool) (watermarkState, watermarkSource, watermarkCheckpoint, error) {

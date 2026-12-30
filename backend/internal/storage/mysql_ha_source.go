@@ -115,6 +115,19 @@ func matchMySQLHABinding(raw []byte, actual string) error {
 	return nil
 }
 
+func (a *MySQLAdapter) loadConfigForShare(ctx context.Context, tx *sql.Tx, key string) (int64, []byte, bool, error) {
+	var ver int64
+	var payload string
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT version, payload_json FROM %s WHERE config_key = ? LOCK IN SHARE MODE`, a.sysTable("_sync_config_store")), key).Scan(&ver, &payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, false, nil
+	}
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return ver, []byte(payload), true, nil
+}
+
 // checkMySQLHAAuthority checks the physical instance and durable authority in
 // the same transaction as acquire, renewal or release.
 func (a *MySQLAdapter) checkMySQLHAAuthority(ctx context.Context, tx *sql.Tx, leaseKey string, initialize bool) (int64, error) {
@@ -122,7 +135,7 @@ func (a *MySQLAdapter) checkMySQLHAAuthority(ctx context.Context, tx *sql.Tx, le
 	if err != nil {
 		return 0, err
 	}
-	version, raw, found, err := a.loadConfig(ctx, tx, mysqlHASourceConfig)
+	version, raw, found, err := a.loadConfigForShare(ctx, tx, mysqlHASourceConfig)
 	if err != nil {
 		return 0, fmt.Errorf("%w: read authority marker: %w", ErrMySQLHASourceUnverified, err)
 	}

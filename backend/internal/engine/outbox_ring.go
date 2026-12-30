@@ -64,6 +64,19 @@ func (r *outboxRing) Push(evts ...model.SyncEvent) {
 	}
 }
 
+// MaxSeq returns the highest SeqID currently recorded in the ring (0 if empty/reset).
+func (r *outboxRing) MaxSeq() int64 {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.valid {
+		return 0
+	}
+	return r.maxSeq
+}
+
 // Reset clears the ring (e.g. when a DB backup restore/truncation resets outbox seq_id).
 func (r *outboxRing) Reset() {
 	if r == nil {
@@ -100,6 +113,8 @@ func (r *outboxRing) FetchContiguous(afterSeq int64, limit int, dbMaxSeq int64) 
 		return nil, false
 	}
 	endSeq := afterSeq + want
+	// Snapshot immutable ring slot structs under RLock, then deep-clone outside the lock so
+	// high fan-out concurrent pulls never stall incoming Push() writers!
 	out := make([]model.SyncEvent, 0, int(want))
 	for seq := afterSeq + 1; seq <= endSeq; seq++ {
 		slot := r.slots[uint64(seq)&r.mask]
@@ -108,9 +123,12 @@ func (r *outboxRing) FetchContiguous(afterSeq int64, limit int, dbMaxSeq int64) 
 			r.misses.Add(1)
 			return nil, false
 		}
-		out = append(out, cloneSyncEventForRing(slot))
+		out = append(out, slot)
 	}
 	r.mu.RUnlock()
+	for i := range out {
+		out[i] = cloneSyncEventForRing(out[i])
+	}
 	r.hits.Add(1)
 	return out, true
 }
@@ -121,6 +139,29 @@ func (r *outboxRing) Stats() (hits, misses int64) {
 		return 0, 0
 	}
 	return r.hits.Load(), r.misses.Load()
+}
+
+func cloneRingValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(x))
+		for k, val := range x {
+			cp[k] = cloneRingValue(val)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(x))
+		for i, val := range x {
+			cp[i] = cloneRingValue(val)
+		}
+		return cp
+	case []byte:
+		cp := make([]byte, len(x))
+		copy(cp, x)
+		return cp
+	default:
+		return v
+	}
 }
 
 func cloneSyncEventForRing(evt model.SyncEvent) model.SyncEvent {
@@ -137,14 +178,14 @@ func cloneSyncEventForRing(evt model.SyncEvent) model.SyncEvent {
 	if evt.BeforeData != nil {
 		m := make(map[string]any, len(evt.BeforeData))
 		for k, v := range evt.BeforeData {
-			m[k] = v
+			m[k] = cloneRingValue(v)
 		}
 		cp.BeforeData = m
 	}
 	if evt.AfterData != nil {
 		m := make(map[string]any, len(evt.AfterData))
 		for k, v := range evt.AfterData {
-			m[k] = v
+			m[k] = cloneRingValue(v)
 		}
 		cp.AfterData = m
 	}

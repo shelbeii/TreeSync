@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +64,12 @@ type Server struct {
 	tablesCache   []storage.TableSummary
 	tablesCacheAt time.Time
 	auditReports  auditReportCache
+
+	loginLimitMu     sync.Mutex
+	loginAttempts    map[string][]time.Time
+	loginLastPruneAt time.Time
+	sessionPruneAt   time.Time
+	loginUserLocks   [64]sync.Mutex
 }
 
 func (s *Server) invalidateTablesCache() {
@@ -95,8 +102,10 @@ func NewServerWithOptions(mgr *cluster.Manager, opts ServerOptions) *Server {
 			s.store = storage.NewAuthStore(root.Engine.DB())
 			if !opts.DisableAuth && root.IsLeader() {
 				seedCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				if err := s.ensureDefaultAdminSeeded(seedCtx); err != nil {
-					log.Printf("[TreeSync Auth] WARN: initial default admin seeding deferred: %v", err)
+				if fencedCtx, leader := root.LeaderWriteContext(seedCtx); leader {
+					if err := s.ensureDefaultAdminSeeded(fencedCtx); err != nil {
+						log.Printf("[TreeSync Auth] WARN: initial default admin seeding deferred: %v", err)
+					}
 				}
 				cancel()
 			}
@@ -129,6 +138,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Overview, Runtime Diagnostics & Topology
 	mux.HandleFunc("GET /api/v1/cluster/overview", s.handleOverview)
+	s.registerGraphRoutes(mux)
 	mux.HandleFunc("GET /api/v1/cluster/runtime", s.handleClusterRuntime)
 	mux.HandleFunc("GET /api/v1/cluster/gaps", s.handleListHistoryGaps)
 	mux.HandleFunc("GET /api/v1/cluster/gaps/jobs", s.handleListGapRecoveryJobs)
@@ -190,7 +200,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/dlq/{nodeId}/{dlqId}/retry", s.handleRetryDLQ)
 	mux.HandleFunc("POST /api/v1/dlq/{nodeId}/{dlqId}/dismiss", s.handleDismissDLQ)
 
-	return withRecovery(s.withCORS(s.withMaxBody(s.withAuditLog(s.withAuth(s.withLeaderGuard(mux))))))
+	return withRecovery(s.withSecurityHeaders(s.withCORS(s.withMaxBody(s.withAuditLog(s.withAuth(s.withLeaderGuard(mux)))))))
+}
+
+func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") || r.URL.Path == "/metrics" {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func withRecovery(next http.Handler) http.Handler {
@@ -276,7 +298,7 @@ func (s *Server) withAuditLog(next http.Handler) http.Handler {
 		r = r.WithContext(context.WithValue(r.Context(), auditIdentityKey{}, ident))
 		aw := &auditStatusWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(aw, r)
-		log.Printf("[TreeSync Audit] method=%s path=%s status=%d user=%s role=%s remote=%s dur_ms=%d",
+		log.Printf("[TreeSync Audit] method=%s path=%q status=%d user=%q role=%q remote=%q dur_ms=%d",
 			r.Method, r.URL.Path, aw.status, ident.Username, ident.Role, r.RemoteAddr, time.Since(start).Milliseconds())
 	})
 }
@@ -303,14 +325,90 @@ func validateEndpointURL(raw string) error {
 	if ep == "" {
 		return nil
 	}
+	if strings.ContainsAny(ep, "?#") {
+		return fmt.Errorf("endpoint %q must contain only scheme and host[:port] (no query or fragment)", raw)
+	}
 	u, err := url.Parse(ep)
 	if err != nil {
 		return fmt.Errorf("invalid endpoint URL %q: %w", raw, err)
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		return fmt.Errorf("endpoint %q must be a valid http:// or https:// URL with host", raw)
 	}
+	if p := u.Port(); p != "" {
+		portNum, pErr := strconv.Atoi(p)
+		if pErr != nil || portNum < 1 || portNum > 65535 {
+			return fmt.Errorf("endpoint %q has invalid port %q (must be 1..65535)", raw, p)
+		}
+	}
+	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return fmt.Errorf("endpoint %q must contain only scheme and host[:port] (no credentials, path, query, or fragment)", raw)
+	}
 	return nil
+}
+
+// validateBastionAPIInput forbids supplying server-local file paths via the HTTP REST API so authenticated
+// callers cannot probe or exfiltrate arbitrary local filesystem paths via SSH bastion configuration.
+// Operators using REST APIs must provide inline private_key_pem + host_key_fingerprint; file paths
+// may only be configured directly in the server's local YAML file.
+func validateBastionAPIInput(b topology.BastionConfig) error {
+	if strings.TrimSpace(b.PrivateKeyPath) != "" {
+		return fmt.Errorf("bastion.private_key_path cannot be set via REST API (use private_key_pem or configure local YAML)")
+	}
+	if strings.TrimSpace(b.KnownHostsPath) != "" {
+		return fmt.Errorf("bastion.known_hosts_path cannot be set via REST API (use host_key_fingerprint or configure local YAML)")
+	}
+	return nil
+}
+
+func decodeOptionalJSON(r *http.Request, dst any) (bool, error) {
+	if r == nil || r.Body == nil {
+		return false, nil
+	}
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if errors.Is(err, io.EOF) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func writeDecodeErr(w http.ResponseWriter, err error, fallbackMsg string) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Errorf("请求体超出最大大小限制（%d 字节）", maxErr.Limit))
+		return
+	}
+	if fallbackMsg != "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("%s", fallbackMsg))
+		return
+	}
+	writeErr(w, http.StatusBadRequest, err)
+}
+
+func promLabelEscape(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			// Prometheus 0.0.4 text format only permits \\, \", \n escapes; map CR to space.
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, _ *http.Request) {
@@ -373,7 +471,43 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	ov := s.mgr.Overview(r.Context())
+	cfg := s.mgr.Config()
+	var ov cluster.ClusterOverview
+	var gov *cluster.GraphOverview
+	if cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+		g := s.mgr.GraphOverview(r.Context())
+		gov = g
+		if g != nil {
+			policyRestricted := 0
+			for _, n := range g.Nodes {
+				if n.Status == model.NodeStatusPolicyRestricted {
+					policyRestricted++
+				}
+			}
+			observable := g.TotalNodes - policyRestricted
+			if observable < 0 {
+				observable = 0
+			}
+			ov = cluster.ClusterOverview{
+				Mode:                  "graph",
+				ConfigVersion:         g.ConfigVersion,
+				Nodes:                 g.Nodes,
+				TotalOutbox:           g.TotalOutbox,
+				TotalApplied:          g.TotalApplied,
+				PendingConflicts:      g.PendingConflicts,
+				PendingDLQ:            g.PendingDLQ,
+				OpenHistoryGaps:       g.OpenHistoryGaps,
+				OnlineNodes:           g.OnlineNodes,
+				TotalNodes:            g.TotalNodes,
+				ObservableNodes:       observable,
+				PolicyRestrictedNodes: policyRestricted,
+				PausedNodes:           g.PausedNodes,
+				UnreachableNodes:      g.UnreachableNodes,
+			}
+		}
+	} else {
+		ov = s.mgr.Overview(r.Context())
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	fmt.Fprintf(w, "# HELP treesync_nodes_total Total configured nodes in hierarchy\n")
 	fmt.Fprintf(w, "# TYPE treesync_nodes_total gauge\n")
@@ -399,30 +533,62 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP treesync_events_applied_total Total idempotently applied sync events per node\n")
 	fmt.Fprintf(w, "# TYPE treesync_events_applied_total counter\n")
 	for _, n := range ov.Nodes {
-		fmt.Fprintf(w, "treesync_events_applied_total{node=%q,role=%q,level=%q} %d\n", n.NodeID, n.Role, strconv.Itoa(n.Level), n.AppliedCount)
+		fmt.Fprintf(w, "treesync_events_applied_total{node=%s,role=%s,level=%s} %d\n",
+			promLabelEscape(n.NodeID), promLabelEscape(n.Role), promLabelEscape(strconv.Itoa(n.Level)), n.AppliedCount)
 	}
 	fmt.Fprintf(w, "# HELP treesync_outbox_seq Latest outbox sequence ID per node\n")
 	fmt.Fprintf(w, "# TYPE treesync_outbox_seq counter\n")
 	for _, n := range ov.Nodes {
-		fmt.Fprintf(w, "treesync_outbox_seq{node=%q} %d\n", n.NodeID, n.OutboxSeq)
+		fmt.Fprintf(w, "treesync_outbox_seq{node=%s} %d\n", promLabelEscape(n.NodeID), n.OutboxSeq)
 	}
 	fmt.Fprintf(w, "# HELP treesync_conflicts_pending Pending manual conflict count per node\n")
 	fmt.Fprintf(w, "# TYPE treesync_conflicts_pending gauge\n")
 	for _, n := range ov.Nodes {
-		fmt.Fprintf(w, "treesync_conflicts_pending{node=%q} %d\n", n.NodeID, n.PendingConflicts)
+		fmt.Fprintf(w, "treesync_conflicts_pending{node=%s} %d\n", promLabelEscape(n.NodeID), n.PendingConflicts)
 	}
 	fmt.Fprintf(w, "# HELP treesync_dlq_pending Pending dead-letter queue count per node\n")
 	fmt.Fprintf(w, "# TYPE treesync_dlq_pending gauge\n")
 	for _, n := range ov.Nodes {
-		fmt.Fprintf(w, "treesync_dlq_pending{node=%q} %d\n", n.NodeID, n.PendingDLQ)
+		fmt.Fprintf(w, "treesync_dlq_pending{node=%s} %d\n", promLabelEscape(n.NodeID), n.PendingDLQ)
 	}
 	fmt.Fprintf(w, "# HELP treesync_open_history_gaps Number of unresolved durable history gaps (binlog purged / outbox force-pruned) across the cluster\n")
 	fmt.Fprintf(w, "# TYPE treesync_open_history_gaps gauge\n")
 	fmt.Fprintf(w, "treesync_open_history_gaps %d\n", ov.OpenHistoryGaps)
+	if gov != nil {
+		fmt.Fprintf(w, "# HELP treesync_graph_edges_total Total configured edges in GraphSync topology\n")
+		fmt.Fprintf(w, "# TYPE treesync_graph_edges_total gauge\n")
+		fmt.Fprintf(w, "treesync_graph_edges_total %d\n", gov.TotalEdges)
+		fmt.Fprintf(w, "# HELP treesync_graph_edges_active Active enabled edges in GraphSync topology\n")
+		fmt.Fprintf(w, "# TYPE treesync_graph_edges_active gauge\n")
+		fmt.Fprintf(w, "treesync_graph_edges_active %d\n", gov.ActiveEdges)
+		fmt.Fprintf(w, "# HELP treesync_graph_subgraphs_total Connected subgraph count in GraphSync topology\n")
+		fmt.Fprintf(w, "# TYPE treesync_graph_subgraphs_total gauge\n")
+		fmt.Fprintf(w, "treesync_graph_subgraphs_total %d\n", gov.TotalSubgraphs)
+		fmt.Fprintf(w, "# HELP treesync_graph_edge_ws_connected Whether a GraphSync edge WebSocket tunnel is connected (1=up, 0=down)\n")
+		fmt.Fprintf(w, "# TYPE treesync_graph_edge_ws_connected gauge\n")
+		for _, ev := range gov.Edges {
+			if ev.Edge == nil {
+				continue
+			}
+			wsVal := 0
+			if ev.WSConnected {
+				wsVal = 1
+			}
+			fmt.Fprintf(w, "treesync_graph_edge_ws_connected{edge=%s,source=%s,target=%s,status=%s} %d\n",
+				promLabelEscape(ev.Edge.ID), promLabelEscape(ev.Edge.SourceNodeID), promLabelEscape(ev.Edge.TargetNodeID), promLabelEscape(ev.Status), wsVal)
+		}
+		fmt.Fprintf(w, "# HELP treesync_graph_edge_push_cursor Latest committed outbox push cursor per GraphSync edge\n")
+		fmt.Fprintf(w, "# TYPE treesync_graph_edge_push_cursor gauge\n")
+		for _, ev := range gov.Edges {
+			if ev.Edge != nil {
+				fmt.Fprintf(w, "treesync_graph_edge_push_cursor{edge=%s} %d\n", promLabelEscape(ev.Edge.ID), ev.PushCursor)
+			}
+		}
+	}
 	fmt.Fprintf(w, "# HELP treesync_schema_extra_cols_dropped_total Cumulative missing target columns stripped under IGNORE_EXTRA_COLS per node\n")
 	fmt.Fprintf(w, "# TYPE treesync_schema_extra_cols_dropped_total counter\n")
 	for _, n := range ov.Nodes {
-		fmt.Fprintf(w, "treesync_schema_extra_cols_dropped_total{node=%q} %d\n", n.NodeID, n.SchemaExtraColsDroppedTotal)
+		fmt.Fprintf(w, "treesync_schema_extra_cols_dropped_total{node=%s} %d\n", promLabelEscape(n.NodeID), n.SchemaExtraColsDroppedTotal)
 	}
 	fmt.Fprintf(w, "# HELP treesync_raw_capture_paused_no_rules Whether trigger_outbox raw capture draining is paused because no sync rules are configured (1=paused, 0=active)\n")
 	fmt.Fprintf(w, "# TYPE treesync_raw_capture_paused_no_rules gauge\n")
@@ -431,12 +597,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		if n.RawCapturePausedNoRules {
 			pausedVal = 1
 		}
-		fmt.Fprintf(w, "treesync_raw_capture_paused_no_rules{node=%q} %d\n", n.NodeID, pausedVal)
+		fmt.Fprintf(w, "treesync_raw_capture_paused_no_rules{node=%s} %d\n", promLabelEscape(n.NodeID), pausedVal)
 	}
 	fmt.Fprintf(w, "# HELP treesync_raw_capture_unmatched_discarded_total Cumulative raw capture rows discarded for tables without any configured sync rule per node\n")
 	fmt.Fprintf(w, "# TYPE treesync_raw_capture_unmatched_discarded_total counter\n")
 	for _, n := range ov.Nodes {
-		fmt.Fprintf(w, "treesync_raw_capture_unmatched_discarded_total{node=%q} %d\n", n.NodeID, n.RawCaptureUnmatchedDiscarded)
+		fmt.Fprintf(w, "treesync_raw_capture_unmatched_discarded_total{node=%s} %d\n", promLabelEscape(n.NodeID), n.RawCaptureUnmatchedDiscarded)
 	}
 	if root := s.mgr.RootAgent(); root != nil {
 		openCount := len(root.CircuitBreaker().OpenPeers())
@@ -542,7 +708,10 @@ func (s *Server) handleResolveHistoryGap(w http.ResponseWriter, r *http.Request)
 		HistoryComplete  *bool  `json:"history_complete,omitempty"`
 		ExpectedRevision *int64 `json:"expected_revision,omitempty"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if _, err := decodeOptionalJSON(r, &body); err != nil {
+		writeDecodeErr(w, err, "")
+		return
+	}
 	if err := s.mgr.ResolveHistoryGapWithNote(r.Context(), nodeID, gapID, body.Note, body.HistoryComplete, body.ExpectedRevision); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -565,8 +734,13 @@ func (s *Server) handleRebuildHistoryGap(w http.ResponseWriter, r *http.Request)
 	nodeID := r.PathValue("nodeId")
 	gapID := r.PathValue("gapId")
 	var opts cluster.GapRebuildOptions
-	_ = json.NewDecoder(r.Body).Decode(&opts)
-	job, err := s.mgr.RebuildHistoryGap(r.Context(), nodeID, gapID, opts)
+	if _, err := decodeOptionalJSON(r, &opts); err != nil {
+		writeDecodeErr(w, err, "")
+		return
+	}
+	opCtx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+	defer cancel()
+	job, err := s.mgr.RebuildHistoryGap(opCtx, nodeID, gapID, opts)
 	if err != nil {
 		if job != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -649,19 +823,27 @@ func (s *Server) handleRunGC(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		NodeID string `json:"node_id,omitempty"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if _, err := decodeOptionalJSON(r, &body); err != nil {
+		writeDecodeErr(w, err, "")
+		return
+	}
 
 	agent := s.mgr.RootAgent()
-	if body.NodeID != "" {
-		if a, ok := s.mgr.GetAgent(body.NodeID); ok {
-			agent = a
+	if nid := strings.TrimSpace(body.NodeID); nid != "" {
+		a, ok := s.mgr.GetAgent(nid)
+		if !ok {
+			writeErr(w, http.StatusNotFound, fmt.Errorf("local agent %q not found on this console node", nid))
+			return
 		}
+		agent = a
 	}
 	if agent == nil {
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("target agent unavailable"))
 		return
 	}
-	rep, err := agent.RunSidecarGC(r.Context())
+	gcCtx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	rep, err := agent.RunSidecarGC(gcCtx)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -684,10 +866,14 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 	var node topology.Node
 	if err := json.NewDecoder(r.Body).Decode(&node); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeDecodeErr(w, err, "")
 		return
 	}
 	if err := validateEndpointURL(node.Endpoint); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := validateBastionAPIInput(node.Bastion); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -715,9 +901,9 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeDecodeErr(w, err, "")
 		return
 	}
 	var rawFields map[string]json.RawMessage
@@ -731,6 +917,10 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := validateEndpointURL(patch.Endpoint); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := validateBastionAPIInput(patch.Bastion); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -843,7 +1033,6 @@ func (s *Server) handleConfigPublishStatus(w http.ResponseWriter, _ *http.Reques
 
 func (s *Server) handleNetworkMatrix(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.mgr.Config()
-	nodes := cfg.Topology.AllSorted()
 	type cell struct {
 		FromID         string `json:"from_id"`
 		ToID           string `json:"to_id"`
@@ -851,6 +1040,33 @@ func (s *Server) handleNetworkMatrix(w http.ResponseWriter, _ *http.Request) {
 		RequireBastion bool   `json:"require_bastion"`
 		Reason         string `json:"reason"`
 	}
+	if cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+		gNodes := cfg.Graph.AllNodesSorted()
+		nodes := make([]*topology.Node, 0, len(gNodes))
+		for _, gn := range gNodes {
+			nodes = append(nodes, gn.ToLegacyNode())
+		}
+		var matrix []cell
+		for _, a := range gNodes {
+			for _, b := range gNodes {
+				dec := cfg.Graph.CheckZonePolicy(a.ID, b.ID)
+				matrix = append(matrix, cell{
+					FromID:         a.ID,
+					ToID:           b.ID,
+					Allowed:        dec.Allowed,
+					RequireBastion: dec.RequireBastion,
+					Reason:         dec.Reason,
+				})
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"nodes": nodes, "matrix": matrix})
+		return
+	}
+	if cfg == nil || cfg.Topology == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"nodes": []*topology.Node{}, "matrix": []cell{}})
+		return
+	}
+	nodes := cfg.Topology.AllSorted()
 	var matrix []cell
 	for _, a := range nodes {
 		for _, b := range nodes {
@@ -869,9 +1085,14 @@ func (s *Server) handleNetworkMatrix(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleListRules(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.mgr.Config()
+	list := cfg.Rules
+	if list == nil {
+		list = []*rules.SyncRule{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version": cfg.Version,
-		"rules":   cfg.Rules,
+		"mode":    cfg.Mode,
+		"rules":   list,
 	})
 }
 
@@ -1034,7 +1255,7 @@ func (s *Server) handleListTables(w http.ResponseWriter, r *http.Request) {
 		if rule, ok := root.Engine.GetRule(ts.Name); ok && rule != nil {
 			tm.MatchedRuleID = rule.ID
 			tm.MatchedRuleName = rule.Name
-			tm.IsWildcardMatch = rule.IsWildcard()
+			tm.IsWildcardMatch = rule.IsWildcard() || rule.DeclaredRuleID != ""
 		}
 		out = append(out, tm)
 	}
@@ -1055,6 +1276,10 @@ func (s *Server) handleTriggerSync(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTriggerSnapshot(w http.ResponseWriter, r *http.Request) {
+	if cfg := s.mgr.Config(); cfg != nil && cfg.IsGraphMode() {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("tree snapshot bootstrap is not supported in graph mode; use POST /api/v1/graph/edges/{edgeId}/bootstrap"))
+		return
+	}
 	var body struct {
 		TableName    string `json:"table_name"`
 		SourceNodeID string `json:"source_node_id"`
@@ -1071,7 +1296,9 @@ func (s *Server) handleTriggerSnapshot(w http.ResponseWriter, r *http.Request) {
 			body.SourceNodeID = "group-hq"
 		}
 	}
-	n, err := s.mgr.BootstrapSnapshot(r.Context(), body.TableName, body.SourceNodeID, body.TargetNodeID)
+	opCtx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+	defer cancel()
+	n, err := s.mgr.BootstrapSnapshot(opCtx, body.TableName, body.SourceNodeID, body.TargetNodeID)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if server.IsSnapshotClockDrift(err) {
@@ -1111,6 +1338,9 @@ func (s *Server) resolveBootstrapEndpoints(body *bootstrapRequestBody) (*server.
 		return nil, nil, server.WholeDBBootstrapOptions{}, http.StatusBadRequest, fmt.Errorf("存量初始化需在源节点「%s」所在的控制面发起（当前控制面所在节点不支持代理拉取远端库）", body.SourceNodeID)
 	}
 	cfg := s.mgr.Config()
+	if cfg == nil || cfg.IsGraphMode() || cfg.Topology == nil {
+		return nil, nil, server.WholeDBBootstrapOptions{}, http.StatusBadRequest, fmt.Errorf("树形整库初始化不适用于自由图拓扑模式，请在对应连线上使用「边级存量初始化」(POST /api/v1/graph/edges/{edgeId}/bootstrap)")
+	}
 	tgtNode, ok := cfg.Topology.Get(body.TargetNodeID)
 	if !ok {
 		return nil, nil, server.WholeDBBootstrapOptions{}, http.StatusNotFound, fmt.Errorf("target node %q not found", body.TargetNodeID)
@@ -1136,7 +1366,9 @@ func (s *Server) handleBootstrapPreview(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, code, err)
 		return
 	}
-	preview, err := srcAgent.PreviewBootstrapToTarget(r.Context(), tgtNode, opts)
+	opCtx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	preview, err := srcAgent.PreviewBootstrapToTarget(opCtx, tgtNode, opts)
 	if err != nil {
 		var verErr *engine.BootstrapVersionMismatchError
 		if errors.As(err, &verErr) {
@@ -1160,7 +1392,9 @@ func (s *Server) handleBootstrapWholeDB(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, code, err)
 		return
 	}
-	rep, err := srcAgent.PushWholeDatabaseToTargetWithOptions(r.Context(), tgtNode, opts)
+	opCtx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+	defer cancel()
+	rep, err := srcAgent.PushWholeDatabaseToTargetWithOptions(opCtx, tgtNode, opts)
 	if err != nil {
 		var verErr *engine.BootstrapVersionMismatchError
 		if errors.As(err, &verErr) {
@@ -1178,7 +1412,10 @@ func (s *Server) handleDiscoverSchema(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		NodeID string `json:"node_id,omitempty"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if _, err := decodeOptionalJSON(r, &body); err != nil {
+		writeDecodeErr(w, err, "")
+		return
+	}
 
 	cfg := s.mgr.Config()
 	root := s.mgr.RootAgent()
@@ -1193,46 +1430,161 @@ func (s *Server) handleDiscoverSchema(w http.ResponseWriter, r *http.Request) {
 			}
 			reports = append(reports, rep)
 		} else if root != nil && cfg != nil {
-			tgt, ok := cfg.Topology.Get(body.NodeID)
-			if !ok {
-				writeErr(w, http.StatusNotFound, fmt.Errorf("node %q not found", body.NodeID))
-				return
+			if cfg.IsGraphMode() && cfg.Graph != nil {
+				gn, ok := cfg.Graph.GetNode(body.NodeID)
+				if !ok || gn == nil {
+					writeErr(w, http.StatusNotFound, fmt.Errorf("node %q not found", body.NodeID))
+					return
+				}
+				var me *topology.Node
+				if rgn, ok := cfg.Graph.GetNode(root.Engine.NodeID()); ok && rgn != nil {
+					me = rgn.ToLegacyNode()
+				}
+				rep, err := root.Client.TriggerRemoteSchemaDiscover(r.Context(), nil, gn.ToLegacyNode(), me)
+				if err != nil {
+					writeErr(w, http.StatusBadGateway, err)
+					return
+				}
+				reports = append(reports, *rep)
+			} else if cfg.Topology != nil {
+				tgt, ok := cfg.Topology.Get(body.NodeID)
+				if !ok {
+					writeErr(w, http.StatusNotFound, fmt.Errorf("node %q not found", body.NodeID))
+					return
+				}
+				me, _ := cfg.Topology.Get(root.Engine.NodeID())
+				rep, err := root.Client.TriggerRemoteSchemaDiscover(r.Context(), cfg.Topology, tgt, me)
+				if err != nil {
+					writeErr(w, http.StatusBadGateway, err)
+					return
+				}
+				reports = append(reports, *rep)
 			}
-			me, _ := cfg.Topology.Get(root.Engine.NodeID())
-			rep, err := root.Client.TriggerRemoteSchemaDiscover(r.Context(), cfg.Topology, tgt, me)
-			if err != nil {
-				writeErr(w, http.StatusBadGateway, err)
-				return
-			}
-			reports = append(reports, *rep)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"reports": reports})
 		return
 	}
 
-	// Discover across all online nodes
-	if cfg != nil && cfg.Topology != nil {
+	// Discover across all online nodes concurrently with bounded fan-out (sem 16)
+	type discTarget struct {
+		nodeID string
+		topo   *topology.Topology
+		tgt    *topology.Node
+		me     *topology.Node
+	}
+	var targets []discTarget
+	if cfg != nil && cfg.IsGraphMode() && cfg.Graph != nil {
+		var me *topology.Node
+		if root != nil {
+			if rgn, ok := cfg.Graph.GetNode(root.Engine.NodeID()); ok && rgn != nil {
+				me = rgn.ToLegacyNode()
+			}
+		}
+		for _, gn := range cfg.Graph.AllNodesSorted() {
+			if !gn.Online {
+				continue
+			}
+			targets = append(targets, discTarget{nodeID: gn.ID, tgt: gn.ToLegacyNode(), me: me})
+		}
+	} else if cfg != nil && cfg.Topology != nil {
+		var me *topology.Node
+		if root != nil {
+			me, _ = cfg.Topology.Get(root.Engine.NodeID())
+		}
 		for _, n := range cfg.Topology.AllSorted() {
 			if !n.Online {
 				continue
 			}
-			if agent, ok := s.mgr.GetAgent(n.ID); ok {
-				if rep, err := agent.DiscoverSchema(r.Context()); err == nil {
-					reports = append(reports, rep)
-				}
-			} else if root != nil {
-				me, _ := cfg.Topology.Get(root.Engine.NodeID())
-				if rep, err := root.Client.TriggerRemoteSchemaDiscover(r.Context(), cfg.Topology, n, me); err == nil && rep != nil {
-					reports = append(reports, *rep)
-				}
-			}
+			targets = append(targets, discTarget{nodeID: n.ID, topo: cfg.Topology, tgt: n, me: me})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"reports": reports})
+	results := make([]*model.SchemaDiscoveryReport, len(targets))
+	errMap := make(map[string]string)
+	var errMu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+	for i, dt := range targets {
+		if r.Context().Err() != nil {
+			break
+		}
+		if agent, ok := s.mgr.GetAgent(dt.nodeID); ok {
+			if rep, err := agent.DiscoverSchema(r.Context()); err == nil {
+				cp := rep
+				results[i] = &cp
+			} else {
+				errMu.Lock()
+				errMap[dt.nodeID] = err.Error()
+				errMu.Unlock()
+			}
+			continue
+		}
+		if root == nil || dt.tgt == nil || dt.tgt.Endpoint == "" {
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-r.Context().Done():
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, t discTarget) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			rCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			defer cancel()
+			if rep, err := root.Client.TriggerRemoteSchemaDiscover(rCtx, t.topo, t.tgt, t.me); err == nil && rep != nil {
+				results[idx] = rep
+			} else if err != nil {
+				errMu.Lock()
+				errMap[t.nodeID] = err.Error()
+				errMu.Unlock()
+			}
+		}(i, dt)
+	}
+	wg.Wait()
+	for _, rep := range results {
+		if rep != nil {
+			reports = append(reports, *rep)
+		}
+	}
+	resp := map[string]any{"reports": reports}
+	if len(errMap) > 0 {
+		resp["errors"] = errMap
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func isForbiddenSystemTable(table string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(table)), "_sync_")
+}
+
+func resolveLocalWorkbenchRule(ctx context.Context, agent *server.NodeAgent, nodeID, table string) (*rules.SyncRule, string, bool) {
+	if rule, exists := agent.Engine.GetRule(table); exists && rule != nil {
+		return rule, rule.PrimaryKey, true
+	}
+	cfg := agent.Engine.Config()
+	if cfg == nil || !cfg.IsGraphMode() || cfg.Graph == nil {
+		return nil, "", false
+	}
+	for _, inView := range cfg.Graph.LogicalInEdges(nodeID) {
+		if inView.Edge == nil || !inView.Edge.Enabled {
+			continue
+		}
+		eff := rules.ResolveEffectiveEdgeRules(inView.Edge, cfg.RuleTemplates, cfg.EdgeBindings)
+		if er, matched := rules.MatchEdgeTargetRule(eff, table); matched && er != nil {
+			pk := er.EffectiveTargetPKFor(er.PrimaryKey)
+			if pk == "" {
+				if intro, ok := agent.Engine.DB().(storage.SchemaIntrospectAdapter); ok {
+					if sch, err := intro.GetTableSchema(ctx, table); err == nil && sch != nil && len(sch.PrimaryKeys) > 0 {
+						pk = strings.Join(sch.PrimaryKeys, ",")
+					}
+				}
+			}
+			rule := er.ToSyncRule(table, pk)
+			return rule, rule.PrimaryKey, true
+		}
+	}
+	return nil, "", false
 }
 
 func (s *Server) queryWorkbenchTable(ctx context.Context, nodeID, table string, req transport.RemoteTableRowsQuery) (*transport.RemoteTableRowsResponse, int, error) {
@@ -1242,11 +1594,13 @@ func (s *Server) queryWorkbenchTable(ctx context.Context, nodeID, table string, 
 	req.Table = table
 	req.Limit = storage.NormalizePageLimit(req.Limit)
 	if agent, ok := s.mgr.GetAgent(nodeID); ok {
-		rule, exists := agent.Engine.GetRule(table)
+		rule, pkCol, exists := resolveLocalWorkbenchRule(ctx, agent, nodeID, table)
 		if !exists || rule == nil {
 			return nil, http.StatusForbidden, fmt.Errorf("table %q is not configured in sync rules", table)
 		}
-		pkCol := rule.PrimaryKey
+		if pkCol == "" {
+			return nil, http.StatusBadRequest, fmt.Errorf("table %q primary key could not be resolved", table)
+		}
 		cols, _ := agent.Engine.DB().GetTableColumns(ctx, table)
 		page, err := storage.QueryTablePage(ctx, agent.Engine.DB(), storage.TablePageQuery{
 			TableName:  table,
@@ -1285,15 +1639,35 @@ func (s *Server) queryWorkbenchTable(ctx context.Context, nodeID, table string, 
 			TotalApprox:   page.TotalApprox,
 		}, http.StatusOK, nil
 	}
-	// Remote multi-server federation: proxy authenticated paginated query to target node
+	// Remote multi-server federation: proxy authenticated paginated query to target node (Tree or Graph mode)
 	root := s.mgr.RootAgent()
 	cfg := s.mgr.Config()
-	tgt, ok := cfg.Topology.Get(nodeID)
-	if !ok || root == nil {
+	if root == nil || cfg == nil {
 		return nil, http.StatusNotFound, fmt.Errorf("node %q not found", nodeID)
 	}
-	me, _ := cfg.Topology.Get(root.Engine.NodeID())
-	resp, err := root.Client.FetchRemoteTableRowsPage(ctx, cfg.Topology, tgt, me, req)
+	var (
+		topo    *topology.Topology
+		tgt, me *topology.Node
+		ok      bool
+	)
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		var gn *topology.GraphNode
+		gn, ok = cfg.Graph.GetNode(nodeID)
+		if ok && gn != nil {
+			tgt = gn.ToLegacyNode()
+			if rgn, rok := cfg.Graph.GetNode(root.Engine.NodeID()); rok && rgn != nil {
+				me = rgn.ToLegacyNode()
+			}
+		}
+	} else if cfg.Topology != nil {
+		topo = cfg.Topology
+		tgt, ok = cfg.Topology.Get(nodeID)
+		me, _ = cfg.Topology.Get(root.Engine.NodeID())
+	}
+	if !ok || tgt == nil {
+		return nil, http.StatusNotFound, fmt.Errorf("node %q not found", nodeID)
+	}
+	resp, err := root.Client.FetchRemoteTableRowsPage(ctx, topo, tgt, me, req)
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
@@ -1320,6 +1694,10 @@ func (s *Server) handleWorkbenchQuery(w http.ResponseWriter, r *http.Request) {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
 			maxCellLen = parsed
 		}
+	}
+	// Cap untruncated or oversized cell queries (>4096 runes) to <= 20 rows per page to prevent RAM spikes on wide TEXT/BLOB tables.
+	if (maxCellLen == 0 || maxCellLen > 4096) && (limit <= 0 || limit > 20) {
+		limit = 20
 	}
 
 	resp, code, err := s.queryWorkbenchTable(r.Context(), nodeID, table, transport.RemoteTableRowsQuery{
@@ -1390,7 +1768,14 @@ func (s *Server) handleWorkbenchGetRow(w http.ResponseWriter, r *http.Request) {
 		out["owner_mode"] = resp.OwnerMode
 	}
 	if resp.RowOwners != nil {
-		if owner := resp.RowOwners[pkVal]; owner != "" {
+		owner := ""
+		if len(resp.RowKeys) > 0 {
+			owner = resp.RowOwners[resp.RowKeys[0]]
+		}
+		if owner == "" {
+			owner = resp.RowOwners[pkVal]
+		}
+		if owner != "" {
 			out["owner_node_id"] = owner
 		}
 	}
@@ -1446,12 +1831,15 @@ func (s *Server) handleWorkbenchUpsert(w http.ResponseWriter, r *http.Request) {
 	}
 	model.NormalizeJSONMap(row)
 	if agent, ok := s.mgr.GetAgent(nodeID); ok {
-		rule, exists := agent.Engine.GetRule(table)
+		rule, pkCol, exists := resolveLocalWorkbenchRule(r.Context(), agent, nodeID, table)
 		if !exists || rule == nil {
 			writeErr(w, http.StatusForbidden, fmt.Errorf("table %q is not configured in sync rules", table))
 			return
 		}
-		pkCol := rule.PrimaryKey
+		if pkCol == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("table %q primary key could not be resolved", table))
+			return
+		}
 		if err := agent.Engine.DB().DirectUpsertRow(r.Context(), table, pkCol, row); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -1465,13 +1853,33 @@ func (s *Server) handleWorkbenchUpsert(w http.ResponseWriter, r *http.Request) {
 	}
 	root := s.mgr.RootAgent()
 	cfg := s.mgr.Config()
-	tgt, ok := cfg.Topology.Get(nodeID)
-	if !ok || root == nil {
+	if root == nil || cfg == nil {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("node %q not found", nodeID))
 		return
 	}
-	me, _ := cfg.Topology.Get(root.Engine.NodeID())
-	if err := root.Client.UpsertRemoteTableRow(r.Context(), cfg.Topology, tgt, me, table, row); err != nil {
+	var (
+		topo    *topology.Topology
+		tgt, me *topology.Node
+		ok      bool
+	)
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		if gn, gok := cfg.Graph.GetNode(nodeID); gok && gn != nil {
+			ok = true
+			tgt = gn.ToLegacyNode()
+			if rgn, rok := cfg.Graph.GetNode(root.Engine.NodeID()); rok && rgn != nil {
+				me = rgn.ToLegacyNode()
+			}
+		}
+	} else if cfg.Topology != nil {
+		topo = cfg.Topology
+		tgt, ok = cfg.Topology.Get(nodeID)
+		me, _ = cfg.Topology.Get(root.Engine.NodeID())
+	}
+	if !ok || tgt == nil {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("node %q not found", nodeID))
+		return
+	}
+	if err := root.Client.UpsertRemoteTableRow(r.Context(), topo, tgt, me, table, row); err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
@@ -1490,12 +1898,15 @@ func (s *Server) handleWorkbenchDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if agent, ok := s.mgr.GetAgent(nodeID); ok {
-		rule, exists := agent.Engine.GetRule(table)
+		rule, pkCol, exists := resolveLocalWorkbenchRule(r.Context(), agent, nodeID, table)
 		if !exists || rule == nil {
 			writeErr(w, http.StatusForbidden, fmt.Errorf("table %q is not configured in sync rules", table))
 			return
 		}
-		pkCol := rule.PrimaryKey
+		if pkCol == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("table %q primary key could not be resolved", table))
+			return
+		}
 		if err := agent.Engine.DB().DirectDeleteRow(r.Context(), table, pkCol, pk); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
@@ -1509,13 +1920,33 @@ func (s *Server) handleWorkbenchDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	root := s.mgr.RootAgent()
 	cfg := s.mgr.Config()
-	tgt, ok := cfg.Topology.Get(nodeID)
-	if !ok || root == nil {
+	if root == nil || cfg == nil {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("node %q not found", nodeID))
 		return
 	}
-	me, _ := cfg.Topology.Get(root.Engine.NodeID())
-	if err := root.Client.DeleteRemoteTableRow(r.Context(), cfg.Topology, tgt, me, table, pk); err != nil {
+	var (
+		topo    *topology.Topology
+		tgt, me *topology.Node
+		ok      bool
+	)
+	if cfg.IsGraphMode() && cfg.Graph != nil {
+		if gn, gok := cfg.Graph.GetNode(nodeID); gok && gn != nil {
+			ok = true
+			tgt = gn.ToLegacyNode()
+			if rgn, rok := cfg.Graph.GetNode(root.Engine.NodeID()); rok && rgn != nil {
+				me = rgn.ToLegacyNode()
+			}
+		}
+	} else if cfg.Topology != nil {
+		topo = cfg.Topology
+		tgt, ok = cfg.Topology.Get(nodeID)
+		me, _ = cfg.Topology.Get(root.Engine.NodeID())
+	}
+	if !ok || tgt == nil {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("node %q not found", nodeID))
+		return
+	}
+	if err := root.Client.DeleteRemoteTableRow(r.Context(), topo, tgt, me, table, pk); err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
@@ -1535,7 +1966,10 @@ func (s *Server) handleSimulateConflict(w http.ResponseWriter, r *http.Request) 
 	var body struct {
 		Scenario string `json:"scenario"` // "manual_finance" | "field_merge_order"
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if _, err := decodeOptionalJSON(r, &body); err != nil {
+		writeDecodeErr(w, err, "")
+		return
+	}
 	if body.Scenario == "" {
 		body.Scenario = "manual_finance"
 	}
@@ -1608,7 +2042,10 @@ func (s *Server) handleInjectDrift(w http.ResponseWriter, r *http.Request) {
 		TargetNodeID string `json:"target_node_id"`
 		TableName    string `json:"table_name"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if _, err := decodeOptionalJSON(r, &body); err != nil {
+		writeDecodeErr(w, err, "")
+		return
+	}
 	if body.TargetNodeID == "" {
 		body.TargetNodeID = "station-e1"
 	}
@@ -1731,6 +2168,9 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 func (s *Server) resolveReconcileRunner(sourceNodeID, targetNodeID string) (*server.NodeAgent, *topology.Node, *topology.Node, int, error) {
 	cfg := s.mgr.Config()
 	root := s.mgr.RootAgent()
+	if cfg != nil && cfg.IsGraphMode() {
+		return nil, nil, nil, http.StatusBadRequest, fmt.Errorf("当前为自由多子图拓扑模式，请使用「按同步边对账 (Graph)」选择任意同步边进行 Merkle v2 对账与修复")
+	}
 	if cfg == nil || cfg.Topology == nil || root == nil {
 		return nil, nil, nil, http.StatusInternalServerError, fmt.Errorf("集群配置或本地节点服务尚未就绪")
 	}
@@ -1808,14 +2248,16 @@ func (s *Server) handleReconcileCompare(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, code, err)
 		return
 	}
+	opCtx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
 	if body.Paged {
 		s.writePagedAudit(w, r, func(file *server.AuditDetails) ([]*model.AuditReport, any, error) {
-			report, err := runner.CompareNodesWithDetails(r.Context(), body.TableName, srcNode, tgtNode, file)
+			report, err := runner.CompareNodesWithDetails(opCtx, body.TableName, srcNode, tgtNode, file)
 			return []*model.AuditReport{report}, report, err
 		})
 		return
 	}
-	report, err := runner.CompareNodes(r.Context(), body.TableName, srcNode, tgtNode)
+	report, err := runner.CompareNodes(opCtx, body.TableName, srcNode, tgtNode)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -1850,14 +2292,16 @@ func (s *Server) handleReconcileRepair(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, code, err)
 		return
 	}
-	report, bd, err := runner.RepairNodesBatch(r.Context(), body.TableName, srcNode, tgtNode, validatedMode, body.RepairID, body.MaxPages)
+	opCtx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+	defer cancel()
+	report, bd, err := runner.RepairNodesBatch(opCtx, body.TableName, srcNode, tgtNode, validatedMode, body.RepairID, body.MaxPages)
 	if err != nil {
 		if writeRepairStorageError(w, err) {
 			return
 		}
 		code := http.StatusInternalServerError
 		var peerErr *transport.PeerHTTPError
-		if errors.Is(err, server.ErrSidecarCapacity) || storage.IsCapacityError(err) ||
+		if errors.Is(err, storage.ErrLeaseFenced) || errors.Is(err, server.ErrSidecarCapacity) || storage.IsCapacityError(err) ||
 			(errors.As(err, &peerErr) && peerErr.ErrorCode == transport.SidecarCapacityCode) {
 			code = http.StatusServiceUnavailable
 		}
@@ -1911,9 +2355,11 @@ func (s *Server) handleReconcileCompareDB(w http.ResponseWriter, r *http.Request
 		writeErr(w, code, err)
 		return
 	}
+	opCtx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+	defer cancel()
 	if body.Paged {
 		s.writePagedAudit(w, r, func(file *server.AuditDetails) ([]*model.AuditReport, any, error) {
-			report, err := runner.CompareWholeDatabaseWithDetails(r.Context(), srcNode, tgtNode, file)
+			report, err := runner.CompareWholeDatabaseWithDetails(opCtx, srcNode, tgtNode, file)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1925,7 +2371,7 @@ func (s *Server) handleReconcileCompareDB(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
-	report, err := runner.CompareWholeDatabaseBetween(r.Context(), srcNode, tgtNode)
+	report, err := runner.CompareWholeDatabaseBetween(opCtx, srcNode, tgtNode)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -1954,12 +2400,20 @@ func (s *Server) handleReconcileRepairDB(w http.ResponseWriter, r *http.Request)
 		writeErr(w, code, err)
 		return
 	}
-	report, err := runner.RepairWholeDatabaseBetweenWithID(r.Context(), srcNode, tgtNode, validatedMode, body.RepairID)
+	opCtx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
+	defer cancel()
+	report, err := runner.RepairWholeDatabaseBetweenWithID(opCtx, srcNode, tgtNode, validatedMode, body.RepairID)
 	if err != nil {
 		if writeRepairStorageError(w, err) {
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, err)
+		code := http.StatusInternalServerError
+		var peerErr *transport.PeerHTTPError
+		if errors.Is(err, server.ErrSidecarCapacity) || storage.IsCapacityError(err) || errors.Is(err, storage.ErrLeaseFenced) ||
+			(errors.As(err, &peerErr) && peerErr.ErrorCode == transport.SidecarCapacityCode) {
+			code = http.StatusServiceUnavailable
+		}
+		writeErr(w, code, err)
 		return
 	}
 	if report != nil && report.TotalAppliedRows > 0 {
@@ -2057,18 +2511,114 @@ func (s *Server) handleGetDLQDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRetryAllDLQ(w http.ResponseWriter, r *http.Request) {
-	items := s.mgr.ListAllDLQ(r.Context(), "PENDING")
-	retried := 0
-	var errs []string
-	for _, item := range items {
-		if err := s.mgr.RetryDLQ(r.Context(), item.NodeID, item.DLQID); err != nil {
-			errs = append(errs, fmt.Sprintf("%s/%s: %v", item.NodeID, item.DLQID, err))
-		} else {
-			retried++
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	// Paginate per-node (directSingle) without fetching heavy event payloads so backlogs >1,000
+	// are NOT silently truncated at MaxAuditQueryWindow and O(P^2) multi-node RPC fan-out is eliminated.
+	var nodeIDs []string
+	if cfg := s.mgr.Config(); cfg != nil {
+		if cfg.IsGraphMode() && cfg.Graph != nil {
+			for _, n := range cfg.Graph.AllNodesSorted() {
+				if n != nil {
+					nodeIDs = append(nodeIDs, n.ID)
+				}
+			}
+		} else if cfg.Topology != nil {
+			for _, n := range cfg.Topology.AllSorted() {
+				if n != nil {
+					nodeIDs = append(nodeIDs, n.ID)
+				}
+			}
 		}
 	}
+	if len(nodeIDs) == 0 {
+		nodeIDs = []string{"ALL"}
+	}
+	const (
+		pageSize     = 200
+		maxBatch     = 10000
+		maxErrDetail = 200
+	)
+	itemsByNode := make(map[string][]cluster.ClusterDLQItem)
+	totalItems := 0
+	var errs []string
+	seenQueryErr := make(map[string]bool)
+	for _, nid := range nodeIDs {
+		for page := 1; page <= 50 && totalItems < maxBatch; page++ {
+			if ctx.Err() != nil {
+				break
+			}
+			res := s.mgr.QueryDLQPaged(ctx, nid, "PENDING", "", page, pageSize, false)
+			if page == 1 {
+				for _, nc := range res.Coverage.Nodes {
+					if nc.Status != "ok" && !seenQueryErr[nc.NodeID] {
+						seenQueryErr[nc.NodeID] = true
+						if len(errs) < maxErrDetail {
+							msg := nc.Error
+							if msg == "" {
+								msg = nc.Status
+							}
+							errs = append(errs, fmt.Sprintf("%s (query %s): %s", nc.NodeID, nc.Status, msg))
+						}
+					}
+				}
+			}
+			for _, it := range res.Items {
+				if totalItems >= maxBatch {
+					break
+				}
+				itemsByNode[it.NodeID] = append(itemsByNode[it.NodeID], it)
+				totalItems++
+			}
+			if !res.HasMore || len(res.Items) == 0 {
+				break
+			}
+		}
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	retried := 0
+	// Replay sequentially oldest-first within each node (preserving FK & causal order!) while parallelizing across nodes.
+	for _, list := range itemsByNode {
+		nodeItems := list
+		sort.Slice(nodeItems, func(i, j int) bool {
+			if !nodeItems[i].CreatedAt.Equal(nodeItems[j].CreatedAt) {
+				return nodeItems[i].CreatedAt.Before(nodeItems[j].CreatedAt)
+			}
+			return nodeItems[i].DLQID < nodeItems[j].DLQID
+		})
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			continue
+		}
+		wg.Add(1)
+		go func(batch []cluster.ClusterDLQItem) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			for _, item := range batch {
+				if ctx.Err() != nil {
+					return
+				}
+				itemCtx, itemCancel := context.WithTimeout(ctx, 15*time.Second)
+				err := s.mgr.RetryDLQ(itemCtx, item.NodeID, item.DLQID)
+				itemCancel()
+				mu.Lock()
+				if err != nil {
+					if len(errs) < maxErrDetail {
+						errs = append(errs, fmt.Sprintf("%s/%s: %v", item.NodeID, item.DLQID, err))
+					}
+				} else {
+					retried++
+				}
+				mu.Unlock()
+			}
+		}(nodeItems)
+	}
+	wg.Wait()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"total_pending": len(items),
+		"total_pending": totalItems,
 		"retried":       retried,
 		"errors":        errs,
 	})
@@ -2100,8 +2650,31 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func sanitizeClientError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var peerErr *transport.PeerHTTPError
+	if errors.As(err, &peerErr) {
+		body := strings.TrimSpace(peerErr.Body)
+		lower := strings.ToLower(body)
+		if strings.HasPrefix(lower, "<html") || strings.HasPrefix(lower, "<!doctype") || len(body) > 512 {
+			return fmt.Sprintf("peer %s returned HTTP %d", peerErr.PeerID, peerErr.StatusCode)
+		}
+	}
+	msg := err.Error()
+	if len(msg) > 1024 {
+		msg = msg[:1024] + "..."
+	}
+	return msg
+}
+
 func writeErr(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, map[string]string{"error": err.Error()})
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		status = http.StatusRequestEntityTooLarge
+	}
+	writeJSON(w, status, map[string]string{"error": sanitizeClientError(err)})
 }
 
 // ListenAndServe starts the console HTTP(S) server with hardened timeouts and blocks until context cancellation.
@@ -2114,12 +2687,15 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	if s.opts.TLSConfig != nil {
 		ln = tls.NewListener(ln, s.opts.TLSConfig.Clone())
 	}
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           s.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      120 * time.Second,
+		WriteTimeout:      0, // Long-running audits/snapshots/repairs are bound by per-handler request ctx deadlines
 		IdleTimeout:       90 * time.Second,
 	}
 	seedCtx, cancelSeed := context.WithCancel(ctx)
@@ -2127,22 +2703,45 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	if s.consoleAuthEnabled() && s.mgr != nil {
 		go func() {
 			defer close(seedDone)
-			ticker := time.NewTicker(150 * time.Millisecond)
-			defer ticker.Stop()
+			backoff := 150 * time.Millisecond
+			const maxBackoff = 5 * time.Second
+			timer := time.NewTimer(backoff)
+			defer timer.Stop()
 			for {
-				if root := s.mgr.RootAgent(); root == nil || root.IsLeader() {
+				root := s.mgr.RootAgent()
+				if root == nil || root.IsLeader() {
 					callCtx, callCancel := context.WithTimeout(seedCtx, 10*time.Second)
-					err := s.ensureDefaultAdminSeeded(callCtx)
+					runCtx := callCtx
+					canSeed := true
+					if root != nil {
+						runCtx, canSeed = root.LeaderWriteContext(callCtx)
+					}
+					var err error
+					if canSeed {
+						err = s.ensureDefaultAdminSeeded(runCtx)
+					}
 					callCancel()
-					if err == nil {
+					if canSeed && err == nil {
 						return
 					}
-					log.Printf("[TreeSync Auth] WARN: leader default admin seeding retry pending: %v", err)
+					if err != nil {
+						log.Printf("[TreeSync Auth] WARN: leader default admin seeding retry pending: %v", err)
+					}
+					if backoff < maxBackoff {
+						backoff *= 2
+						if backoff > maxBackoff {
+							backoff = maxBackoff
+						}
+					}
+				} else {
+					// Standby node: back off to 5s instead of spinning at 150ms indefinitely.
+					backoff = maxBackoff
 				}
+				timer.Reset(backoff)
 				select {
 				case <-seedCtx.Done():
 					return
-				case <-ticker.C:
+				case <-timer.C:
 				}
 			}
 		}()
@@ -2154,19 +2753,33 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 		<-seedDone
 	}()
 
+	serveDone := make(chan struct{})
 	shutDone := make(chan struct{})
 	go func() {
 		defer close(shutDone)
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = srv.Shutdown(shutCtx)
-		cancel()
+		select {
+		case <-ctx.Done():
+			// Phase 1 (7s): graceful shutdown for short in-flight requests.
+			shutCtx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+			shutErr := srv.Shutdown(shutCtx)
+			cancel()
+			// Phase 2 (3s): cancel long-running handler contexts (compare/repair/bootstrap) and wait
+			// briefly for them to unwind cleanly BEFORE force-closing sockets and releasing DB pools!
+			cancelBase()
+			if shutErr != nil {
+				drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				if err2 := srv.Shutdown(drainCtx); err2 != nil {
+					_ = srv.Close()
+				}
+				drainCancel()
+			}
+		case <-serveDone:
+		}
 	}()
 	err = srv.Serve(ln)
+	close(serveDone)
+	<-shutDone
 	if err == http.ErrServerClosed {
-		// Wait for srv.Shutdown() to finish draining active Control Plane write handlers
-		// BEFORE returning so main.go does not close DB handles mid-flight!
-		<-shutDone
 		return nil
 	}
 	return err

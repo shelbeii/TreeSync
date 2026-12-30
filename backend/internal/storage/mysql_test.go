@@ -60,6 +60,8 @@ func TestMySQLDedicatedMetaDBDDLsAndComments(t *testing.T) {
 		"_sync_config_store",
 		"_sync_users",
 		"_sync_sessions",
+		"_sync_leader_lease",
+		"_sync_schema_migrations",
 	}
 
 	// 1. Co-located mode (metaDB == "")

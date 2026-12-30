@@ -242,7 +242,11 @@ func openHandoffLog(ctx context.Context, db *storage.MySQLAdapter, source, bizDB
 	if err != nil {
 		return nil, err
 	}
-	stream, err := openBinlogStream(ctx, makeBinlogSyncerConfig(db, dsn, fence.ServerID, bizDB), source, pos, anchor)
+	syncerCfg, err := makeBinlogSyncerConfig(db, dsn, fence.ServerID, bizDB)
+	if err != nil {
+		return nil, err
+	}
+	stream, err := openBinlogStream(ctx, syncerCfg, source, pos, anchor)
 	if err != nil {
 		return nil, err
 	}
@@ -294,8 +298,18 @@ func readHandoffFence(ctx context.Context, conn *sql.Conn, source string, allowC
 	if actual != source {
 		return result, &storage.BinlogSourceMismatch{Expected: source, Actual: actual}
 	}
+	var rawVer string
+	_ = conn.QueryRowContext(ctx, `SELECT VERSION()`).Scan(&rawVer)
+	verInfo := storage.ParseMySQLVersion(rawVer)
+	// MySQL 8.0.26+ introduced skip_replica_start / log_replica_updates; older MySQL 8.0.x uses skip_slave_start / log_slave_updates.
+	skipReplicaVar := "skip_replica_start"
+	logReplicaVar := "log_replica_updates"
+	if verInfo.Major > 0 && (verInfo.Major < 8 || (verInfo.Major == 8 && verInfo.Minor == 0 && verInfo.Patch < 26)) {
+		skipReplicaVar = "skip_slave_start"
+		logReplicaVar = "log_slave_updates"
+	}
 	var fence, channelsOff, restartSafe, unfiltered, gtidOn, binaryLog, fullRows, logReplicaUpdates bool
-	err = conn.QueryRowContext(ctx, `SELECT @@GLOBAL.server_id, @@GLOBAL.gtid_executed, @@GLOBAL.super_read_only,
+	err = conn.QueryRowContext(ctx, fmt.Sprintf(`SELECT @@GLOBAL.server_id, @@GLOBAL.gtid_executed, @@GLOBAL.super_read_only,
 		@@GLOBAL.innodb_flush_log_at_trx_commit = 1,
 		(@@GLOBAL.performance_schema AND @@GLOBAL.read_only AND @@GLOBAL.persisted_globals_load
 			AND EXISTS (SELECT 1 FROM performance_schema.persisted_variables
@@ -305,11 +319,11 @@ func readHandoffFence(ctx context.Context, conn *sql.Conn, source string, allowC
 		NOT EXISTS (SELECT 1 FROM performance_schema.replication_connection_status WHERE SERVICE_STATE <> 'OFF')
 			AND NOT EXISTS (SELECT 1 FROM performance_schema.replication_applier_status WHERE SERVICE_STATE <> 'OFF')
 			AND NOT EXISTS (SELECT 1 FROM information_schema.plugins WHERE PLUGIN_NAME = 'group_replication'),
-		(@@GLOBAL.skip_replica_start OR NOT EXISTS (SELECT 1 FROM performance_schema.replication_connection_configuration)),
+		(@@GLOBAL.%s OR NOT EXISTS (SELECT 1 FROM performance_schema.replication_connection_configuration)),
 		NOT EXISTS (SELECT 1 FROM performance_schema.replication_applier_filters)
 			AND NOT EXISTS (SELECT 1 FROM performance_schema.replication_applier_global_filters),
 		@@GLOBAL.gtid_mode = 'ON', @@GLOBAL.log_bin,
-		(@@GLOBAL.binlog_format = 'ROW' AND @@GLOBAL.binlog_row_image = 'FULL'), @@GLOBAL.log_replica_updates`).
+		(@@GLOBAL.binlog_format = 'ROW' AND @@GLOBAL.binlog_row_image = 'FULL'), @@GLOBAL.%s`, skipReplicaVar, logReplicaVar)).
 		Scan(&result.ServerID, &result.Executed, &result.SuperReadOnly, &result.DurableCommit,
 			&fence, &channelsOff, &restartSafe, &unfiltered, &gtidOn, &binaryLog, &fullRows, &logReplicaUpdates)
 	if err != nil {
@@ -325,8 +339,14 @@ func readHandoffFence(ctx context.Context, conn *sql.Conn, source string, allowC
 		return result, fmt.Errorf("%w: %s requires GTID, ROW/FULL binlogs and log_replica_updates", errBinlogHandoff, source)
 	}
 	var include, exclude, statusGTIDs string
-	if err := conn.QueryRowContext(ctx, "SHOW BINARY LOG STATUS").Scan(&result.End.Name, &result.End.Pos, &include, &exclude, &statusGTIDs); err != nil {
-		return result, fmt.Errorf("%w: read binary log filters: %w", errBinlogHandoff, err)
+	primaryQuery, fallbackQuery := "SHOW MASTER STATUS", "SHOW BINARY LOG STATUS"
+	if verInfo.UseShowBinaryLogStatus {
+		primaryQuery, fallbackQuery = "SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"
+	}
+	if err := conn.QueryRowContext(ctx, primaryQuery).Scan(&result.End.Name, &result.End.Pos, &include, &exclude, &statusGTIDs); err != nil {
+		if fbErr := conn.QueryRowContext(ctx, fallbackQuery).Scan(&result.End.Name, &result.End.Pos, &include, &exclude, &statusGTIDs); fbErr != nil {
+			return result, fmt.Errorf("%w: read binary log filters: %w", errBinlogHandoff, errors.Join(err, fbErr))
+		}
 	}
 	if result.End.Name == "" || result.End.Pos < 4 || include != "" || exclude != "" || statusGTIDs != result.Executed {
 		return result, fmt.Errorf("%w: %s requires a stable, unfiltered binary log", errBinlogHandoff, source)

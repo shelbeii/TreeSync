@@ -18,6 +18,12 @@ import (
 
 var safeIdentRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
+// EdgeCheckpointKey encodes a SyncEdge ID into the _sync_checkpoints.peer_node_id namespace
+// without altering the existing composite primary key or colliding with legacy node IDs.
+func EdgeCheckpointKey(edgeID string) string {
+	return "edge:" + strings.TrimSpace(edgeID)
+}
+
 // ValidateIdentifier prevents SQL injection on dynamic table/column identifiers.
 func ValidateIdentifier(ident string) error {
 	if !safeIdentRe.MatchString(ident) {
@@ -146,23 +152,36 @@ func FilterColumnsForTargetWithDropped(row map[string]any, targetCols []string, 
 	if row == nil {
 		return nil, nil, nil
 	}
-	colSet := make(map[string]bool, len(targetCols))
+	colSet := make(map[string]struct{}, len(targetCols))
 	for _, c := range targetCols {
-		colSet[c] = true
+		colSet[c] = struct{}{}
 	}
-	filtered := make(map[string]any, len(row))
+	return FilterColumnsForTargetSetWithDropped(row, colSet, policy)
+}
+
+// FilterColumnsForTargetSetWithDropped is the zero-alloc fast path of FilterColumnsForTargetWithDropped
+// using a pre-built column set: when every column in row exists on target, row is returned directly without copying.
+func FilterColumnsForTargetSetWithDropped(row map[string]any, colSet map[string]struct{}, policy rules.SchemaMismatchPolicy) (map[string]any, []string, error) {
+	if row == nil {
+		return nil, nil, nil
+	}
 	var missing []string
-	for k, v := range row {
-		if colSet[k] {
-			filtered[k] = v
-		} else {
+	for k := range row {
+		if _, ok := colSet[k]; !ok {
 			missing = append(missing, k)
 		}
 	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		if policy == rules.SchemaSendToDLQ {
-			return nil, missing, fmt.Errorf("schema mismatch: target table missing columns %v", missing)
+	if len(missing) == 0 {
+		return row, nil, nil
+	}
+	sort.Strings(missing)
+	if policy == rules.SchemaSendToDLQ {
+		return nil, missing, fmt.Errorf("schema mismatch: target table missing columns %v", missing)
+	}
+	filtered := make(map[string]any, len(row)-len(missing))
+	for k, v := range row {
+		if _, ok := colSet[k]; ok {
+			filtered[k] = v
 		}
 	}
 	return filtered, missing, nil
@@ -189,6 +208,58 @@ func marshalJSON(v any) string {
 	return string(b)
 }
 
+// escapeRawJSONControlChars escapes raw unescaped ASCII control bytes (< 0x20) inside JSON string literals
+// so legacy MySQL 5.6 trigger payloads containing rare control bytes (e.g. 0x01..0x1F) decode cleanly.
+func escapeRawJSONControlChars(s string) (string, bool) {
+	hasCtrl := false
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 {
+			hasCtrl = true
+			break
+		}
+	}
+	if !hasCtrl {
+		return s, false
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	inStr := false
+	escaped := false
+	changed := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !inStr {
+			if ch == '"' {
+				inStr = true
+			}
+			b.WriteByte(ch)
+			continue
+		}
+		if escaped {
+			escaped = false
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '"' {
+			inStr = false
+			b.WriteByte(ch)
+			continue
+		}
+		if ch < 0x20 {
+			changed = true
+			fmt.Fprintf(&b, "\\u%04x", ch)
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String(), changed
+}
+
 func unmarshalMap(s string) map[string]any {
 	s = strings.TrimSpace(s)
 	if s == "" || s == "{}" || s == "null" {
@@ -198,6 +269,15 @@ func unmarshalMap(s string) map[string]any {
 	dec.UseNumber()
 	var m map[string]any
 	if err := dec.Decode(&m); err != nil {
+		if fixed, changed := escapeRawJSONControlChars(s); changed {
+			dec2 := json.NewDecoder(strings.NewReader(fixed))
+			dec2.UseNumber()
+			m = nil
+			if err2 := dec2.Decode(&m); err2 == nil {
+				model.NormalizeJSONMap(m)
+				return m
+			}
+		}
 		return nil
 	}
 	model.NormalizeJSONMap(m)

@@ -1,20 +1,23 @@
 package server
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/treesync/treesync/internal/model"
 	"github.com/treesync/treesync/internal/rules"
 	"github.com/treesync/treesync/internal/storage"
 	"github.com/treesync/treesync/internal/topology"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // TLSConfig configures optional TLS/mTLS for Data Plane and Control Plane listeners and peer clients.
@@ -24,18 +27,22 @@ type TLSConfig struct {
 	CertFile           string `yaml:"cert_file" json:"cert_file"`
 	KeyFile            string `yaml:"key_file" json:"key_file"`
 	CAFile             string `yaml:"ca_file" json:"ca_file"`
-	ClientAuth         bool   `yaml:"client_auth" json:"client_auth"`                   // Require & verify peer client certs (mTLS)
+	ClientAuth         bool   `yaml:"client_auth" json:"client_auth"`                   // Require & verify peer client certs (mTLS) on Data Plane
+	ConsoleClientAuth  bool   `yaml:"console_client_auth" json:"console_client_auth"`   // Optional: also require client certs on Control Plane (default false so browsers/proxies work)
 	VerifyPeerIdentity bool   `yaml:"verify_peer_identity" json:"verify_peer_identity"` // Bind mTLS cert CN/SAN to X-TreeSync-Node header
 	InsecureSkipVerify bool   `yaml:"insecure_skip_verify" json:"insecure_skip_verify"`
 }
 
 // BuildTLSConfigs constructs server and client *tls.Config instances when TLS is enabled.
-// Returns (nil, nil, nil) when Enabled is false.
+// Returns (nil, nil, nil) when Enabled is false (rejecting ClientAuth/ConsoleClientAuth/VerifyPeerIdentity when disabled).
 func (c TLSConfig) BuildTLSConfigs() (serverTLS, clientTLS *tls.Config, err error) {
 	if c.VerifyPeerIdentity && (!c.Enabled || !c.ClientAuth) {
 		return nil, nil, fmt.Errorf("tls.verify_peer_identity requires both tls.enabled=true and tls.client_auth=true")
 	}
 	if !c.Enabled {
+		if c.ClientAuth || c.ConsoleClientAuth {
+			return nil, nil, fmt.Errorf("tls.client_auth / tls.console_client_auth requires tls.enabled=true")
+		}
 		return nil, nil, nil
 	}
 	if strings.TrimSpace(c.CertFile) == "" || strings.TrimSpace(c.KeyFile) == "" {
@@ -61,11 +68,13 @@ func (c TLSConfig) BuildTLSConfigs() (serverTLS, clientTLS *tls.Config, err erro
 		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
 	}
-	if c.ClientAuth {
+	if c.ClientAuth || c.ConsoleClientAuth {
 		if caPool == nil {
-			return nil, nil, fmt.Errorf("tls.client_auth (mTLS) requires tls.ca_file")
+			return nil, nil, fmt.Errorf("tls.client_auth / tls.console_client_auth (mTLS) requires tls.ca_file")
 		}
 		serverTLS.ClientCAs = caPool
+	}
+	if c.ClientAuth {
 		serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 
@@ -288,10 +297,15 @@ type NodeFileConfig struct {
 	ConfigVersion               int64             `yaml:"config_version"`              // Optional initial YAML config version (default 1)
 	EnforceFirewall             bool              `yaml:"enforce_firewall"`            // Enforce asymmetric firewall guard
 	SyncIntervalMS              int               `yaml:"sync_interval_ms"`            // Sync loop interval in ms (default 1500)
-	TLS                         TLSConfig         `yaml:"tls,omitempty"`               // Optional TLS/mTLS for Data Plane & Control Plane
-	Tuning                      RuntimeTuning     `yaml:"tuning,omitempty"`            // Optional performance, resilience & GC tuning
-	Nodes                       []*topology.Node  `yaml:"nodes"`                       // Full tree topology nodes
-	Rules                       []*rules.SyncRule `yaml:"rules"`                       // Selective table/column/row sync rules
+	TLS                         TLSConfig                         `yaml:"tls,omitempty"`               // Optional TLS/mTLS for Data Plane & Control Plane
+	Tuning                      RuntimeTuning                     `yaml:"tuning,omitempty"`            // Optional performance, resilience & GC tuning
+	Mode                        string                            `yaml:"mode,omitempty"`              // Optional: "tree" (default) | "graph"
+	ControlPlaneURL             string                            `yaml:"control_plane_url,omitempty"` // Optional Control Plane URL for NAT-traversing agent heartbeat pull
+	Nodes                       []*topology.Node                  `yaml:"nodes,omitempty"`             // Legacy tree topology nodes
+	Rules                       []*rules.SyncRule                 `yaml:"rules,omitempty"`             // Legacy tree sync rules
+	Graph                       *topology.GraphTopology           `yaml:"graph,omitempty"`             // Free-form multi-subgraph topology (when mode == "graph")
+	RuleTemplates               []*rules.RuleTemplate             `yaml:"rule_templates,omitempty"`    // Reusable edge rule templates
+	EdgeBindings                map[string]*rules.EdgeRuleBinding `yaml:"edge_bindings,omitempty"`     // Per-edge rule bindings
 }
 
 var (
@@ -299,12 +313,10 @@ var (
 	consoleAdminUserRe   = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,64}$`)
 )
 
-// expandBracedEnv expands ONLY explicit `${VAR}` and `${VAR:-default}` placeholders.
-// Unlike os.ExpandEnv, literal `$` characters inside DB passwords (e.g. `Pass$123!`) are preserved untouched,
-// and missing required `${VAR}` references fail fast with a clear startup error instead of expanding to "".
-func expandBracedEnv(raw string) (string, error) {
-	var missing []string
-	out := bracedEnvRe.ReplaceAllStringFunc(raw, func(match string) string {
+// expandBracedEnvInto expands ONLY explicit `${VAR}` and `${VAR:-default}` placeholders within a single YAML scalar,
+// appending any missing required variable names to missing without corrupting literal `$` in passwords.
+func expandBracedEnvInto(raw string, missing *[]string) string {
+	return bracedEnvRe.ReplaceAllStringFunc(raw, func(match string) string {
 		sub := bracedEnvRe.FindStringSubmatch(match)
 		if len(sub) < 2 {
 			return match
@@ -315,35 +327,94 @@ func expandBracedEnv(raw string) (string, error) {
 		if len(sub) >= 3 {
 			defVal = sub[2]
 		}
-		if val, ok := os.LookupEnv(name); ok {
+		if val, ok := os.LookupEnv(name); ok && (!hasDefault || val != "") {
 			return val
 		}
 		if hasDefault {
 			return defVal
 		}
-		missing = append(missing, name)
+		*missing = append(*missing, name)
 		return match
 	})
+}
+
+// expandBracedEnv expands ONLY explicit `${VAR}` and `${VAR:-default}` placeholders.
+// Unlike os.ExpandEnv, literal `$` characters inside DB passwords (e.g. `Pass$123!`) are preserved untouched,
+// and missing required `${VAR}` references fail fast with a clear startup error instead of expanding to "".
+func expandBracedEnv(raw string) (string, error) {
+	var missing []string
+	out := expandBracedEnvInto(raw, &missing)
 	if len(missing) > 0 {
 		return "", fmt.Errorf("unset environment variable(s) referenced in config: %s (set them or provide defaults via ${VAR:-default})", strings.Join(missing, ", "))
 	}
 	return out, nil
 }
 
+// expandYAMLNodeEnv walks a parsed yaml.Node AST and expands `${VAR}` / `${VAR:-default}` ONLY inside
+// ScalarNode values. Parsing YAML first prevents YAML key injection from secret values containing quotes/newlines/backslashes
+// and ensures commented-out `# key: "${UNSET_VAR}"` lines never fail startup!
+func expandYAMLNodeEnv(node *yaml.Node) error {
+	var missing []string
+	var walk func(n *yaml.Node)
+	walk = func(n *yaml.Node) {
+		if n == nil {
+			return
+		}
+		if n.Kind == yaml.ScalarNode && strings.Contains(n.Value, "${") {
+			expanded := expandBracedEnvInto(n.Value, &missing)
+			if expanded != n.Value {
+				n.Value = expanded
+				if n.Style == 0 {
+					// Unquoted scalar (e.g. port: ${PORT:-22}): let YAML decoder infer target type.
+					n.Tag = ""
+				} else {
+					// Quoted scalar (e.g. dsn: "${TREESYNC_DB_DSN}"): always preserve verbatim string.
+					n.Tag = "!!str"
+				}
+			}
+		}
+		for _, child := range n.Content {
+			walk(child)
+		}
+	}
+	walk(node)
+	if len(missing) > 0 {
+		return fmt.Errorf("unset environment variable(s) referenced in config: %s (set them or provide defaults via ${VAR:-default})", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 // LoadNodeFileConfig reads and validates a YAML node configuration file.
-// Explicit `${VAR}` / `${VAR:-default}` placeholders are expanded cleanly without corrupting literal `$` in passwords.
+// Explicit `${VAR}` / `${VAR:-default}` placeholders are expanded safely on parsed YAML scalar AST nodes
+// without corrupting literal `$`, backslashes, quotes, or failing on commented-out lines.
 func LoadNodeFileConfig(path string) (*NodeFileConfig, *model.ClusterConfig, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	expanded, err := expandBracedEnv(string(raw))
-	if err != nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, nil, fmt.Errorf("parse yaml %s: %w", path, err)
+	}
+	if err := expandYAMLNodeEnv(&doc); err != nil {
 		return nil, nil, fmt.Errorf("expand env in %s: %w", path, err)
 	}
 	var fc NodeFileConfig
-	if err := yaml.Unmarshal([]byte(expanded), &fc); err != nil {
-		return nil, nil, fmt.Errorf("parse yaml %s: %w", path, err)
+	if doc.Kind != 0 {
+		// Re-marshal the env-expanded AST and decode with KnownFields(true) so typos/misplaced keys
+		// (e.g. top-level enable_leader_lease or misspelled enforce_firewal) fail fast instead of silently defaulting!
+		var buf bytes.Buffer
+		enc := yaml.NewEncoder(&buf)
+		if err := enc.Encode(&doc); err != nil {
+			_ = enc.Close()
+			return nil, nil, fmt.Errorf("encode yaml %s: %w", path, err)
+		}
+		_ = enc.Close()
+		dec := yaml.NewDecoder(&buf)
+		dec.KnownFields(true)
+		if err := dec.Decode(&fc); err != nil && err != io.EOF {
+			return nil, nil, fmt.Errorf("parse yaml %s: %w", path, err)
+		}
 	}
 	if fc.NodeID == "" {
 		return nil, nil, fmt.Errorf("node_id is required in %s", path)
@@ -355,8 +426,8 @@ func LoadNodeFileConfig(path string) (*NodeFileConfig, *model.ClusterConfig, err
 	if fc.ConsoleAdminUsername != "" && !consoleAdminUserRe.MatchString(fc.ConsoleAdminUsername) {
 		return nil, nil, fmt.Errorf("console_admin_username %q must be 3-64 characters of [a-zA-Z0-9._-] in %s", fc.ConsoleAdminUsername, path)
 	}
-	if fc.ConsoleAdminPassword != "" && (len(fc.ConsoleAdminPassword) < 8 || len([]byte(fc.ConsoleAdminPassword)) > 72) {
-		return nil, nil, fmt.Errorf("console_admin_password must be 8-72 bytes in %s", path)
+	if fc.ConsoleAdminPassword != "" && (utf8.RuneCountInString(fc.ConsoleAdminPassword) < 8 || len([]byte(fc.ConsoleAdminPassword)) > 72) {
+		return nil, nil, fmt.Errorf("console_admin_password must be at least 8 characters and at most 72 bytes in %s", path)
 	}
 	if fc.ConsoleSessionTTLHours < 0 || fc.ConsoleSessionTTLHours > 720 {
 		return nil, nil, fmt.Errorf("console_session_ttl_hours must be between 0 and 720 in %s", path)
@@ -364,11 +435,12 @@ func LoadNodeFileConfig(path string) (*NodeFileConfig, *model.ClusterConfig, err
 	if fc.ConsoleSessionTTLHours == 0 {
 		fc.ConsoleSessionTTLHours = 24
 	}
-	if strings.TrimSpace(fc.ClusterSecret) == "" && !fc.AllowInsecureEmptySecret {
+	fc.ClusterSecret = strings.TrimSpace(fc.ClusterSecret)
+	if fc.ClusterSecret == "" && !fc.AllowInsecureEmptySecret {
 		return nil, nil, fmt.Errorf("cluster_secret is required in %s (set a shared HMAC secret or explicitly set allow_insecure_empty_secret: true for local testing)", path)
 	}
 	fc.PreviousClusterSecret = strings.TrimSpace(fc.PreviousClusterSecret)
-	if fc.PreviousClusterSecret != "" && strings.TrimSpace(fc.ClusterSecret) == "" {
+	if fc.PreviousClusterSecret != "" && fc.ClusterSecret == "" {
 		return nil, nil, fmt.Errorf("previous_cluster_secret requires a non-empty cluster_secret in %s", path)
 	}
 	if fc.ListenAddr == "" {
@@ -382,6 +454,89 @@ func LoadNodeFileConfig(path string) (*NodeFileConfig, *model.ClusterConfig, err
 	}
 	fc.Tuning.Normalize()
 
+	validateLocalBinlogAndHA := func(db topology.DBConfig) error {
+		driver := strings.ToLower(strings.TrimSpace(db.Driver))
+		if driver != "" {
+			switch driver {
+			case "mysql", "mariadb", "postgres", "postgresql", "pg", "sqlite", "sqlite3":
+			default:
+				return fmt.Errorf("unsupported db.driver %q (expected mysql, mariadb, postgres, or sqlite)", db.Driver)
+			}
+		}
+		cm := topology.CaptureMode(strings.TrimSpace(string(db.CaptureMode)))
+		if cm != "" {
+			switch cm {
+			case topology.CaptureTriggerOutbox, topology.CaptureMySQLBinlog, topology.CaptureWatermarkPoll:
+			default:
+				return fmt.Errorf("unsupported db.capture_mode %q (expected trigger_outbox, mysql_binlog, or watermark_poll)", db.CaptureMode)
+			}
+			if cm == topology.CaptureMySQLBinlog && driver != "" && driver != "mysql" && driver != "mariadb" {
+				return fmt.Errorf("db.capture_mode=mysql_binlog requires mysql or mariadb driver (got %q)", db.Driver)
+			}
+		}
+		if metaDB := strings.TrimSpace(db.MetaDB); metaDB != "" {
+			if err := storage.ValidateIdentifier(metaDB); err != nil {
+				return fmt.Errorf("invalid db.meta_db %q: %w", db.MetaDB, err)
+			}
+		}
+		if schema := strings.TrimSpace(db.Schema); schema != "" {
+			if err := storage.ValidateIdentifier(schema); err != nil {
+				return fmt.Errorf("invalid db.schema %q: %w", db.Schema, err)
+			}
+		}
+		if fc.MySQLBinlogGTIDEventKeys && (driver != "mysql" || fc.BinlogRecoveryWatermarkPath == "") {
+			return fmt.Errorf("mysql_binlog_gtid_event_keys requires native MySQL and binlog_recovery_watermark_path")
+		}
+		if wmPath := fc.BinlogRecoveryWatermarkPath; wmPath != "" {
+			if !filepath.IsAbs(wmPath) {
+				return fmt.Errorf("binlog_recovery_watermark_path requires an absolute local file path")
+			}
+			if cm != topology.CaptureMySQLBinlog || (driver != "mysql" && driver != "mariadb") {
+				return fmt.Errorf("binlog_recovery_watermark_path requires mysql_binlog capture on MySQL or MariaDB")
+			}
+			if fc.Tuning.EnableLeaderLease {
+				return fmt.Errorf("a local binlog recovery watermark cannot be used with enable_leader_lease")
+			}
+		}
+		return nil
+	}
+
+	normMode := strings.ToLower(strings.TrimSpace(fc.Mode))
+	if normMode != "" && normMode != "tree" && normMode != "graph" {
+		return nil, nil, fmt.Errorf("invalid mode %q in %s (expected \"tree\" or \"graph\")", fc.Mode, path)
+	}
+	if normMode == "tree" && fc.Graph != nil {
+		return nil, nil, fmt.Errorf("graph section cannot be combined with mode=tree in %s", path)
+	}
+	if normMode == "graph" || fc.Graph != nil {
+		if fc.Graph == nil {
+			return nil, nil, fmt.Errorf("graph section is required when mode=graph in %s", path)
+		}
+		fc.Graph.Version = fc.ConfigVersion
+		if err := fc.Graph.Recompute(); err != nil {
+			return nil, nil, fmt.Errorf("invalid graph topology in %s: %w", path, err)
+		}
+		localGN, ok := fc.Graph.GetNode(fc.NodeID)
+		if !ok || localGN == nil {
+			return nil, nil, fmt.Errorf("node_id %q not found in graph.nodes", fc.NodeID)
+		}
+		if err := validateLocalBinlogAndHA(localGN.DB); err != nil {
+			return nil, nil, err
+		}
+		vrep := rules.ValidateGraph(fc.Graph, fc.RuleTemplates, fc.EdgeBindings, rules.GraphValidationOptions{})
+		if !vrep.Valid {
+			return nil, nil, fmt.Errorf("invalid graph rules in %s: %s", path, vrep.Errors[0].Message)
+		}
+		clusterCfg := &model.ClusterConfig{
+			Version:       fc.ConfigVersion,
+			Mode:          "graph",
+			Graph:         fc.Graph,
+			RuleTemplates: fc.RuleTemplates,
+			EdgeBindings:  fc.EdgeBindings,
+		}
+		return &fc, clusterCfg, nil
+	}
+
 	topo, err := topology.NewTopology(fc.ConfigVersion, fc.Nodes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid topology in %s: %w", path, err)
@@ -390,20 +545,8 @@ func LoadNodeFileConfig(path string) (*NodeFileConfig, *model.ClusterConfig, err
 	if !ok {
 		return nil, nil, fmt.Errorf("node_id %q not found in topology nodes list", fc.NodeID)
 	}
-	driver := strings.ToLower(strings.TrimSpace(local.DB.Driver))
-	if fc.MySQLBinlogGTIDEventKeys && (driver != "mysql" || fc.BinlogRecoveryWatermarkPath == "") {
-		return nil, nil, fmt.Errorf("mysql_binlog_gtid_event_keys requires native MySQL and binlog_recovery_watermark_path")
-	}
-	if path := fc.BinlogRecoveryWatermarkPath; path != "" {
-		if !filepath.IsAbs(path) {
-			return nil, nil, fmt.Errorf("binlog_recovery_watermark_path requires an absolute local file path")
-		}
-		if local.DB.CaptureMode != topology.CaptureMySQLBinlog || (driver != "mysql" && driver != "mariadb") {
-			return nil, nil, fmt.Errorf("binlog_recovery_watermark_path requires mysql_binlog capture on MySQL or MariaDB")
-		}
-		if fc.Tuning.EnableLeaderLease {
-			return nil, nil, fmt.Errorf("a local binlog recovery watermark cannot be used with enable_leader_lease")
-		}
+	if err := validateLocalBinlogAndHA(local.DB); err != nil {
+		return nil, nil, err
 	}
 	for _, r := range fc.Rules {
 		if r == nil {

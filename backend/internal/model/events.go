@@ -108,7 +108,11 @@ type SyncEvent struct {
 	TargetNodes         []string       `json:"target_nodes,omitempty"` // Optional explicit target override (e.g., REVOKE_DELETE)
 	OriginNodeID        string         `json:"origin_node_id"`
 	OriginLevel         int            `json:"origin_level"`
+	OriginPriority      int            `json:"origin_priority,omitempty"`
 	ReceivedFrom        string         `json:"received_from,omitempty"`
+	EdgeID              string         `json:"edge_id,omitempty"`
+	SourceEdgeID        string         `json:"source_edge_id,omitempty"`
+	SourceTable         string         `json:"source_table,omitempty"`
 	Hops                []string       `json:"hops,omitempty"`
 	HLC                 hlc.Timestamp  `json:"hlc"`
 	BaseHLC             hlc.Timestamp  `json:"base_hlc,omitempty"`
@@ -153,6 +157,7 @@ type HistoryGapRecord struct {
 	NodeID            string     `json:"node_id"`
 	Kind              string     `json:"kind"`
 	PeerID            string     `json:"peer_id,omitempty"`
+	EdgeID            string     `json:"edge_id,omitempty"`
 	ExpectedPos       string     `json:"expected_pos"`
 	ActualPos         string     `json:"actual_pos"`
 	AffectedTables    []string   `json:"affected_tables,omitempty"`
@@ -243,16 +248,30 @@ type DLQRecord struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
-// ClusterConfig is the versioned configuration propagated top-down across the tree.
+// ClusterConfig is the versioned configuration supporting both legacy N-level Tree mode
+// and free-form multi-subgraph Graph mode with edge-scoped synchronization rules.
 type ClusterConfig struct {
-	Version  int64              `json:"version" yaml:"version"`
-	Topology *topology.Topology `json:"topology" yaml:"topology"`
-	Rules    []*rules.SyncRule  `json:"rules" yaml:"rules"`
+	Version       int64                             `json:"version" yaml:"version"`
+	Mode          string                            `json:"mode,omitempty" yaml:"mode,omitempty"` // "" / "tree" | "graph"
+	Topology      *topology.Topology                `json:"topology,omitempty" yaml:"topology,omitempty"`
+	Rules         []*rules.SyncRule                 `json:"rules,omitempty" yaml:"rules,omitempty"`
+	Graph         *topology.GraphTopology           `json:"graph,omitempty" yaml:"graph,omitempty"`
+	RuleTemplates []*rules.RuleTemplate             `json:"rule_templates,omitempty" yaml:"rule_templates,omitempty"`
+	EdgeBindings  map[string]*rules.EdgeRuleBinding `json:"edge_bindings,omitempty" yaml:"edge_bindings,omitempty"`
+}
+
+// IsGraphMode reports whether this configuration operates in free-form multi-subgraph mode.
+func (c *ClusterConfig) IsGraphMode() bool {
+	if c == nil {
+		return false
+	}
+	return c.Mode == "graph" || (c.Graph != nil && c.Mode != "tree")
 }
 
 // PullResponse is returned by GET /api/v1/sync/pull.
 type PullResponse struct {
 	FromNodeID       string      `json:"from_node_id"`
+	EdgeID           string      `json:"edge_id,omitempty"`
 	NodeEpoch        string      `json:"node_epoch,omitempty"`
 	Events           []SyncEvent `json:"events"`
 	LastSeqID        int64       `json:"last_seq_id"`
@@ -265,6 +284,7 @@ type PullResponse struct {
 // PushRequest is sent to POST /api/v1/sync/push.
 type PushRequest struct {
 	FromNodeID string      `json:"from_node_id"`
+	EdgeID     string      `json:"edge_id,omitempty"`
 	Events     []SyncEvent `json:"events"`
 }
 
@@ -296,10 +316,11 @@ type SnapshotBoundary struct {
 }
 
 type SnapshotRowVersion struct {
-	HLC         hlc.Timestamp                `json:"hlc"`
-	OriginNode  string                       `json:"origin_node"`
-	OriginLevel int                          `json:"origin_level"`
-	ColStamps   map[string]conflict.ColStamp `json:"col_stamps,omitempty"`
+	HLC            hlc.Timestamp                `json:"hlc"`
+	OriginNode     string                       `json:"origin_node"`
+	OriginLevel    int                          `json:"origin_level"`
+	OriginPriority int                          `json:"origin_priority,omitempty"`
+	ColStamps      map[string]conflict.ColStamp `json:"col_stamps,omitempty"`
 }
 
 // SnapshotPage is returned by GET /api/v1/sync/snapshot.
@@ -376,13 +397,29 @@ type CaptureStatus struct {
 	Code  string `json:"code,omitempty"`
 }
 
+// EdgeRuntimeSnapshot summarizes live scheduling, circuit breaker, cursor, and cron telemetry for one SyncEdge.
+type EdgeRuntimeSnapshot struct {
+	EdgeID      string     `json:"edge_id"`
+	Status      string     `json:"status"` // "active" | "paused" | "circuit_open" | "error" | "idle"
+	LastSyncAt  *time.Time `json:"last_sync_at,omitempty"`
+	NextCronAt  *time.Time `json:"next_cron_at,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+	PushCursor  int64      `json:"push_cursor,omitempty"`
+	PullCursor  int64      `json:"pull_cursor,omitempty"`
+	WSConnected bool       `json:"ws_connected,omitempty"`
+}
+
 // NodeRuntimeStats captures live metrics for a running TreeSync node.
 type NodeRuntimeStats struct {
-	NodeID            string         `json:"node_id"`
-	Name              string         `json:"name"`
-	Role              string         `json:"role"`
-	Level             int            `json:"level"`
-	ParentID          string         `json:"parent_id"`
+	NodeID            string                 `json:"node_id"`
+	Name              string                 `json:"name"`
+	Role              string                 `json:"role"`
+	Level             int                    `json:"level"`
+	Priority          int                    `json:"priority,omitempty"`
+	NetworkZone       string                 `json:"network_zone,omitempty"`
+	GroupID           string                 `json:"group_id,omitempty"`
+	Position          *topology.NodePosition `json:"position,omitempty"`
+	ParentID          string                 `json:"parent_id"`
 	Path              string         `json:"path"`
 	Endpoint          string         `json:"endpoint"`
 	Driver            string         `json:"driver"`
@@ -409,11 +446,12 @@ type NodeRuntimeStats struct {
 	ProbeRTTMS        int64          `json:"probe_rtt_ms,omitempty"`
 	LastSyncAt        time.Time      `json:"last_sync_at"`
 	HLC               string         `json:"hlc"`
-	UnreachablePeers             []string `json:"unreachable_peers,omitempty"`
-	LeaderActive                 bool     `json:"leader_active,omitempty"`
-	SchemaExtraColsDroppedTotal  int64    `json:"schema_extra_cols_dropped_total,omitempty"`
-	RawCapturePausedNoRules      bool     `json:"raw_capture_paused_no_rules,omitempty"`
-	RawCaptureUnmatchedDiscarded int64    `json:"raw_capture_unmatched_discarded,omitempty"`
+	UnreachablePeers             []string              `json:"unreachable_peers,omitempty"`
+	LeaderActive                 bool                  `json:"leader_active,omitempty"`
+	SchemaExtraColsDroppedTotal  int64                 `json:"schema_extra_cols_dropped_total,omitempty"`
+	RawCapturePausedNoRules      bool                  `json:"raw_capture_paused_no_rules,omitempty"`
+	RawCaptureUnmatchedDiscarded int64                 `json:"raw_capture_unmatched_discarded,omitempty"`
+	EdgeSnapshots                []EdgeRuntimeSnapshot `json:"edge_snapshots,omitempty"`
 }
 
 // SchemaDiscoveryReport summarizes local tables and columns discovered, evolved, or healed during a schema scan.

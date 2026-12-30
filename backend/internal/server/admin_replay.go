@@ -2,10 +2,12 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -35,13 +37,14 @@ func verifiedBodyFromContext(ctx context.Context) ([]byte, bool) {
 }
 
 type adminRequestReceipt struct {
-	Fingerprint  [32]byte `json:"fingerprint"`
-	PendingToken string   `json:"pending_token,omitempty"`
-	Status       int      `json:"status,omitempty"`
-	ContentType  string   `json:"content_type,omitempty"`
-	ErrorCode    string   `json:"error_code,omitempty"`
-	Body         []byte   `json:"body,omitempty"`
-	TooLarge     bool     `json:"too_large,omitempty"`
+	Fingerprint     [32]byte `json:"fingerprint"`
+	PendingToken    string   `json:"pending_token,omitempty"`
+	Status          int      `json:"status,omitempty"`
+	ContentType     string   `json:"content_type,omitempty"`
+	ContentEncoding string   `json:"content_encoding,omitempty"`
+	ErrorCode       string   `json:"error_code,omitempty"`
+	Body            []byte   `json:"body,omitempty"`
+	TooLarge        bool     `json:"too_large,omitempty"`
 }
 
 // Hold ordinary responses until the receipt is durable. Stream oversized responses
@@ -120,7 +123,13 @@ func (a *NodeAgent) guardAdminWriteReplay(next http.HandlerFunc) http.HandlerFun
 		protocol := "request-id"
 		if reqID == "" {
 			secrets, requirePeerIdentity := a.authPolicy()
-			signed := secrets[0] != ""
+			signed := false
+			for _, sec := range secrets {
+				if sec != "" {
+					signed = true
+					break
+				}
+			}
 			if !signed && !requirePeerIdentity {
 				// Explicitly insecure local/demo mode has no authenticated sender.
 				next(w, r.WithContext(ctx))
@@ -171,7 +180,7 @@ func (a *NodeAgent) guardAdminWriteReplay(next http.HandlerFunc) http.HandlerFun
 			return
 		}
 		if !claimed {
-			replayAdminReceipt(w, existing, receipt.Fingerprint)
+			replayAdminReceipt(w, r, existing, receipt.Fingerprint)
 			return
 		}
 
@@ -181,6 +190,7 @@ func (a *NodeAgent) guardAdminWriteReplay(next http.HandlerFunc) http.HandlerFun
 		receipt.PendingToken = ""
 		receipt.Status = response.status
 		receipt.ContentType = w.Header().Get("Content-Type")
+		receipt.ContentEncoding = w.Header().Get("Content-Encoding")
 		receipt.ErrorCode = w.Header().Get("X-TreeSync-Error")
 		receipt.Body = response.buf.Bytes()
 		receipt.TooLarge = response.streamed
@@ -195,6 +205,8 @@ func (a *NodeAgent) guardAdminWriteReplay(next http.HandlerFunc) http.HandlerFun
 			if !response.streamed {
 				w.Header().Del("Content-Length")
 				w.Header().Del("Content-Type")
+				w.Header().Del("Content-Encoding")
+				w.Header().Del("Vary")
 				adminRequestError(w, http.StatusServiceUnavailable, "REQUEST_OUTCOME_UNKNOWN",
 					"management request outcome could not be recorded; verify the result before starting a new operation")
 			}
@@ -207,7 +219,7 @@ func (a *NodeAgent) guardAdminWriteReplay(next http.HandlerFunc) http.HandlerFun
 	}
 }
 
-func replayAdminReceipt(w http.ResponseWriter, raw []byte, fingerprint [32]byte) {
+func replayAdminReceipt(w http.ResponseWriter, r *http.Request, raw []byte, fingerprint [32]byte) {
 	var receipt adminRequestReceipt
 	if err := json.Unmarshal(raw, &receipt); err != nil {
 		adminRequestError(w, http.StatusServiceUnavailable, "REQUEST_STORE_UNAVAILABLE", "management receipt is unreadable")
@@ -222,14 +234,36 @@ func replayAdminReceipt(w http.ResponseWriter, raw []byte, fingerprint [32]byte)
 	case receipt.TooLarge || receipt.Status < 200 || receipt.Status > 599:
 		adminRequestError(w, http.StatusConflict, "REQUEST_RESULT_UNAVAILABLE", "management request response is unavailable")
 	default:
+		body := receipt.Body
+		encoding := strings.TrimSpace(receipt.ContentEncoding)
+		if strings.EqualFold(encoding, "gzip") && !strings.Contains(strings.ToLower(r.Header.Get("Accept-Encoding")), "gzip") {
+			gr, err := gzip.NewReader(bytes.NewReader(body))
+			if err != nil {
+				adminRequestError(w, http.StatusConflict, "REQUEST_RESULT_UNAVAILABLE", "cached compressed management response could not be decoded")
+				return
+			}
+			maxPlain := int64(maxAdminCachedResponseSize * 4)
+			plain, rErr := io.ReadAll(io.LimitReader(gr, maxPlain+1))
+			closeErr := gr.Close()
+			if rErr != nil || closeErr != nil || int64(len(plain)) > maxPlain {
+				adminRequestError(w, http.StatusConflict, "REQUEST_RESULT_UNAVAILABLE", "cached compressed management response exceeds plain replay limit")
+				return
+			}
+			body = plain
+			encoding = ""
+		}
 		if receipt.ContentType != "" {
 			w.Header().Set("Content-Type", receipt.ContentType)
+		}
+		if encoding != "" {
+			w.Header().Set("Content-Encoding", encoding)
+			w.Header().Set("Vary", "Accept-Encoding")
 		}
 		if receipt.ErrorCode != "" {
 			w.Header().Set("X-TreeSync-Error", receipt.ErrorCode)
 		}
 		w.Header().Set("X-TreeSync-Idempotent-Replay", "true")
 		w.WriteHeader(receipt.Status)
-		_, _ = w.Write(receipt.Body)
+		_, _ = w.Write(body)
 	}
 }

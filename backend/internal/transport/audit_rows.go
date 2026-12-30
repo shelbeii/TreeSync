@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -83,28 +84,48 @@ func (c *PeerClient) StreamAuditRows(ctx context.Context, topo *topology.Topolog
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, ErrAuditRowsUnsupported
 	}
 	if resp.StatusCode != http.StatusOK {
-		message, err := ReadMaybeGzipLimited(resp.Body, resp.Header.Get("Content-Encoding"), min(req.MaxFrameBytes, 8192))
-		if err != nil {
-			return nil, err
+		errReader := io.Reader(resp.Body)
+		if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+			if gz, gErr := gzip.NewReader(io.LimitReader(resp.Body, 64*1024)); gErr == nil {
+				defer gz.Close()
+				errReader = gz
+			}
 		}
-		return nil, &PeerHTTPError{PeerID: target.ID, StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(message))}
+		prefix, _ := io.ReadAll(io.LimitReader(errReader, 8192))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, &PeerHTTPError{
+			PeerID:     target.ID,
+			StatusCode: resp.StatusCode,
+			ErrorCode:  resp.Header.Get("X-TreeSync-Error"),
+			Body:       strings.TrimSpace(string(prefix)),
+		}
 	}
-	if resp.Header.Get("Content-Type") != AuditRowsContentType {
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType != AuditRowsContentType {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("node %s returned an invalid audit stream content type", target.ID)
 	}
+	const maxAuditStreamBytes int64 = 4 << 30 // 4 GiB total decompressed stream cap against gzip bombs
 	var reader io.Reader = resp.Body
-	if resp.Header.Get("Content-Encoding") == "gzip" {
+	var streamLim *io.LimitedReader
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
 		gz, err := gzip.NewReader(reader)
 		if err != nil {
 			return nil, err
 		}
 		defer gz.Close()
-		reader = gz
+		streamLim = &io.LimitedReader{R: gz, N: maxAuditStreamBytes + 1}
+		reader = streamLim
 	}
-	return readAuditRows(reader, req.MaxFrameBytes, visit)
+	summary, err := readAuditRows(reader, req.MaxFrameBytes, visit)
+	if streamLim != nil && streamLim.N == 0 {
+		return nil, fmt.Errorf("audit stream exceeded maximum decompressed size (%d bytes): %w", maxAuditStreamBytes, &PayloadTooLargeError{MaxBytes: maxAuditStreamBytes})
+	}
+	return summary, err
 }
 
 func readAuditRows(reader io.Reader, budget int64, visit func(AuditStreamRow) error) (*AuditRowsSummary, error) {
@@ -114,8 +135,11 @@ func readAuditRows(reader io.Reader, budget int64, visit func(AuditStreamRow) er
 	scanner.Buffer(make([]byte, min(32<<10, maxToken)), maxToken)
 	var summary *AuditRowsSummary
 	for scanner.Scan() {
-		if summary != nil || int64(len(scanner.Bytes())) > budget {
-			return nil, fmt.Errorf("audit stream contains data after its summary or exceeds the frame budget")
+		if int64(len(scanner.Bytes())) > budget {
+			return nil, fmt.Errorf("audit stream frame exceeds budget (%d bytes): %w", budget, &PayloadTooLargeError{MaxBytes: budget})
+		}
+		if summary != nil {
+			return nil, fmt.Errorf("audit stream contains data after its summary")
 		}
 		var frame AuditRowsFrame
 		if err := json.Unmarshal(scanner.Bytes(), &frame); err != nil {
@@ -141,6 +165,9 @@ func readAuditRows(reader io.Reader, budget int64, visit func(AuditStreamRow) er
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return nil, fmt.Errorf("audit stream line exceeds frame budget (%d bytes): %w", budget, &PayloadTooLargeError{MaxBytes: budget})
+		}
 		return nil, err
 	}
 	if summary == nil {

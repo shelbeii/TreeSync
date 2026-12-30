@@ -141,24 +141,30 @@ func (a *SQLiteAdapter) GetTableSchema(ctx context.Context, tableName string) (*
 	}
 	var rawFKs []rawFKRow
 	fkRows, err := a.db.QueryContext(ctx, fmt.Sprintf(`PRAGMA foreign_key_list("%s")`, tableName))
-	if err == nil {
-		for fkRows.Next() {
-			var id, seq int
-			var refTbl, fromCol, onUpd, onDel, match string
-			var toCol sql.NullString
-			if err := fkRows.Scan(&id, &seq, &refTbl, &fromCol, &toCol, &onUpd, &onDel, &match); err != nil {
-				break
-			}
-			rawFKs = append(rawFKs, rawFKRow{
-				id:        id,
-				seq:       seq,
-				refTbl:    refTbl,
-				fromCol:   fromCol,
-				targetCol: toCol.String,
-			})
-		}
-		_ = fkRows.Close()
+	if err != nil {
+		return nil, fmt.Errorf("inspect sqlite foreign keys on %s: %w", tableName, err)
 	}
+	for fkRows.Next() {
+		var id, seq int
+		var refTbl, fromCol, onUpd, onDel, match string
+		var toCol sql.NullString
+		if sErr := fkRows.Scan(&id, &seq, &refTbl, &fromCol, &toCol, &onUpd, &onDel, &match); sErr != nil {
+			_ = fkRows.Close()
+			return nil, fmt.Errorf("scan sqlite foreign key on %s: %w", tableName, sErr)
+		}
+		rawFKs = append(rawFKs, rawFKRow{
+			id:        id,
+			seq:       seq,
+			refTbl:    refTbl,
+			fromCol:   fromCol,
+			targetCol: toCol.String,
+		})
+	}
+	if rErr := fkRows.Err(); rErr != nil {
+		_ = fkRows.Close()
+		return nil, fmt.Errorf("iterate sqlite foreign keys on %s: %w", tableName, rErr)
+	}
+	_ = fkRows.Close()
 	if len(rawFKs) > 0 {
 		fkMap := make(map[int]*ForeignKeyRef)
 		var fkIDs []int
@@ -203,41 +209,55 @@ func (a *SQLiteAdapter) GetTableSchema(ctx context.Context, tableName string) (*
 	}
 	var rawIdxs []rawIdx
 	idxRows, err := a.db.QueryContext(ctx, fmt.Sprintf(`PRAGMA index_list("%s")`, tableName))
-	if err == nil {
-		for idxRows.Next() {
-			var seq, uniq, partial int
-			var name, origin string
-			if err := idxRows.Scan(&seq, &name, &uniq, &origin, &partial); err != nil {
-				break
-			}
-			if origin == "pk" || strings.HasPrefix(name, "sqlite_autoindex_") {
-				continue
-			}
-			rawIdxs = append(rawIdxs, rawIdx{name: name, unique: uniq == 1})
-		}
-		idxRows.Close()
+	if err != nil {
+		return nil, fmt.Errorf("inspect sqlite indexes on %s: %w", tableName, err)
 	}
+	for idxRows.Next() {
+		var seq, uniq, partial int
+		var name, origin string
+		if sErr := idxRows.Scan(&seq, &name, &uniq, &origin, &partial); sErr != nil {
+			_ = idxRows.Close()
+			return nil, fmt.Errorf("scan sqlite index on %s: %w", tableName, sErr)
+		}
+		if origin == "pk" || strings.HasPrefix(name, "sqlite_autoindex_") || partial != 0 {
+			continue
+		}
+		rawIdxs = append(rawIdxs, rawIdx{name: name, unique: uniq == 1})
+	}
+	if rErr := idxRows.Err(); rErr != nil {
+		_ = idxRows.Close()
+		return nil, fmt.Errorf("iterate sqlite indexes on %s: %w", tableName, rErr)
+	}
+	_ = idxRows.Close()
 	for _, ri := range rawIdxs {
 		if ValidateIdentifier(ri.name) != nil {
 			continue
 		}
 		infoRows, err := a.db.QueryContext(ctx, fmt.Sprintf(`PRAGMA index_info("%s")`, ri.name))
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("inspect sqlite index_info %s on %s: %w", ri.name, tableName, err)
 		}
 		var idxCols []string
+		hasExprCol := false
 		for infoRows.Next() {
 			var seqno, cid int
 			var cname sql.NullString
-			if err := infoRows.Scan(&seqno, &cid, &cname); err != nil {
-				break
+			if sErr := infoRows.Scan(&seqno, &cid, &cname); sErr != nil {
+				_ = infoRows.Close()
+				return nil, fmt.Errorf("scan sqlite index_info %s on %s: %w", ri.name, tableName, sErr)
 			}
-			if cname.Valid && cname.String != "" {
-				idxCols = append(idxCols, cname.String)
+			if cid < 0 || !cname.Valid || cname.String == "" {
+				hasExprCol = true
+				continue
 			}
+			idxCols = append(idxCols, cname.String)
 		}
-		infoRows.Close()
-		if len(idxCols) > 0 {
+		if rErr := infoRows.Err(); rErr != nil {
+			_ = infoRows.Close()
+			return nil, fmt.Errorf("iterate sqlite index_info %s on %s: %w", ri.name, tableName, rErr)
+		}
+		_ = infoRows.Close()
+		if !hasExprCol && len(idxCols) > 0 {
 			idxs = append(idxs, IndexSchema{Name: ri.name, Columns: idxCols, Unique: ri.unique})
 		}
 	}
@@ -267,7 +287,7 @@ func (a *SQLiteAdapter) GetForeignKeyDeps(ctx context.Context) (map[string][]str
 		}
 		rows, err := a.db.QueryContext(ctx, fmt.Sprintf(`PRAGMA foreign_key_list("%s")`, tbl))
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("inspect sqlite foreign keys on %s: %w", tbl, err)
 		}
 		seen := make(map[string]bool)
 		for rows.Next() {
@@ -275,12 +295,18 @@ func (a *SQLiteAdapter) GetForeignKeyDeps(ctx context.Context) (map[string][]str
 			var refTbl, fromCol, onUpd, onDel, match string
 			var toCol sql.NullString
 			if err := rows.Scan(&id, &seq, &refTbl, &fromCol, &toCol, &onUpd, &onDel, &match); err != nil {
-				break
+				rows.Close()
+				return nil, fmt.Errorf("scan sqlite foreign keys on %s: %w", tbl, err)
 			}
-			if refTbl != "" && refTbl != tbl && !seen[refTbl] {
+			if refTbl != "" && !seen[refTbl] {
 				seen[refTbl] = true
+				// Keep self-referencing FKs (refTbl == tbl) so batch_engine forces single-shard arrival order.
 				deps[tbl] = append(deps[tbl], refTbl)
 			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("iterate sqlite foreign keys on %s: %w", tbl, err)
 		}
 		rows.Close()
 	}
@@ -303,7 +329,7 @@ func (a *SQLiteAdapter) ListManagedTriggerTables(ctx context.Context) (map[strin
 	rows, err := a.db.QueryContext(ctx, `
 		SELECT tbl_name, COUNT(*)
 		FROM sqlite_master
-		WHERE type = 'trigger' AND name LIKE '_sync_trg_%'
+		WHERE type = 'trigger' AND name LIKE '\_sync\_trg\_%' ESCAPE '\'
 		GROUP BY tbl_name`)
 	if err != nil {
 		return nil, err

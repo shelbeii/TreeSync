@@ -63,32 +63,85 @@ type BastionConfig struct {
 	HostKeyFingerprint string `json:"host_key_fingerprint,omitempty" yaml:"host_key_fingerprint,omitempty"`
 	HasPassword        bool   `json:"has_password,omitempty" yaml:"-"`
 	HasPrivateKey      bool   `json:"has_private_key,omitempty" yaml:"-"`
+	HasKnownHosts      bool   `json:"has_known_hosts,omitempty" yaml:"-"`
 }
 
-// MarshalJSON populates read-only credential presence flags while keeping secret values redacted.
+// MarshalJSON populates read-only credential presence flags while keeping secret values
+// and local server filesystem paths (private_key_path / known_hosts_path) redacted from wire JSON.
 func (b BastionConfig) MarshalJSON() ([]byte, error) {
 	type wireBastion struct {
 		Enabled            bool   `json:"enabled"`
 		Host               string `json:"host"`
 		Port               int    `json:"port"`
 		Username           string `json:"username"`
-		PrivateKeyPath     string `json:"private_key_path,omitempty"`
-		KnownHostsPath     string `json:"known_hosts_path,omitempty"`
 		HostKeyFingerprint string `json:"host_key_fingerprint,omitempty"`
 		HasPassword        bool   `json:"has_password,omitempty"`
 		HasPrivateKey      bool   `json:"has_private_key,omitempty"`
+		HasKnownHosts      bool   `json:"has_known_hosts,omitempty"`
 	}
 	return json.Marshal(wireBastion{
 		Enabled:            b.Enabled,
 		Host:               b.Host,
 		Port:               b.Port,
 		Username:           b.Username,
-		PrivateKeyPath:     b.PrivateKeyPath,
-		KnownHostsPath:     b.KnownHostsPath,
 		HostKeyFingerprint: b.HostKeyFingerprint,
 		HasPassword:        b.HasPassword || b.Password != "",
 		HasPrivateKey:      b.HasPrivateKey || b.PrivateKeyPEM != "" || b.PrivateKeyPath != "",
+		HasKnownHosts:      b.HasKnownHosts || b.KnownHostsPath != "",
 	})
+}
+
+func normalizeBastionPort(port int) int {
+	if port <= 0 {
+		return 22
+	}
+	return port
+}
+
+// PreserveBastionSecretsIfSameTarget copies redacted SSH Bastion credentials and host-key paths
+// from prev into dst ONLY when both configs are enabled and target the exact same jump-host
+// identity (normalized Host, Port, Username, and any explicitly specified HostKeyFingerprint).
+// This prevents confused-deputy credential exfiltration when a caller swaps host/port/username.
+func PreserveBastionSecretsIfSameTarget(dst, prev *BastionConfig) {
+	if dst == nil || prev == nil || !dst.Enabled || !prev.Enabled {
+		return
+	}
+	dstHost := strings.ToLower(strings.TrimSpace(dst.Host))
+	prevHost := strings.ToLower(strings.TrimSpace(prev.Host))
+	dstUser := strings.TrimSpace(dst.Username)
+	prevUser := strings.TrimSpace(prev.Username)
+	if dstHost == "" || dstHost != prevHost ||
+		normalizeBastionPort(dst.Port) != normalizeBastionPort(prev.Port) ||
+		dstUser != prevUser {
+		return
+	}
+	dstFP := strings.TrimSpace(dst.HostKeyFingerprint)
+	prevFP := strings.TrimSpace(prev.HostKeyFingerprint)
+	// Reject secret inheritance whenever the caller introduces OR changes HostKeyFingerprint
+	// (including prevFP == "", where HostKeyFingerprint would override a pinned KnownHostsPath!).
+	if dstFP != "" && dstFP != prevFP {
+		return
+	}
+	dstKH := strings.TrimSpace(dst.KnownHostsPath)
+	prevKH := strings.TrimSpace(prev.KnownHostsPath)
+	if dstKH != "" && prevKH != "" && dstKH != prevKH {
+		return
+	}
+	if dst.Password == "" && prev.Password != "" {
+		dst.Password = prev.Password
+	}
+	if dst.PrivateKeyPEM == "" && prev.PrivateKeyPEM != "" {
+		dst.PrivateKeyPEM = prev.PrivateKeyPEM
+	}
+	if dst.PrivateKeyPath == "" && prev.PrivateKeyPath != "" {
+		dst.PrivateKeyPath = prev.PrivateKeyPath
+	}
+	if dst.KnownHostsPath == "" && prev.KnownHostsPath != "" {
+		dst.KnownHostsPath = prev.KnownHostsPath
+	}
+	if dst.HostKeyFingerprint == "" && prev.HostKeyFingerprint != "" {
+		dst.HostKeyFingerprint = prev.HostKeyFingerprint
+	}
 }
 
 // Node represents any node in the N-level hierarchical tree (Group, Branch, Station, Sub-Station, etc.).
@@ -109,13 +162,13 @@ type Node struct {
 	BizCodes            []string      `json:"biz_codes,omitempty" yaml:"biz_codes,omitempty"` // Business org/dept/section codes owned by this node (e.g. ["3313", "325"])
 }
 
-// ValidateNodeID rejects characters that would corrupt materialized paths ("/") or HMAC canonicalization ("|").
+// ValidateNodeID rejects characters that would corrupt materialized paths ("/") or HMAC canonicalization ("|"),
+// including leading or trailing whitespace.
 func ValidateNodeID(id string) error {
-	trimmed := strings.TrimSpace(id)
-	if trimmed == "" {
+	if strings.TrimSpace(id) == "" {
 		return errors.New("topology node id cannot be empty")
 	}
-	if strings.ContainsAny(trimmed, "/|\\ \t\r\n") {
+	if strings.ContainsAny(id, "/|\\ \t\r\n") {
 		return fmt.Errorf("topology node id %q contains forbidden characters ('/', '|', '\\', or whitespace)", id)
 	}
 	return nil
@@ -173,6 +226,8 @@ func NewTopology(version int64, nodes []*Node) (*Topology, error) {
 		cp := *n
 		if len(n.Tags) > 0 {
 			cp.Tags = append([]string(nil), n.Tags...)
+		} else {
+			cp.Tags = nil
 		}
 		cp.BizCodes = NormalizeBizCodes(n.BizCodes)
 		if cp.TransportMode == "" && cp.ParentID != "" {
@@ -199,12 +254,19 @@ func (t *Topology) Clone() *Topology {
 		Nodes:   make(map[string]*Node, len(t.Nodes)),
 	}
 	for id, n := range t.Nodes {
+		if n == nil {
+			continue
+		}
 		nc := *n
 		if len(n.Tags) > 0 {
 			nc.Tags = append([]string(nil), n.Tags...)
+		} else {
+			nc.Tags = nil
 		}
 		if len(n.BizCodes) > 0 {
 			nc.BizCodes = NormalizeBizCodes(n.BizCodes)
+		} else {
+			nc.BizCodes = nil
 		}
 		cp.Nodes[id] = &nc
 	}
@@ -223,6 +285,9 @@ func (t *Topology) rebuildIndexes() {
 	sort.Strings(ids)
 	for _, id := range ids {
 		n := t.Nodes[id]
+		if n == nil {
+			continue
+		}
 		if n.ParentID == "" {
 			t.rootID = n.ID
 		} else {
@@ -262,7 +327,11 @@ func (t *Topology) ResolveNodeByBizCode(code string) (string, bool) {
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		for _, c := range t.Nodes[id].BizCodes {
+		n := t.Nodes[id]
+		if n == nil {
+			continue
+		}
+		for _, c := range n.BizCodes {
 			if strings.TrimSpace(c) == trimmed {
 				return id, true
 			}
@@ -273,20 +342,30 @@ func (t *Topology) ResolveNodeByBizCode(code string) (string, bool) {
 
 // Recompute validates tree acyclicity, single root, parent references, and computes Level, Path, and adjacency indexes.
 func (t *Topology) Recompute() error {
+	if t == nil {
+		return nil
+	}
 	if len(t.Nodes) == 0 {
 		t.rootID = ""
 		t.childrenByID = nil
+		t.bizCodeIndex = nil
 		return nil
 	}
 	roots := 0
-	for _, n := range t.Nodes {
+	for id, n := range t.Nodes {
+		if n == nil {
+			return fmt.Errorf("topology node %q cannot be nil", id)
+		}
 		if err := ValidateNodeID(n.ID); err != nil {
 			return err
+		}
+		if n.ID != id {
+			return fmt.Errorf("topology node map key %q mismatches node.id %q", id, n.ID)
 		}
 		if n.ParentID == "" {
 			roots++
 		} else {
-			if _, ok := t.Nodes[n.ParentID]; !ok {
+			if parent, ok := t.Nodes[n.ParentID]; !ok || parent == nil {
 				return fmt.Errorf("node %q references missing parent %q", n.ID, n.ParentID)
 			}
 			if n.ParentID == n.ID {
@@ -327,13 +406,16 @@ func (t *Topology) Recompute() error {
 
 // Root returns the level-0 root node (e.g., Group HQ).
 func (t *Topology) Root() *Node {
+	if t == nil {
+		return nil
+	}
 	if t.rootID != "" {
-		if n, ok := t.Nodes[t.rootID]; ok && n.ParentID == "" {
+		if n, ok := t.Nodes[t.rootID]; ok && n != nil && n.ParentID == "" {
 			return n
 		}
 	}
 	for _, n := range t.Nodes {
-		if n.ParentID == "" {
+		if n != nil && n.ParentID == "" {
 			return n
 		}
 	}
@@ -342,15 +424,23 @@ func (t *Topology) Root() *Node {
 
 // Get returns a node by ID.
 func (t *Topology) Get(id string) (*Node, bool) {
+	if t == nil {
+		return nil, false
+	}
 	n, ok := t.Nodes[id]
 	return n, ok
 }
 
 // AllSorted returns all nodes sorted deterministically by (Level, Path, ID).
 func (t *Topology) AllSorted() []*Node {
+	if t == nil {
+		return nil
+	}
 	out := make([]*Node, 0, len(t.Nodes))
 	for _, n := range t.Nodes {
-		out = append(out, n)
+		if n != nil {
+			out = append(out, n)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Level != out[j].Level {
@@ -366,8 +456,11 @@ func (t *Topology) AllSorted() []*Node {
 
 // ParentOf returns the immediate parent of nodeID, or nil for root.
 func (t *Topology) ParentOf(nodeID string) *Node {
+	if t == nil {
+		return nil
+	}
 	n, ok := t.Nodes[nodeID]
-	if !ok || n.ParentID == "" {
+	if !ok || n == nil || n.ParentID == "" {
 		return nil
 	}
 	return t.Nodes[n.ParentID]
@@ -375,6 +468,9 @@ func (t *Topology) ParentOf(nodeID string) *Node {
 
 // ChildrenOf returns the immediate children of nodeID sorted by ID.
 func (t *Topology) ChildrenOf(nodeID string) []*Node {
+	if t == nil {
+		return nil
+	}
 	if t.childrenByID != nil {
 		kids := t.childrenByID[nodeID]
 		if len(kids) == 0 {
@@ -386,7 +482,7 @@ func (t *Topology) ChildrenOf(nodeID string) []*Node {
 	}
 	var children []*Node
 	for _, n := range t.Nodes {
-		if n.ParentID == nodeID {
+		if n != nil && n.ParentID == nodeID {
 			children = append(children, n)
 		}
 	}
@@ -396,6 +492,9 @@ func (t *Topology) ChildrenOf(nodeID string) []*Node {
 
 // NeighborsOf returns parent (if any) + immediate children of nodeID.
 func (t *Topology) NeighborsOf(nodeID string) []*Node {
+	if t == nil {
+		return nil
+	}
 	var out []*Node
 	if p := t.ParentOf(nodeID); p != nil {
 		out = append(out, p)
@@ -406,12 +505,12 @@ func (t *Topology) NeighborsOf(nodeID string) []*Node {
 
 // IsAncestor reports whether ancestorID is a strict ancestor of descendantID.
 func (t *Topology) IsAncestor(ancestorID, descendantID string) bool {
-	if ancestorID == descendantID {
+	if t == nil || ancestorID == descendantID {
 		return false
 	}
 	a, okA := t.Nodes[ancestorID]
 	d, okD := t.Nodes[descendantID]
-	if !okA || !okD {
+	if !okA || !okD || a == nil || d == nil || a.Path == "" || d.Path == "" {
 		return false
 	}
 	return strings.HasPrefix(d.Path, a.Path)
@@ -419,17 +518,29 @@ func (t *Topology) IsAncestor(ancestorID, descendantID string) bool {
 
 // IsInSubtree reports whether targetID equals rootID or is a descendant of rootID.
 func (t *Topology) IsInSubtree(rootID, targetID string) bool {
+	if t == nil || rootID == "" || targetID == "" {
+		return false
+	}
 	if rootID == targetID {
-		return true
+		n, ok := t.Nodes[rootID]
+		return ok && n != nil
 	}
 	return t.IsAncestor(rootID, targetID)
 }
 
 // AncestorsOf returns all strict ancestors of nodeID ordered from nearest parent up to root.
 func (t *Topology) AncestorsOf(nodeID string) []*Node {
+	if t == nil {
+		return nil
+	}
 	var out []*Node
+	visited := map[string]bool{nodeID: true}
 	cur := t.ParentOf(nodeID)
 	for cur != nil {
+		if visited[cur.ID] {
+			break
+		}
+		visited[cur.ID] = true
 		out = append(out, cur)
 		cur = t.ParentOf(cur.ID)
 	}
@@ -438,13 +549,16 @@ func (t *Topology) AncestorsOf(nodeID string) []*Node {
 
 // DescendantsOf returns all strict descendants of nodeID sorted by level and ID.
 func (t *Topology) DescendantsOf(nodeID string) []*Node {
+	if t == nil {
+		return nil
+	}
 	root, ok := t.Nodes[nodeID]
-	if !ok {
+	if !ok || root == nil || root.Path == "" {
 		return nil
 	}
 	var out []*Node
 	for _, n := range t.Nodes {
-		if n.ID != nodeID && strings.HasPrefix(n.Path, root.Path) {
+		if n != nil && n.ID != nodeID && n.Path != "" && strings.HasPrefix(n.Path, root.Path) {
 			out = append(out, n)
 		}
 	}
@@ -460,7 +574,10 @@ func (t *Topology) DescendantsOf(nodeID string) []*Node {
 // SubtreeSet returns a set of node IDs containing rootID and all its descendants.
 func (t *Topology) SubtreeSet(rootID string) map[string]bool {
 	set := make(map[string]bool)
-	if _, ok := t.Nodes[rootID]; !ok {
+	if t == nil {
+		return set
+	}
+	if n, ok := t.Nodes[rootID]; !ok || n == nil {
 		return set
 	}
 	set[rootID] = true
@@ -487,9 +604,12 @@ func (t *Topology) CheckAsymmetricNetworkPolicy(fromID, toID string) Reachabilit
 	if fromID == toID {
 		return ReachabilityDecision{Allowed: true, Reason: "loopback"}
 	}
+	if t == nil {
+		return ReachabilityDecision{Allowed: false, Reason: "topology unavailable"}
+	}
 	from, okF := t.Nodes[fromID]
 	to, okT := t.Nodes[toID]
-	if !okF || !okT {
+	if !okF || !okT || from == nil || to == nil {
 		return ReachabilityDecision{Allowed: false, Reason: "unknown node"}
 	}
 
@@ -534,8 +654,16 @@ func (t *Topology) CheckAsymmetricNetworkPolicy(fromID, toID string) Reachabilit
 // FailoverBypassTargets returns descendants of an offline direct child that the current node
 // (typically Group HQ) can directly reach and temporarily manage until the intermediate node recovers.
 func (t *Topology) FailoverBypassTargets(parentID string) []*Node {
+	if t == nil {
+		return nil
+	}
 	var bypass []*Node
+	visited := map[string]bool{parentID: true}
 	for _, child := range t.ChildrenOf(parentID) {
+		if child == nil || visited[child.ID] {
+			continue
+		}
+		visited[child.ID] = true
 		if child.Online {
 			continue
 		}
@@ -544,6 +672,10 @@ func (t *Topology) FailoverBypassTargets(parentID string) []*Node {
 		for len(queue) > 0 {
 			cur := queue[0]
 			queue = queue[1:]
+			if cur == nil || visited[cur.ID] {
+				continue
+			}
+			visited[cur.ID] = true
 			if cur.Online && cur.AllowDirectFailover {
 				dec := t.CheckAsymmetricNetworkPolicy(parentID, cur.ID)
 				if dec.Allowed && !dec.RequireBastion {

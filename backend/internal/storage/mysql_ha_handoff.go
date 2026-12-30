@@ -105,8 +105,16 @@ func (a *MySQLAdapter) stageHandoffAuthority(ctx context.Context, tx *sql.Tx, pl
 	config := a.sysTable("_sync_config_store")
 	lease := a.sysTable("_sync_leader_lease")
 	var transactional bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.TABLES
-		WHERE TABLE_SCHEMA=? AND TABLE_NAME='_sync_leader_lease' AND ENGINE='InnoDB')`, a.metaDB).Scan(&transactional); err != nil {
+	schema := a.mysqlLeaseSchema()
+	var err error
+	if schema != "" {
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.TABLES
+			WHERE TABLE_SCHEMA=? AND TABLE_NAME='_sync_leader_lease' AND ENGINE='InnoDB')`, schema).Scan(&transactional)
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.TABLES
+			WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='_sync_leader_lease' AND ENGINE='InnoDB')`).Scan(&transactional)
+	}
+	if err != nil {
 		return err
 	}
 	if !transactional {
@@ -161,7 +169,22 @@ func (a *MySQLAdapter) PublishMySQLHandoff(ctx context.Context, conn *sql.Conn, 
 	}
 	return a.withHandoffWrite(ctx, conn, plan.To, func(tx *sql.Tx) error {
 		config := a.sysTable("_sync_config_store")
-		version, raw, found, err := a.loadConfig(ctx, tx, mysqlBinlogCheckpointKey)
+		var transactional bool
+		schema := a.mysqlLeaseSchema()
+		if schema != "" {
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.TABLES
+				WHERE TABLE_SCHEMA=? AND TABLE_NAME='_sync_leader_lease' AND ENGINE='InnoDB')`, schema).Scan(&transactional)
+		} else {
+			err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.TABLES
+				WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='_sync_leader_lease' AND ENGINE='InnoDB')`).Scan(&transactional)
+		}
+		if err != nil {
+			return err
+		}
+		if !transactional {
+			return fmt.Errorf("%w: replacement lease table requires InnoDB", ErrMySQLHASourceUnverified)
+		}
+		version, raw, found, err := a.loadConfigForShare(ctx, tx, mysqlBinlogCheckpointKey)
 		if err != nil {
 			return err
 		}

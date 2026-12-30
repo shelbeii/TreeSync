@@ -11,10 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/treesync/treesync/internal/storage"
 	"github.com/treesync/treesync/internal/version"
@@ -25,10 +28,24 @@ const (
 	DefaultAdminUsername   = "admin"
 	DefaultAdminPassword   = "Admin@123"
 	DefaultSessionTTL      = 24 * time.Hour
+	maxSessionLifetime     = 7 * 24 * time.Hour
 	sessionTouchInterval   = 5 * time.Minute
 	maxFailedLoginAttempts = 5
 	loginLockDuration      = 15 * time.Minute
+	loginRateLimitWindow   = time.Minute
+	loginRateLimitMaxReqs  = 30
+	maxTrackedLoginIPs     = 16384
+	loginRatePruneInterval = 10 * time.Second
 )
+
+func loginUserStripe(username string) int {
+	var h uint32 = 2166136261
+	for i := 0; i < len(username); i++ {
+		h ^= uint32(username[i])
+		h *= 16777619
+	}
+	return int(h & 63)
+}
 
 var (
 	validUsernameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,64}$`)
@@ -147,7 +164,7 @@ func validateUsername(raw string) (string, error) {
 }
 
 func validatePassword(plain string) error {
-	if len(plain) < 8 {
+	if utf8.RuneCountInString(plain) < 8 {
 		return fmt.Errorf("密码长度至少为 8 位")
 	}
 	if len([]byte(plain)) > 72 {
@@ -156,11 +173,79 @@ func validatePassword(plain string) error {
 	return nil
 }
 
-func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
+func clientIPKey(r *http.Request) string {
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
+		host = h
+	}
+	// Normalize IPv6 clients to their /64 prefix so a single IPv6 /64 allocation cannot
+	// flood maxTrackedLoginIPs with distinct /128 addresses and lock out legitimate admins.
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if addr.Is6() {
+			return netip.PrefixFrom(addr, 64).Masked().String()
+		}
+		return addr.String()
+	}
+	return host
+}
+
+func (s *Server) allowLoginAttempt(ip string, now time.Time) bool {
+	if ip == "" {
+		return true
+	}
+	cutoff := now.Add(-loginRateLimitWindow)
+	s.loginLimitMu.Lock()
+	defer s.loginLimitMu.Unlock()
+	if s.loginAttempts == nil {
+		s.loginAttempts = make(map[string][]time.Time)
+	}
+	// Rate-limit full map sweeps strictly by cooldown (10s normally, 1s minimum when at capacity)
+	// so distributed floods can never trigger O(N) global-mutex scans on every incoming request!
+	pruneInterval := loginRatePruneInterval
+	if len(s.loginAttempts) >= maxTrackedLoginIPs {
+		pruneInterval = time.Second
+	}
+	if len(s.loginAttempts) > 1024 && now.Sub(s.loginLastPruneAt) >= pruneInterval {
+		s.loginLastPruneAt = now
+		for k, ts := range s.loginAttempts {
+			if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
+				delete(s.loginAttempts, k)
+			}
+		}
+	}
+	prev, exists := s.loginAttempts[ip]
+	if !exists && len(s.loginAttempts) >= maxTrackedLoginIPs {
+		return false
+	}
+	kept := prev[:0]
+	for _, t := range prev {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= loginRateLimitMaxReqs {
+		s.loginAttempts[ip] = kept
+		return false
+	}
+	s.loginAttempts[ip] = append(kept, now)
+	return true
+}
+
+func truncateString(s string, maxBytes int) string {
+	s = strings.ToValidUTF8(s, "")
+	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	return s[:maxLen]
+	// Truncate strictly on UTF-8 rune boundaries so PostgreSQL never rejects partial multi-byte sequences (SQLSTATE 22021).
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	return s[:n]
 }
 
 func (s *Server) authStore() storage.AuthStore {
@@ -277,6 +362,13 @@ func (s *Server) isMetricsToken(token string) bool {
 	return token != "" && s.opts.MetricsToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.opts.MetricsToken)) == 1
 }
 
+func (s *Server) effectiveMaxSessionLifetime() time.Duration {
+	if ttl := s.effectiveSessionTTL(); ttl > maxSessionLifetime {
+		return ttl
+	}
+	return maxSessionLifetime
+}
+
 func (s *Server) resolveSessionPrincipal(ctx context.Context, token string) (*authPrincipal, *storage.ConsoleSession, error) {
 	if token == "" {
 		return nil, nil, storage.ErrSessionNotFound
@@ -292,6 +384,9 @@ func (s *Server) resolveSessionPrincipal(ctx context.Context, token string) (*au
 		return nil, nil, err
 	}
 	if !user.Enabled {
+		return nil, nil, storage.ErrSessionNotFound
+	}
+	if sess.CreatedAtMs > 0 && nowMs-sess.CreatedAtMs > s.effectiveMaxSessionLifetime().Milliseconds() {
 		return nil, nil, storage.ErrSessionNotFound
 	}
 	return &authPrincipal{
@@ -321,7 +416,14 @@ func (s *Server) maybeTouchSession(ctx context.Context, sess *storage.ConsoleSes
 		}
 	}
 	if store := s.authStore(); store != nil {
-		_ = store.TouchSession(ctx, sess.TokenHash, nowMs, now.Add(s.effectiveSessionTTL()).UnixMilli())
+		newExpMs := now.Add(s.effectiveSessionTTL()).UnixMilli()
+		if sess.CreatedAtMs > 0 {
+			hardCapMs := sess.CreatedAtMs + s.effectiveMaxSessionLifetime().Milliseconds()
+			if newExpMs > hardCapMs {
+				newExpMs = hardCapMs
+			}
+		}
+		_ = store.TouchSession(ctx, sess.TokenHash, nowMs, newExpMs)
 	}
 }
 
@@ -401,7 +503,9 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			return
 		}
 
-		s.maybeTouchSession(r.Context(), sess)
+		if !principal.User.MustChangePassword {
+			s.maybeTouchSession(r.Context(), sess)
+		}
 		setAuditIdentity(r.Context(), principal.User.Username, principal.Role)
 		r = r.WithContext(context.WithValue(r.Context(), authPrincipalKey{}, principal))
 
@@ -430,8 +534,13 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			return
 		}
 
-		// Viewer (read-only) RBAC enforcement.
-		if principal.User.Role == storage.RoleViewer {
+		// Fail-closed RBAC allowlist: reject unknown/corrupted roles, restrict audit detail views and
+		// mutating operations strictly to RoleAdmin / RoleOperator.
+		switch principal.User.Role {
+		case storage.RoleAdmin, storage.RoleOperator:
+			next.ServeHTTP(w, r)
+			return
+		case storage.RoleViewer:
 			if strings.HasPrefix(r.URL.Path, auditReportPath) {
 				writeErr(w, http.StatusForbidden, fmt.Errorf("需要管理员或运维操作员权限查看对账报告明细"))
 				return
@@ -444,9 +553,15 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 				})
 				return
 			}
+			next.ServeHTTP(w, r)
+			return
+		default:
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": "当前账号角色无权访问此接口",
+				"role":  principal.Role,
+			})
+			return
 		}
-
-		next.ServeHTTP(w, r)
 	})
 }
 
@@ -506,6 +621,12 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.allowLoginAttempt(clientIPKey(r), time.Now().UTC()) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error": "当前 IP 登录请求过于频繁，请 1 分钟后重试",
+		})
+		return
+	}
 	store := s.authStore()
 	if store == nil {
 		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("边车库认证存储未就绪"))
@@ -521,7 +642,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("无效的登录请求体"))
+		writeDecodeErr(w, err, "无效的登录请求体")
 		return
 	}
 	username := strings.ToLower(strings.TrimSpace(req.Username))
@@ -532,8 +653,23 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	setAuditIdentity(r.Context(), username, "login")
 
+	// Serialize login verification per normalized username stripe to eliminate concurrent 30x lockout TOCTOU bypasses.
+	// Unlock explicitly BEFORE running dummy bcrypt on non-existent/disabled/locked accounts so colliding
+	// bogus usernames cannot stall real accounts sharing the same 1/64 lock stripe!
+	userMu := &s.loginUserLocks[loginUserStripe(username)]
+	userMu.Lock()
+	locked := true
+	unlockUser := func() {
+		if locked {
+			locked = false
+			userMu.Unlock()
+		}
+	}
+	defer unlockUser()
+
 	user, err := store.GetUserByUsername(r.Context(), username)
 	if errors.Is(err, storage.ErrUserNotFound) {
+		unlockUser()
 		if len(dummyPasswordHash) > 0 {
 			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
 		}
@@ -546,6 +682,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !user.Enabled {
+		unlockUser()
+		if len(dummyPasswordHash) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
+		}
 		writeErr(w, http.StatusForbidden, fmt.Errorf("该账号已被管理员禁用，请联系系统管理员"))
 		return
 	}
@@ -553,6 +693,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	nowMs := now.UnixMilli()
 	if user.LockedUntilMs > nowMs {
+		unlockUser()
+		if len(dummyPasswordHash) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(req.Password))
+		}
 		remainMin := int((user.LockedUntilMs-nowMs)/60000) + 1
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"error":        fmt.Sprintf("连续登录失败次数过多，账号已锁定，请约 %d 分钟后重试或联系管理员解锁", remainMin),
@@ -594,12 +738,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		ClientIP:    truncateString(r.RemoteAddr, 128),
 		UserAgent:   truncateString(r.UserAgent(), 255),
 	}
-	if err := store.CreateSession(r.Context(), sess); err != nil {
+	if err := store.CreateSessionForVerifiedLogin(r.Context(), sess, user.PasswordHash, nowMs); err != nil {
+		if errors.Is(err, storage.ErrSessionNotFound) || errors.Is(err, storage.ErrUserNotFound) {
+			writeErr(w, http.StatusUnauthorized, fmt.Errorf("账号状态或密码已变更，请重新登录"))
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("保存登录会话失败: %w", err))
 		return
 	}
-	_ = store.RecordLoginSuccess(r.Context(), user.UserID)
-	_, _ = store.PruneExpiredSessions(r.Context(), nowMs)
+	unlockUser()
+	// Run expired-session pruning outside userMu and throttled to at most once per minute.
+	shouldPrune := false
+	s.loginLimitMu.Lock()
+	if s.sessionPruneAt.IsZero() || now.Sub(s.sessionPruneAt) >= time.Minute {
+		s.sessionPruneAt = now
+		shouldPrune = true
+	}
+	s.loginLimitMu.Unlock()
+	if shouldPrune {
+		_, _ = store.PruneExpiredSessions(r.Context(), nowMs)
+	}
 
 	user.FailedLoginAttempts = 0
 	user.LockedUntilMs = 0
@@ -620,7 +778,14 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if store := s.authStore(); store != nil && principal.TokenHash != "" {
-		_ = store.DeleteSession(r.Context(), principal.TokenHash)
+		if err := store.DeleteSession(r.Context(), principal.TokenHash); err != nil && !errors.Is(err, storage.ErrSessionNotFound) {
+			code := http.StatusInternalServerError
+			if errors.Is(err, storage.ErrLeaseFenced) {
+				code = http.StatusServiceUnavailable
+			}
+			writeErr(w, code, fmt.Errorf("注销登录会话失败: %w", err))
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -629,6 +794,10 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	principal, ok := principalFromContext(r.Context())
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, fmt.Errorf("未登录"))
+		return
+	}
+	if !s.allowLoginAttempt(clientIPKey(r), time.Now().UTC()) {
+		writeErr(w, http.StatusTooManyRequests, fmt.Errorf("密码修改请求过于频繁，请 1 分钟后再试"))
 		return
 	}
 	store := s.authStore()
@@ -642,7 +811,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		NewPassword     string `json:"new_password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("无效的请求体"))
+		writeDecodeErr(w, err, "无效的请求体")
 		return
 	}
 	if req.CurrentPassword == "" || req.NewPassword == "" {
@@ -658,12 +827,41 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Serialize per-user password change with login/lockout stripe and enforce atomic password+session rotation
+	// so stolen-session callers can neither brute-force current_password nor beat concurrent admin resets/demotions!
+	userMu := &s.loginUserLocks[loginUserStripe(strings.ToLower(strings.TrimSpace(principal.User.Username)))]
+	userMu.Lock()
+	defer userMu.Unlock()
+
 	user, err := store.GetUserByID(r.Context(), principal.User.UserID)
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, fmt.Errorf("账号不存在"))
 		return
 	}
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+	if !user.Enabled {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("该账号已被管理员禁用，请联系系统管理员"))
+		return
+	}
+	if user.LockedUntilMs > nowMs {
+		remainMin := int((user.LockedUntilMs-nowMs)/60000) + 1
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":        fmt.Sprintf("连续密码验证失败次数过多，账号已锁定，请约 %d 分钟后重试或联系管理员解锁", remainMin),
+			"locked_until": time.UnixMilli(user.LockedUntilMs).UTC().Format(time.RFC3339),
+		})
+		return
+	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.CurrentPassword)); err != nil {
+		attempts, lockedUntilMs, recErr := store.RecordLoginFailure(r.Context(), user.UserID, maxFailedLoginAttempts, loginLockDuration)
+		if recErr == nil && lockedUntilMs > nowMs {
+			_ = store.DeleteUserSessions(r.Context(), user.UserID)
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":        fmt.Sprintf("连续当前密码错误 %d 次，账号已临时锁定 15 分钟并吊销会话，请联系管理员解锁或稍后重试", attempts),
+				"locked_until": time.UnixMilli(lockedUntilMs).UTC().Format(time.RFC3339),
+			})
+			return
+		}
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("当前密码不正确"))
 		return
 	}
@@ -674,20 +872,16 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Rotate current session token while invalidating all previous sessions of this user.
-	now := time.Now().UTC()
-	nowMs := now.UnixMilli()
+	// Atomically verify enabled+unlocked+oldHash, update password, revoke prior sessions, and mint rotated session.
+	now = time.Now().UTC()
+	nowMs = now.UnixMilli()
 	expiresAt := now.Add(s.effectiveSessionTTL())
 	newRawToken, newTokenHash, err := generateSessionToken()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("轮换登录会话失败: %w", err))
 		return
 	}
-	if err := store.UpdatePassword(r.Context(), user.UserID, newHash, false, ""); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("更新密码失败: %w", err))
-		return
-	}
-	if err := store.CreateSession(r.Context(), storage.ConsoleSession{
+	newSess := storage.ConsoleSession{
 		TokenHash:   newTokenHash,
 		UserID:      user.UserID,
 		CreatedAtMs: nowMs,
@@ -695,8 +889,17 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		LastSeenMs:  nowMs,
 		ClientIP:    truncateString(r.RemoteAddr, 128),
 		UserAgent:   truncateString(r.UserAgent(), 255),
-	}); err != nil {
-		writeErr(w, http.StatusInternalServerError, fmt.Errorf("创建新会话失败: %w", err))
+	}
+	if err := store.ChangePasswordAndRotateSession(r.Context(), user.UserID, user.PasswordHash, newHash, newSess, nowMs); err != nil {
+		if errors.Is(err, storage.ErrSessionNotFound) || errors.Is(err, storage.ErrUserNotFound) {
+			writeErr(w, http.StatusUnauthorized, fmt.Errorf("账号状态或密码已变更，请重新登录"))
+			return
+		}
+		code := http.StatusInternalServerError
+		if errors.Is(err, storage.ErrLeaseFenced) {
+			code = http.StatusServiceUnavailable
+		}
+		writeErr(w, code, fmt.Errorf("更新密码失败: %w", err))
 		return
 	}
 

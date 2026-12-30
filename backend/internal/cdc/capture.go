@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,6 +88,7 @@ type TriggerOutboxCapture struct {
 	mu              sync.Mutex
 	installedTables map[string]bool
 	pendingTables   map[string]*rules.SyncRule // enabled rule tables absent from DB at Configure() time
+	pkColsByTable   map[string][]string        // tableName (lowercased) -> ordered PK columns for composite PK canonicalization
 	hasPending      atomic.Bool                // lock-free O(1) indicator so steady state has zero overhead
 	lastRawID       int64
 }
@@ -97,6 +99,7 @@ func NewTriggerOutboxCapture() *TriggerOutboxCapture {
 	return &TriggerOutboxCapture{
 		installedTables: make(map[string]bool),
 		pendingTables:   make(map[string]*rules.SyncRule),
+		pkColsByTable:   make(map[string][]string),
 	}
 }
 
@@ -113,14 +116,21 @@ func (c *TriggerOutboxCapture) Configure(ctx context.Context, db storage.DBAdapt
 	defer c.mu.Unlock()
 
 	wanted := make(map[string]*rules.SyncRule)
+	pkColsMap := make(map[string][]string, len(activeRules))
 	for _, r := range activeRules {
 		if r != nil && r.Enabled {
 			wanted[r.TableName] = r.DeepCopy()
+			if cols := r.PrimaryKeyColumns(); len(cols) > 1 {
+				pkColsMap[r.TableName] = cols
+			}
 		}
 	}
+	c.pkColsByTable = pkColsMap
 
 	var firstErr error
-	// Drop triggers for tables no longer enabled.
+	// Drop triggers for tables this capture previously installed that are no longer enabled.
+	// Deliberately do NOT sweep unknown pre-existing triggers from DB catalog so unrelated tables
+	// avoid unexpected DDL metadata locks and orphan-trigger discard telemetry (TS-DOC-17) remains intact.
 	for tbl := range c.installedTables {
 		if _, ok := wanted[tbl]; !ok {
 			if err := db.DropTriggers(ctx, tbl); err != nil {
@@ -218,10 +228,45 @@ func (c *TriggerOutboxCapture) EnsurePendingTables(ctx context.Context, db stora
 }
 
 func (c *TriggerOutboxCapture) Poll(ctx context.Context, db storage.DBAdapter, limit int) ([]model.RawChange, error) {
+	// Always query from raw_id > 0 because consumed raw rows are deleted by exact raw_id IN (...).
+	// Using a monotonic in-memory lastRawID cursor would permanently skip lower raw_ids from
+	// concurrent MVCC transactions that allocated raw_id earlier but committed slightly later!
+	changes, err := db.FetchRawChanges(ctx, 0, limit)
+	if err != nil || len(changes) == 0 {
+		return changes, err
+	}
 	c.mu.Lock()
-	after := c.lastRawID
+	pkMap := c.pkColsByTable
 	c.mu.Unlock()
-	return db.FetchRawChanges(ctx, after, limit)
+	if len(pkMap) == 0 {
+		return changes, nil
+	}
+	// Re-canonicalize composite PK values from AfterData/BeforeData using storage.EncodePKValues
+	// so composite PKs containing '|' or 'ts2:' never collide with SQL CONCAT_WS('|', ...) triggers!
+	for i := range changes {
+		pkCols := pkMap[changes[i].TableName]
+		if len(pkCols) <= 1 {
+			continue
+		}
+		srcRow := changes[i].AfterData
+		if changes[i].Op == model.OpDelete || len(srcRow) == 0 {
+			srcRow = changes[i].BeforeData
+		}
+		if len(srcRow) == 0 {
+			continue
+		}
+		allPresent := true
+		for _, col := range pkCols {
+			if _, ok := storage.LookupRowField(srcRow, col); !ok {
+				allPresent = false
+				break
+			}
+		}
+		if allPresent {
+			changes[i].PKValue = extractBinlogPK(srcRow, pkCols)
+		}
+	}
+	return changes, nil
 }
 
 func (c *TriggerOutboxCapture) Ack(ctx context.Context, db storage.DBAdapter, upToID int64) error {
@@ -258,6 +303,7 @@ type watermarkPendingEntry struct {
 type watermarkPendingBatch struct {
 	Entries     []watermarkPendingEntry `json:"entries"`
 	CursorAfter map[string]string       `json:"cursor_after"`
+	EvictedPKs  map[string][]string     `json:"evicted_pks,omitempty"`
 }
 
 // WatermarkScanError identifies failed tables in a poll that may also have staged healthy-table rows.
@@ -277,10 +323,11 @@ type WatermarkPollCapture struct {
 	mu                sync.Mutex
 	watermarkCol      string
 	rules             []*rules.SyncRule
-	confirmedSnapshot map[string]map[string]string // table -> pk -> confirmed watermark
+	confirmedSnapshot map[string]map[string]string // table -> pk -> confirmed watermark+digest fingerprint
 	confirmedCursor   map[string]string            // table -> confirmed keyset scan cursor
 	confirmedVersion  int64                        // monotonic checkpoint save version
 	inFlight          *watermarkPendingBatch       // unacknowledged batch awaiting Outbox commit + Ack
+	sweepSeen         map[string]map[string]bool   // table -> PKs seen since cursor reset to "" (for full-sweep deleted-PK eviction)
 	seqCounter        int64
 	nextRule          int
 	loadedFromDB      bool
@@ -297,6 +344,7 @@ func NewWatermarkPollCapture(watermarkCol string) *WatermarkPollCapture {
 		watermarkCol:      watermarkCol,
 		confirmedSnapshot: make(map[string]map[string]string),
 		confirmedCursor:   make(map[string]string),
+		sweepSeen:         make(map[string]map[string]bool),
 	}
 }
 
@@ -309,6 +357,7 @@ func (c *WatermarkPollCapture) SetStandby(standby bool) {
 	c.standby = standby
 	if standby {
 		c.inFlight = nil
+		c.sweepSeen = make(map[string]map[string]bool)
 		c.loadedFromDB = false
 	}
 	c.mu.Unlock()
@@ -323,6 +372,7 @@ func (c *WatermarkPollCapture) ResumeAsLeader(ctx context.Context, db storage.DB
 	c.mu.Lock()
 	c.standby = false
 	c.inFlight = nil
+	c.sweepSeen = make(map[string]map[string]bool)
 	c.loadedFromDB = false
 	c.mu.Unlock()
 	return c.Configure(ctx, db, activeRules)
@@ -394,6 +444,52 @@ func (c *WatermarkPollCapture) Configure(ctx context.Context, db storage.DBAdapt
 		_ = c.loadCheckpointLocked(ctx, db)
 	}
 	return nil
+}
+
+func resolveWatermarkColKey(sample map[string]any, col string) (string, bool) {
+	if _, ok := sample[col]; ok {
+		return col, true
+	}
+	for k := range sample {
+		if strings.EqualFold(k, col) {
+			return k, true
+		}
+	}
+	return "", false
+}
+
+func resolveWatermarkPKCols(sample map[string]any, pkCols []string) []string {
+	resolved := make([]string, len(pkCols))
+	for i, c := range pkCols {
+		if k, ok := resolveWatermarkColKey(sample, c); ok {
+			resolved[i] = k
+		} else {
+			resolved[i] = c
+		}
+	}
+	return resolved
+}
+
+func watermarkRowDigest(row map[string]any) string {
+	keys := make([]string, 0, len(row))
+	for k := range row {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		h.Write([]byte(k))
+		h.Write([]byte{0})
+		h.Write([]byte(formatWatermarkValue(row[k])))
+		h.Write([]byte{1})
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:8])
+}
+
+func buildWatermarkFingerprint(wm string, row map[string]any) string {
+	return wm + "\x1f" + watermarkRowDigest(row)
 }
 
 func extractWatermarkPK(row map[string]any, pkCols []string) string {
@@ -471,11 +567,12 @@ func (c *WatermarkPollCapture) Poll(ctx context.Context, db storage.DBAdapter, l
 	}
 
 	var (
-		changes    []model.RawChange
-		entries    []watermarkPendingEntry
-		readErrors []error
-		stagedCur  = make(map[string]string, len(c.confirmedCursor))
-		seq        = c.seqCounter
+		changes       []model.RawChange
+		entries       []watermarkPendingEntry
+		readErrors    []error
+		stagedCur     = make(map[string]string, len(c.confirmedCursor))
+		stagedEvicted map[string][]string
+		seq           = c.seqCounter
 	)
 	for tbl, cur := range c.confirmedCursor {
 		stagedCur[tbl] = cur
@@ -501,17 +598,33 @@ func (c *WatermarkPollCapture) Poll(ctx context.Context, db storage.DBAdapter, l
 		reachedEnd := len(rows) < remainingBudget
 		seen := c.confirmedSnapshot[r.TableName]
 		lastScannedPK := afterPK
+		if afterPK == "" {
+			if c.sweepSeen == nil {
+				c.sweepSeen = make(map[string]map[string]bool)
+			}
+			c.sweepSeen[r.TableName] = make(map[string]bool, len(rows))
+		}
+		sweepSet := c.sweepSeen[r.TableName]
 
+		wmKey := c.watermarkCol
+		resolvedPKCols := pkCols
 		if len(rows) > 0 {
-			if _, ok := rows[0][c.watermarkCol]; !ok {
+			var ok bool
+			wmKey, ok = resolveWatermarkColKey(rows[0], c.watermarkCol)
+			if !ok {
 				readErrors = append(readErrors, fmt.Errorf("watermark scan %s: required column %q is missing", r.TableName, c.watermarkCol))
 				continue
 			}
+			resolvedPKCols = resolveWatermarkPKCols(rows[0], pkCols)
 		}
 		for idx, row := range rows {
-			pk := extractWatermarkPK(row, pkCols)
+			pk := extractWatermarkPK(row, resolvedPKCols)
 			lastScannedPK = pk
-			wm := formatWatermarkValue(row[c.watermarkCol])
+			if sweepSet != nil {
+				sweepSet[pk] = true
+			}
+			wm := formatWatermarkValue(row[wmKey])
+			fp := buildWatermarkFingerprint(wm, row)
 			var (
 				prev   string
 				exists bool
@@ -522,7 +635,7 @@ func (c *WatermarkPollCapture) Poll(ctx context.Context, db storage.DBAdapter, l
 			var op string
 			if !exists {
 				op = model.OpInsert
-			} else if prev != wm {
+			} else if prev != fp {
 				op = model.OpUpdate
 			} else {
 				continue
@@ -535,7 +648,7 @@ func (c *WatermarkPollCapture) Poll(ctx context.Context, db storage.DBAdapter, l
 			seq++
 			rc := model.RawChange{
 				RawID:          seq,
-				SourceEventKey: buildWatermarkSourceKey(r.TableName, op, pk, wm, seq),
+				SourceEventKey: buildWatermarkSourceKey(r.TableName, op, pk, fp, seq),
 				TableName:      r.TableName,
 				Op:             op,
 				PKValue:        pk,
@@ -547,7 +660,7 @@ func (c *WatermarkPollCapture) Poll(ctx context.Context, db storage.DBAdapter, l
 				RawID:      rc.RawID,
 				TableName:  r.TableName,
 				PKValue:    pk,
-				Watermark:  wm,
+				Watermark:  fp,
 				CursorNext: cursorAfterRow,
 				Change:     rc,
 			})
@@ -555,6 +668,23 @@ func (c *WatermarkPollCapture) Poll(ctx context.Context, db storage.DBAdapter, l
 
 		if reachedEnd {
 			stagedCur[r.TableName] = ""
+			// A full table sweep from "" to end finished: compute deleted PKs absent from this sweep
+			// regardless of whether other rows changed in this poll, preventing unbounded snapshot growth!
+			if sweepSet != nil && seen != nil {
+				var evicted []string
+				for pk := range seen {
+					if !sweepSet[pk] {
+						evicted = append(evicted, pk)
+					}
+				}
+				if len(evicted) > 0 {
+					if stagedEvicted == nil {
+						stagedEvicted = make(map[string][]string)
+					}
+					stagedEvicted[r.TableName] = evicted
+				}
+			}
+			delete(c.sweepSeen, r.TableName)
 		} else if len(rows) > 0 {
 			stagedCur[r.TableName] = lastScannedPK
 		}
@@ -568,12 +698,19 @@ func (c *WatermarkPollCapture) Poll(ctx context.Context, db storage.DBAdapter, l
 		scanErr = &WatermarkScanError{Cause: err}
 	}
 	if len(changes) == 0 {
-		// No unacked changes found on this scan slice -> advance idle scan cursors safely.
+		// No unacked changes found on this scan slice -> apply any full-sweep evictions & advance idle cursors safely.
+		for tbl, pks := range stagedEvicted {
+			if m := c.confirmedSnapshot[tbl]; m != nil {
+				for _, pk := range pks {
+					delete(m, pk)
+				}
+			}
+		}
 		c.confirmedCursor = stagedCur
 		return nil, scanErr
 	}
 
-	batch := &watermarkPendingBatch{Entries: entries, CursorAfter: stagedCur}
+	batch := &watermarkPendingBatch{Entries: entries, CursorAfter: stagedCur, EvictedPKs: stagedEvicted}
 	payload, err := json.Marshal(batch)
 	if err != nil {
 		return nil, fmt.Errorf("encode watermark_poll pending batch: %w", err)
@@ -628,6 +765,13 @@ func (c *WatermarkPollCapture) Ack(ctx context.Context, db storage.DBAdapter, up
 		for tbl, cur := range c.inFlight.CursorAfter {
 			nextCur[tbl] = cur
 		}
+		for tbl, pks := range c.inFlight.EvictedPKs {
+			if m := nextSnap[tbl]; m != nil {
+				for _, pk := range pks {
+					delete(m, pk)
+				}
+			}
+		}
 	} else {
 		for _, ent := range acked {
 			nextCur[ent.TableName] = ent.CursorNext
@@ -671,6 +815,7 @@ func (c *WatermarkPollCapture) Ack(ctx context.Context, db storage.DBAdapter, up
 		c.inFlight = &watermarkPendingBatch{
 			Entries:     remaining,
 			CursorAfter: c.inFlight.CursorAfter,
+			EvictedPKs:  c.inFlight.EvictedPKs,
 		}
 	}
 	return nil
