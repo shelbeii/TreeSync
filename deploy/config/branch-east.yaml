@@ -1,4 +1,4 @@
-# 分公司级节点（Level 1）生产配置文件模板 — 支持免跳板机反向连接或 SSH 跳板机隧道
+# 分公司级节点（Level 1）Docker Compose 3 级集群配置模板（生产单机标准端口默认 :27310）— 支持免跳板机反向连接或 SSH 跳板机隧道
 node_id: "branch-east"
 listen_addr: ":18080"
 cluster_secret: "${TREESYNC_CLUSTER_SECRET}"
@@ -14,7 +14,7 @@ nodes:
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(mysql-group:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      # 远端节点不填写数据库连接串（每个节点仅持有本机库凭据，杜绝跨节点凭据泄露）
       capture_mode: "trigger_outbox"
 
   - id: "branch-east"
@@ -22,19 +22,20 @@ nodes:
     role: "branch"
     parent_id: "group-hq"
     endpoint: "http://treesync-branch-east:18080"
-    # 可选切换为 "ssh_bastion" 并填写下方 bastion 配置经跳板机主动连接集团
+    # 可选切换为 "ssh_bastion" 并取消下方 bastion 注释以经跳板机主动连接集团
     transport_mode: "reverse_ws_tunnel"
-    bastion:
-      enabled: false
-      host: "bastion.corp.internal"
-      port: 22
-      username: "sync-tunnel"
-      private_key_path: "/etc/treesync/id_ed25519"
+    # bastion:
+    #   enabled: true
+    #   host: "bastion.corp.internal"
+    #   port: 22
+    #   username: "sync-tunnel"
+    #   private_key_path: "/etc/treesync/id_ed25519"
+    #   host_key_fingerprint: "SHA256:..." # 或 known_hosts_path: "/etc/treesync/known_hosts"（生产必配防 MITM）
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(mysql-branch-east:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
-      # meta_db: "treesync_meta" # 可选：将 9 张 _sync_* 边车表隔离至同实例专用库，实现业务库零污染
+      dsn: "${TREESYNC_DB_DSN}"
+      # meta_db: "treesync_meta" # 可选：将 13 张 _sync_* 边车表隔离至同实例专用库，实现业务库零污染
       capture_mode: "trigger_outbox"
 
   - id: "station-e1"
@@ -47,7 +48,6 @@ nodes:
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(mysql-station-e1:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
       capture_mode: "trigger_outbox"
 
 rules:

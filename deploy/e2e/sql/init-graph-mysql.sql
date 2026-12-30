@@ -1,0 +1,79 @@
+-- Real MySQL 8.4 / MySQL 8.0 / MariaDB 11.4 GraphSync Multi-Subgraph E2E Schema
+CREATE DATABASE IF NOT EXISTS treesync_biz DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE IF NOT EXISTS treesync_meta DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+GRANT ALL PRIVILEGES ON treesync_biz.* TO 'treesync'@'%';
+GRANT ALL PRIVILEGES ON treesync_meta.* TO 'treesync'@'%';
+GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'treesync'@'%';
+FLUSH PRIVILEGES;
+
+USE treesync_biz;
+
+CREATE TABLE IF NOT EXISTS biz_work_orders (
+    order_id VARCHAR(64) PRIMARY KEY,
+    station_id VARCHAR(64) NOT NULL DEFAULT '',
+    title VARCHAR(255) NOT NULL DEFAULT '',
+    status VARCHAR(32) NOT NULL DEFAULT 'OPEN',
+    amount DOUBLE NOT NULL DEFAULT 0,
+    notes VARCHAR(500) NOT NULL DEFAULT '',
+    local_cache_tag VARCHAR(128) NOT NULL DEFAULT '',
+    updated_by VARCHAR(64) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS sys_dict (
+    dict_key VARCHAR(64) PRIMARY KEY,
+    dict_group VARCHAR(64) NOT NULL DEFAULT '',
+    dict_value VARCHAR(255) NOT NULL DEFAULT '',
+    remark VARCHAR(255) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_finance_audit (
+    audit_id VARCHAR(64) PRIMARY KEY,
+    station_id VARCHAR(64) NOT NULL DEFAULT '',
+    subject VARCHAR(255) NOT NULL DEFAULT '',
+    amount DOUBLE NOT NULL DEFAULT 0,
+    approval_state VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+    remark VARCHAR(500) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_orders (
+    order_id VARCHAR(64) PRIMARY KEY,
+    customer_name VARCHAR(128) NOT NULL DEFAULT '',
+    phone VARCHAR(64) NOT NULL DEFAULT '',
+    email VARCHAR(128) NOT NULL DEFAULT '',
+    id_card VARCHAR(64) NOT NULL DEFAULT '',
+    contact_token VARCHAR(128) NOT NULL DEFAULT '',
+    status VARCHAR(32) NOT NULL DEFAULT 'PAID',
+    amount DOUBLE NOT NULL DEFAULT 0,
+    secret_cost DOUBLE NOT NULL DEFAULT 0,
+    notes VARCHAR(500) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ods_orders (
+    _src_node VARCHAR(64) NOT NULL DEFAULT '',
+    order_id VARCHAR(64) NOT NULL,
+    cust_name VARCHAR(128) NOT NULL DEFAULT '',
+    phone VARCHAR(64) NOT NULL DEFAULT '',
+    email VARCHAR(128) NOT NULL DEFAULT '',
+    id_card VARCHAR(64) NOT NULL DEFAULT '',
+    contact_token VARCHAR(128) NOT NULL DEFAULT '',
+    ingest_channel VARCHAR(64) NOT NULL DEFAULT '',
+    status VARCHAR(32) NOT NULL DEFAULT 'PAID',
+    amount DOUBLE NOT NULL DEFAULT 0,
+    notes VARCHAR(500) NOT NULL DEFAULT '',
+    PRIMARY KEY (_src_node, order_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_parallel_metrics (
+    metric_id VARCHAR(64) PRIMARY KEY,
+    source_node VARCHAR(64) NOT NULL DEFAULT '',
+    metric_val DOUBLE NOT NULL DEFAULT 0,
+    remark VARCHAR(255) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS biz_stress_items (
+    item_id VARCHAR(64) PRIMARY KEY,
+    batch_tag VARCHAR(64) NOT NULL DEFAULT '',
+    seq_num INT NOT NULL DEFAULT 0,
+    payload VARCHAR(500) NOT NULL DEFAULT '',
+    amount DOUBLE NOT NULL DEFAULT 0
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

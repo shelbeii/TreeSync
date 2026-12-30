@@ -67,3 +67,9 @@ CREATE TABLE IF NOT EXISTS local_audit_logs (
     message TEXT NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 7. 预建独立边车库与 Binlog 复制权限，使 deploy/config/*.yaml 取消注释 meta_db 或切至 mysql_binlog 即开箱可用
+CREATE DATABASE IF NOT EXISTS treesync_meta DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+GRANT ALL PRIVILEGES ON treesync_meta.* TO 'treesync'@'%';
+GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'treesync'@'%';
+FLUSH PRIVILEGES;

@@ -1,0 +1,440 @@
+# Unified GraphSync Multi-Subgraph Real-Docker E2E Node Configuration Template
+# Each container receives ONLY its own GRAPH_NODE_ID / GRAPH_LISTEN_ADDR / DSN_* environment variable
+# so zero DB credentials leak across nodes while all 10 containers boot with identical v1 ConfigDigest.
+node_id: "${GRAPH_NODE_ID}"
+listen_addr: "${GRAPH_LISTEN_ADDR:-0.0.0.0:18080}"
+console_addr: "${GRAPH_CONSOLE_ADDR:-}"
+cluster_secret: "treesync-graph-e2e-hmac-secret-2026"
+enforce_firewall: true
+sync_interval_ms: 450
+config_version: 1
+mode: "graph"
+
+tuning:
+  batch_size: 500
+  max_batches_per_cycle: 25
+  max_concurrency: 24
+  apply_shards: 8
+  db_max_open_conns: 45
+  db_max_idle_conns: 15
+  circuit_base_backoff_ms: 800
+  circuit_max_backoff_ms: 4000
+
+graph:
+  version: 1
+  control_plane_node_id: "hq-main"
+
+  groups:
+    sg-org-tree:
+      id: "sg-org-tree"
+      name: "子图 1 · 经典三级异构树 (MySQL 8.4 ⇄ MariaDB 11.4 ⇄ PG 17)"
+      color: "#38bdf8"
+      description: "验证跨异构数据库的多级双向树形同步、优先级裁决与字段合并"
+    sg-active-active:
+      id: "sg-active-active"
+      name: "子图 2 · 跨引擎双活与三环无损拓扑 (Binlog ⇄ MySQL 8.0 ⇄ PG 17)"
+      color: "#a78bfa"
+      description: "验证 MySQL 8.4 原生 Binlog 零触发器双活、人工冲突仲裁与动态三节点环路零风暴收敛"
+    sg-analytics-dag:
+      id: "sg-analytics-dag"
+      name: "子图 3 · 多源防冲突脱敏汇聚 + 单向防火墙反拉 + SSH 跳板机定时归档"
+      color: "#34d399"
+      description: "验证同主键 Fan-In、全套 6 种列变换、反拉穿透单向防火墙与 SSH 跳板机 Cron 归档"
+
+  zone_policies:
+    - from_zone: "biz-south"
+      to_zone: "bi-core"
+      allowed: false
+      reason: "华南交易区单向防火墙禁止主动访问数仓核心区，必须采用 target_to_source 目标端反拉"
+    - from_zone: "bi-core"
+      to_zone: "biz-south"
+      allowed: true
+      reason: "允许 BI 数仓核心区主动反拉华南交易区"
+    - from_zone: "*"
+      to_zone: "archive"
+      allowed: true
+      require_bastion: true
+      reason: "归档冷库隔离网段仅允许通过 SSH 跳板机隧道访问"
+
+  nodes:
+    hq-main:
+      id: "hq-main"
+      name: "集团总部库 (MySQL 8.4)"
+      role: "group"
+      priority: 100
+      network_zone: "corp-hq"
+      endpoint: "http://172.30.0.10:18080"
+      group_id: "sg-org-tree"
+      online: true
+      position: { x: 190, y: 60 }
+      db:
+        driver: "mysql"
+        dsn: "${DSN_HQ_MAIN:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "trigger_outbox"
+
+    branch-east:
+      id: "branch-east"
+      name: "华东分公司库 (MariaDB 11.4)"
+      role: "branch"
+      priority: 80
+      network_zone: "corp-branch"
+      endpoint: "http://172.30.0.21:18080"
+      group_id: "sg-org-tree"
+      online: true
+      position: { x: 80, y: 300 }
+      db:
+        driver: "mariadb"
+        dsn: "${DSN_BRANCH_EAST:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "trigger_outbox"
+
+    station-sh:
+      id: "station-sh"
+      name: "上海一号站 (PostgreSQL 17)"
+      role: "station"
+      priority: 60
+      network_zone: "corp-edge"
+      endpoint: "http://172.30.0.22:18080"
+      group_id: "sg-org-tree"
+      online: true
+      position: { x: 280, y: 540 }
+      db:
+        driver: "postgres"
+        dsn: "${DSN_STATION_SH:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "trigger_outbox"
+
+    dc-beijing:
+      id: "dc-beijing"
+      name: "北京双活中心 (MySQL 8.4 Binlog)"
+      role: "primary"
+      priority: 90
+      network_zone: "dc-north"
+      endpoint: "http://172.30.0.31:18080"
+      group_id: "sg-active-active"
+      online: true
+      position: { x: 650, y: 110 }
+      db:
+        driver: "mysql"
+        dsn: "${DSN_DC_BEIJING:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "mysql_binlog"
+
+    dc-shenzhen:
+      id: "dc-shenzhen"
+      name: "深圳双活中心 (MySQL 8.0)"
+      role: "primary"
+      priority: 90
+      network_zone: "dc-south"
+      endpoint: "http://172.30.0.32:18080"
+      group_id: "sg-active-active"
+      online: true
+      position: { x: 820, y: 390 }
+      db:
+        driver: "mysql"
+        dsn: "${DSN_DC_SHENZHEN:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "trigger_outbox"
+
+    dc-hangzhou:
+      id: "dc-hangzhou"
+      name: "杭州扩展中心 (PostgreSQL 17)"
+      role: "primary"
+      priority: 85
+      network_zone: "dc-east"
+      endpoint: "http://172.30.0.33:18080"
+      group_id: "sg-active-active"
+      online: true
+      position: { x: 560, y: 420 }
+      db:
+        driver: "postgres"
+        dsn: "${DSN_DC_HANGZHOU:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "trigger_outbox"
+
+    shop-alpha:
+      id: "shop-alpha"
+      name: "华东电商交易库 (MySQL 8.4)"
+      role: "source"
+      priority: 70
+      network_zone: "biz-east"
+      endpoint: "http://172.30.0.41:18080"
+      group_id: "sg-analytics-dag"
+      online: true
+      position: { x: 1120, y: 60 }
+      db:
+        driver: "mysql"
+        dsn: "${DSN_SHOP_ALPHA:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "trigger_outbox"
+
+    shop-beta:
+      id: "shop-beta"
+      name: "华南电商交易库 (PostgreSQL 17 · 防火墙隔离)"
+      role: "source"
+      priority: 70
+      network_zone: "biz-south"
+      endpoint: "http://172.30.1.20:18080"
+      group_id: "sg-analytics-dag"
+      online: true
+      position: { x: 1470, y: 110 }
+      db:
+        driver: "postgres"
+        dsn: "${DSN_SHOP_BETA:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "trigger_outbox"
+
+    bi-warehouse:
+      id: "bi-warehouse"
+      name: "集团 BI 分析数仓 (MySQL 8.4)"
+      role: "warehouse"
+      priority: 50
+      network_zone: "bi-core"
+      endpoint: "http://172.30.0.43:18080"
+      group_id: "sg-analytics-dag"
+      online: true
+      position: { x: 1250, y: 340 }
+      db:
+        driver: "mysql"
+        dsn: "${DSN_BI_WAREHOUSE:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "trigger_outbox"
+
+    archive-cold:
+      id: "archive-cold"
+      name: "历史归档冷库 (MariaDB 11.4 · SSH 跳板机)"
+      role: "archive"
+      priority: 20
+      network_zone: "archive"
+      endpoint: "http://172.30.2.10:18080"
+      group_id: "sg-analytics-dag"
+      online: true
+      position: { x: 1410, y: 580 }
+      db:
+        driver: "mariadb"
+        dsn: "${DSN_ARCHIVE_COLD:-}"
+        meta_db: "treesync_meta"
+        capture_mode: "trigger_outbox"
+
+  edges:
+    edge-hq-branch:
+      id: "edge-hq-branch"
+      name: "总部 ⇄ 华东 (WS 实时)"
+      source_node_id: "hq-main"
+      target_node_id: "branch-east"
+      bidirectional: true
+      enabled: true
+      dial_direction: "source_to_target"
+      transport_mode: "reverse_ws_tunnel"
+      sync_mode: "realtime_ws"
+      relay_policy: "relay_all"
+      template_id: "tpl-tree-bidi"
+
+    edge-branch-sh:
+      id: "edge-branch-sh"
+      name: "华东 ⇄ 上海站 (轮询)"
+      source_node_id: "branch-east"
+      target_node_id: "station-sh"
+      bidirectional: true
+      enabled: true
+      dial_direction: "mutual"
+      transport_mode: "direct_push_pull"
+      sync_mode: "interval_poll"
+      interval_ms: 500
+      relay_policy: "relay_all"
+      template_id: "tpl-tree-bidi"
+
+    edge-bj-sz:
+      id: "edge-bj-sz"
+      name: "京深双活实时通道 (Binlog ⇄ Trigger)"
+      source_node_id: "dc-beijing"
+      target_node_id: "dc-shenzhen"
+      bidirectional: true
+      enabled: true
+      dial_direction: "source_to_target"
+      transport_mode: "reverse_ws_tunnel"
+      sync_mode: "realtime_ws"
+      relay_policy: "relay_all"
+      template_id: "tpl-aa-bidi"
+
+    edge-alpha-bi:
+      id: "edge-alpha-bi"
+      name: "华东订单脱敏汇聚"
+      source_node_id: "shop-alpha"
+      target_node_id: "bi-warehouse"
+      bidirectional: false
+      enabled: true
+      dial_direction: "source_to_target"
+      transport_mode: "direct_push_pull"
+      sync_mode: "interval_poll"
+      interval_ms: 500
+      relay_policy: "relay_all"
+      template_id: "tpl-masked-fanin"
+
+    edge-beta-bi:
+      id: "edge-beta-bi"
+      name: "华南订单反拉脱敏汇聚 (PG -> MySQL)"
+      source_node_id: "shop-beta"
+      target_node_id: "bi-warehouse"
+      bidirectional: false
+      enabled: true
+      dial_direction: "target_to_source"
+      transport_mode: "parent_pull_push"
+      sync_mode: "interval_poll"
+      interval_ms: 500
+      relay_policy: "relay_all"
+      template_id: "tpl-masked-fanin"
+
+    edge-bi-archive:
+      id: "edge-bi-archive"
+      name: "夜间定时归档 (SSH 跳板机 + Cron 02:00)"
+      source_node_id: "bi-warehouse"
+      target_node_id: "archive-cold"
+      bidirectional: false
+      enabled: true
+      dial_direction: "source_to_target"
+      transport_mode: "ssh_bastion"
+      bastion:
+        enabled: true
+        host: "172.30.0.11"
+        port: 2222
+        username: "jumpuser"
+        password: "${GRAPH_BASTION_PASS:-}"
+      sync_mode: "cron_batch"
+      cron_expr: "0 2 * * *"
+      relay_policy: "relay_all"
+      max_lag_retention_hours: 168
+      template_id: "tpl-archive-ods"
+
+rule_templates:
+  - id: "tpl-tree-bidi"
+    name: "子图1 三级树形异构双向模板"
+    description: "工单字段合并 + 过滤本地草稿 + 排除缓存列；字典按节点优先级裁决；压测表高频同步"
+    table_rules:
+      - id: "tr-tree-work-orders"
+        name: "工单双向合并"
+        enabled: true
+        source_table: "biz_work_orders"
+        primary_key: "order_id"
+        exclude_columns: ["local_cache_tag"]
+        row_filters:
+          - column: "status"
+            op: "!="
+            value: "LOCAL_DRAFT"
+        conflict_strategy: "FIELD_MERGE"
+        schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+      - id: "tr-tree-sys-dict"
+        name: "数据字典(节点优先级)"
+        enabled: true
+        source_table: "sys_dict"
+        primary_key: "dict_key"
+        conflict_strategy: "NODE_PRIORITY_WINS"
+        schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+      - id: "tr-tree-stress"
+        name: "树形高并发压测表"
+        enabled: true
+        source_table: "biz_stress_items"
+        primary_key: "item_id"
+        conflict_strategy: "HLC_LWW"
+        schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "tpl-aa-bidi"
+    name: "子图2 双活与多跳无损环路模板"
+    description: "订单双向字段合并 + 财务审计人工冲突仲裁 + 压测表高频双活"
+    table_rules:
+      - id: "tr-aa-orders"
+        name: "订单双活无损合并"
+        enabled: true
+        source_table: "biz_orders"
+        primary_key: "order_id"
+        conflict_strategy: "FIELD_MERGE"
+        schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+      - id: "tr-aa-finance"
+        name: "财务核销人工仲裁"
+        enabled: true
+        source_table: "biz_finance_audit"
+        primary_key: "audit_id"
+        conflict_strategy: "MANUAL_REVIEW"
+        schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+      - id: "tr-aa-stress"
+        name: "双活压测表"
+        enabled: true
+        source_table: "biz_stress_items"
+        primary_key: "item_id"
+        conflict_strategy: "HLC_LWW"
+        schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "tpl-masked-fanin"
+    name: "子图3 多源防主键冲突全套脱敏汇聚模板"
+    description: "过滤 DRAFT，裁剪 secret_cost，映射 customer_name->cust_name，应用全部 6 种确定性列变换并写入 ods_orders"
+    table_rules:
+      - id: "tr-fanin-orders"
+        name: "订单脱敏汇聚至 ods_orders"
+        enabled: true
+        source_table: "biz_orders"
+        target_table: "ods_orders"
+        primary_key: "order_id"
+        target_primary_key: "_src_node,order_id"
+        exclude_columns: ["secret_cost"]
+        column_mapping:
+          customer_name: "cust_name"
+        column_transforms:
+          - column: "phone"
+            type: "MASK_PHONE"
+          - column: "email"
+            type: "MASK_EMAIL"
+          - column: "id_card"
+            type: "MASK_IDCARD"
+          - column: "contact_token"
+            type: "SHA256"
+          - column: "ingest_channel"
+            type: "CONST_VALUE"
+            value: "ECOMMERCE_FANIN"
+          - column: "_src_node"
+            type: "SOURCE_NODE_TAG"
+        row_filters:
+          - column: "status"
+            op: "!="
+            value: "DRAFT"
+        conflict_strategy: "SOURCE_WINS"
+        schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+  - id: "tpl-archive-ods"
+    name: "子图3 归档冷库 Cron 批量模板"
+    description: "将数仓 ods_orders 与系统字典定时归档至隔离网段 MariaDB 冷库"
+    table_rules:
+      - id: "tr-archive-ods-orders"
+        name: "归档 ods_orders"
+        enabled: true
+        source_table: "ods_orders"
+        primary_key: "_src_node,order_id"
+        conflict_strategy: "SOURCE_WINS"
+        schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+      - id: "tr-archive-sys-dict"
+        name: "归档系统字典"
+        enabled: true
+        source_table: "sys_dict"
+        primary_key: "dict_key"
+        conflict_strategy: "SOURCE_WINS"
+        schema_mismatch_policy: "IGNORE_EXTRA_COLS"
+
+edge_bindings:
+  edge-hq-branch:
+    edge_id: "edge-hq-branch"
+    template_id: "tpl-tree-bidi"
+  edge-branch-sh:
+    edge_id: "edge-branch-sh"
+    template_id: "tpl-tree-bidi"
+  edge-bj-sz:
+    edge_id: "edge-bj-sz"
+    template_id: "tpl-aa-bidi"
+  edge-alpha-bi:
+    edge_id: "edge-alpha-bi"
+    template_id: "tpl-masked-fanin"
+  edge-beta-bi:
+    edge_id: "edge-beta-bi"
+    template_id: "tpl-masked-fanin"
+  edge-bi-archive:
+    edge_id: "edge-bi-archive"
+    template_id: "tpl-archive-ods"

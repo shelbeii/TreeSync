@@ -22,6 +22,7 @@ $$;
 -- 二、创建独立边车 Schema（推荐与业务 Schema 隔离）
 -- -----------------------------------------------------------------------------
 CREATE SCHEMA IF NOT EXISTS "treesync_meta" AUTHORIZATION treesync;
+ALTER SCHEMA "treesync_meta" OWNER TO treesync;
 
 -- -----------------------------------------------------------------------------
 -- 三、创建 13 张 _sync_* 边车表、索引及 32 槽位防环标记
@@ -63,7 +64,9 @@ CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_outbox" (
   target_nodes_json TEXT NOT NULL DEFAULT '',
   origin_node_id VARCHAR(128) NOT NULL,
   origin_level INTEGER NOT NULL DEFAULT 0,
+  origin_priority INTEGER NOT NULL DEFAULT 0,
   received_from VARCHAR(128) NOT NULL DEFAULT '',
+  source_edge_id VARCHAR(128) NOT NULL DEFAULT '',
   hops_json TEXT NOT NULL DEFAULT '[]',
   hlc_ts BIGINT NOT NULL,
   hlc_logical BIGINT NOT NULL,
@@ -77,6 +80,8 @@ CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_outbox" (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_table ON "treesync_meta"."_sync_outbox" (table_name);
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_created ON "treesync_meta"."_sync_outbox" (created_at);
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_created_seq ON "treesync_meta"."_sync_outbox" (created_at, seq_id);
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_op_seq ON "treesync_meta"."_sync_outbox" (op, seq_id DESC);
 COMMENT ON TABLE "treesync_meta"."_sync_outbox" IS 'TreeSync 数据同步流水与发件箱账本表（支撑断网续传与有界 GC 清理）';
 
 CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_applied_events" (
@@ -97,6 +102,7 @@ CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_row_meta" (
   last_hlc VARCHAR(191) NOT NULL,
   last_origin_node VARCHAR(128) NOT NULL,
   last_origin_level INTEGER NOT NULL DEFAULT 0,
+  last_origin_priority INTEGER NOT NULL DEFAULT 0,
   last_event_id VARCHAR(128) NOT NULL,
   col_stamps_json TEXT NOT NULL DEFAULT '{}',
   is_deleted SMALLINT NOT NULL DEFAULT 0,
@@ -124,6 +130,7 @@ CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_conflicts" (
   table_name VARCHAR(128) NOT NULL,
   pk_column VARCHAR(128) NOT NULL,
   pk_value VARCHAR(255) NOT NULL,
+  remote_op VARCHAR(32) NOT NULL DEFAULT '',
   owner_node_id VARCHAR(128) NOT NULL DEFAULT '',
   strategy VARCHAR(64) NOT NULL,
   status VARCHAR(32) NOT NULL,
@@ -141,6 +148,7 @@ CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_conflicts" (
   resolved_at TIMESTAMPTZ NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status_time ON "treesync_meta"."_sync_conflicts" (status, resolved_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status_created ON "treesync_meta"."_sync_conflicts" (status, created_at DESC, conflict_id DESC);
 COMMENT ON TABLE "treesync_meta"."_sync_conflicts" IS 'TreeSync 数据并发冲突与人工仲裁队列表（PENDING 永不自动清理）';
 
 CREATE TABLE IF NOT EXISTS "treesync_meta"."_sync_dlq" (
@@ -214,15 +222,20 @@ COMMENT ON TABLE "treesync_meta"."_sync_sessions" IS 'TreeSync 控制面服务�
 -- -----------------------------------------------------------------------------
 -- 四、授予业务 Schema 与边车 Schema 权限（业务 Schema 默认为 public）
 -- -----------------------------------------------------------------------------
+-- 注：若生产库回收了 PUBLIC 的 CONNECT 权限，请同时执行：
+--     GRANT CONNECT ON DATABASE <your_biz_db> TO treesync;
 GRANT USAGE, CREATE ON SCHEMA public TO treesync;
-GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON ALL TABLES IN SCHEMA public TO treesync;
+GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA public TO treesync;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO treesync;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
-  GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON TABLES TO treesync;
+  GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES, TRIGGER ON TABLES TO treesync;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public
   GRANT USAGE, SELECT ON SEQUENCES TO treesync;
--- 注：若业务表由非 postgres 账号创建，请追加 FOR ROLE <app_role>；
---     若开启 sync_ddl 对存量业务表自动 ADD/MODIFY COLUMN，需将表属主角色授予 treesync。
+-- 注：若业务表由非 postgres 账号创建，请追加 FOR ROLE <app_owner_role>；
+--     【重要】在 PostgreSQL 中，trigger_outbox 首次安装触发器即会执行 DROP TRIGGER IF EXISTS
+--     （后续规则刷新/停用及 sync_ddl 对存量业务表执行 ALTER TABLE 亦然），PostgreSQL 要求具备业务表属主角色成员权限；
+--     凡业务表属主为其他角色（如 postgres 或 app_owner），必须取消下一行注释并执行：
+--     GRANT <app_owner_role> TO treesync;
 
 GRANT ALL PRIVILEGES ON SCHEMA "treesync_meta" TO treesync;
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA "treesync_meta" TO treesync;

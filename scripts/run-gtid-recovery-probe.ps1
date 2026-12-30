@@ -51,9 +51,15 @@ function Assert-Evidence([string]$Name, [string[]]$Expected) {
 }
 
 function Read-LabGTIDStream([string]$Checkpoint) {
-    $PSNativeCommandUseErrorActionPreference = $false
-    $stream = docker @Compose exec -T -e MYSQL_PWD=gtid-probe-root replacement /tmp/treesync-gtid-probe $Checkpoint 2>&1
-    return [pscustomobject]@{ exit_code = $LASTEXITCODE; text = ($stream -join "`n") }
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $stream = docker @Compose exec -T -e MYSQL_PWD=gtid-probe-root replacement /tmp/treesync-gtid-probe $Checkpoint 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    return [pscustomobject]@{ exit_code = $code; text = ($stream -join "`n") }
 }
 
 function Assert-PendingGTIDStream([string]$Checkpoint, [string]$PendingGTID, [string]$LogFile) {
@@ -61,7 +67,7 @@ function Assert-PendingGTIDStream([string]$Checkpoint, [string]$PendingGTID, [st
     $stream.text | Set-Content -LiteralPath (Join-Path $LogDir $LogFile) -Encoding utf8
     if ($stream.exit_code -ne 0) { throw "The replacement GTID stream failed: $($stream.text)" }
     $evidence = $stream.text | ConvertFrom-Json
-    $changes = $evidence.changes | ConvertTo-Json -Depth 6 -Compress -AsArray
+    $changes = ConvertTo-Json -InputObject @($evidence.changes) -Depth 6 -Compress
     $expectedChanges = '[{"operation":"update","table":"recovery_probe.orders","rows":[[1,1],[1,2]]},{"operation":"delete","table":"recovery_probe.orders","rows":[[2,1]]},{"operation":"insert","table":"recovery_probe.orders","rows":[[3,2]]}]'
     if (($evidence.gtids -join ',') -ne $PendingGTID -or $evidence.commits -ne 1 -or $changes -ne $expectedChanges) {
         throw 'The replacement stream did not deliver exactly the missing transaction and its row changes.'
@@ -168,7 +174,13 @@ SET GLOBAL super_read_only=ON;
     $failure = $_.Exception.Message
     throw
 } finally {
-    docker @Compose logs --no-color --tail 80 *> (Join-Path $LogDir 'mysql-fixtures.log')
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        docker @Compose logs --no-color --tail 80 *> (Join-Path $LogDir 'mysql-fixtures.log')
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
     docker @Compose down -v --remove-orphans
     if ($LASTEXITCODE -ne 0) {
         $result = 'FAILED'

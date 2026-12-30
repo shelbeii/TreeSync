@@ -1,0 +1,465 @@
+# ==============================================================================
+# GraphSync Real Multi-Subgraph, Heterogeneous Multi-DB, Multi-Subnet Docker E2E Stack
+#
+# - 10 Independent Production RDBMS Containers (4 real DB engines + dedicated treesync_meta):
+#     * MySQL 8.4 (hq-main, dc-beijing [mysql_binlog!], shop-alpha, bi-warehouse)
+#     * MySQL 8.0 (dc-shenzhen)
+#     * MariaDB 11.4 (branch-east, archive-cold)
+#     * PostgreSQL 17 (station-sh, dc-hangzhou, shop-beta)
+# - 10 Real GraphSync Candidate Node Containers (`treesync serve --config ...`)
+# - 1 Real RFC 4254 SSH Bastion Jump-Host Container (`--allow-targets 172.30.2.10:18080`)
+# - 3 Isolated Linux Docker Subnets enforcing REAL kernel-level firewall boundaries:
+#     * net_g_ctrl      (172.30.0.0/24): Core control & data nodes + SSH bastion front leg
+#     * net_g_biz_south (172.30.1.0/24): Isolated shop-beta (PG 17); bi-warehouse reaches shop-beta,
+#                                        while shop-beta has ZERO route to bi-warehouse (172.30.0.43:18080)!
+#     * net_g_archive   (172.30.2.0/24): Isolated archive-cold (MariaDB 11.4); ONLY reachable via ssh-bastion!
+# ==============================================================================
+
+networks:
+  net_g_ctrl:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  net_g_biz_south:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.1.0/24
+  net_g_archive:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.2.0/24
+
+x-mysql84-common: &mysql84-common
+  image: mysql:8.4
+  environment:
+    MYSQL_ROOT_PASSWORD: rootpass
+    MYSQL_DATABASE: treesync_biz
+    MYSQL_USER: treesync
+    MYSQL_PASSWORD: treesync123
+  volumes:
+    - ./sql/init-graph-mysql.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+  healthcheck:
+    test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -utreesync -ptreesync123 --silent"]
+    interval: 3s
+    timeout: 3s
+    retries: 40
+    start_period: 10s
+
+x-mariadb-common: &mariadb-common
+  image: mariadb:11.4
+  environment:
+    MARIADB_ROOT_PASSWORD: rootpass
+    MARIADB_DATABASE: treesync_biz
+    MARIADB_USER: treesync
+    MARIADB_PASSWORD: treesync123
+  volumes:
+    - ./sql/init-graph-mysql.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+  healthcheck:
+    test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+    interval: 3s
+    timeout: 3s
+    retries: 40
+    start_period: 10s
+
+x-postgres-common: &postgres-common
+  image: postgres:17
+  environment:
+    POSTGRES_USER: treesync
+    POSTGRES_PASSWORD: treesync123
+    POSTGRES_DB: treesync_biz
+  volumes:
+    - ./sql/init-graph-postgres.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U treesync -d treesync_biz"]
+    interval: 3s
+    timeout: 3s
+    retries: 40
+    start_period: 5s
+
+services:
+  # ==================== 10 INDEPENDENT HETEROGENEOUS DATABASES ====================
+  db-hq-main:
+    <<: *mysql84-common
+    container_name: ts-graph-db-hq-main
+    command:
+      - --server-id=101
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=48M
+      - --performance-schema=OFF
+      - --max-connections=100
+    ports:
+      - "127.0.0.1:33401:3306"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.101
+
+  db-branch-east:
+    <<: *mariadb-common
+    container_name: ts-graph-db-branch-east
+    command:
+      - --server-id=102
+      - --log-bin=mariadb-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --character-set-server=utf8mb4
+      - --innodb-buffer-pool-size=48M
+      - --max-connections=100
+    ports:
+      - "127.0.0.1:33402:3306"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.102
+
+  db-station-sh:
+    <<: *postgres-common
+    container_name: ts-graph-db-station-sh
+    ports:
+      - "127.0.0.1:54403:5432"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.103
+
+  db-dc-beijing:
+    <<: *mysql84-common
+    container_name: ts-graph-db-dc-beijing
+    command:
+      - --server-id=104
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=48M
+      - --performance-schema=OFF
+      - --max-connections=100
+    ports:
+      - "127.0.0.1:33404:3306"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.104
+
+  db-dc-shenzhen:
+    image: mysql:8.0
+    container_name: ts-graph-db-dc-shenzhen
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: treesync_biz
+      MYSQL_USER: treesync
+      MYSQL_PASSWORD: treesync123
+    command:
+      - --server-id=105
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=48M
+      - --performance-schema=OFF
+      - --max-connections=100
+    volumes:
+      - ./sql/init-graph-mysql.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -utreesync -ptreesync123 --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 10s
+    ports:
+      - "127.0.0.1:33405:3306"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.105
+
+  db-dc-hangzhou:
+    <<: *postgres-common
+    container_name: ts-graph-db-dc-hangzhou
+    ports:
+      - "127.0.0.1:54406:5432"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.106
+
+  db-shop-alpha:
+    <<: *mysql84-common
+    container_name: ts-graph-db-shop-alpha
+    command:
+      - --server-id=107
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=48M
+      - --performance-schema=OFF
+      - --max-connections=100
+    ports:
+      - "127.0.0.1:33407:3306"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.107
+
+  db-shop-beta:
+    <<: *postgres-common
+    container_name: ts-graph-db-shop-beta
+    ports:
+      - "127.0.0.1:54408:5432"
+    networks:
+      net_g_biz_south:
+        ipv4_address: 172.30.1.108
+
+  db-bi-warehouse:
+    <<: *mysql84-common
+    container_name: ts-graph-db-bi-warehouse
+    command:
+      - --server-id=109
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --innodb-buffer-pool-size=64M
+      - --performance-schema=OFF
+      - --max-connections=120
+    ports:
+      - "127.0.0.1:33409:3306"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.109
+
+  db-archive-cold:
+    <<: *mariadb-common
+    container_name: ts-graph-db-archive-cold
+    command:
+      - --server-id=110
+      - --log-bin=mariadb-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --log-bin-trust-function-creators=1
+      - --character-set-server=utf8mb4
+      - --innodb-buffer-pool-size=48M
+      - --max-connections=100
+    ports:
+      - "127.0.0.1:33410:3306"
+    networks:
+      net_g_archive:
+        ipv4_address: 172.30.2.110
+
+  # ==================== REAL SSH BASTION JUMP HOST (ONLY BRIDGE TO net_g_archive) ====================
+  ssh-bastion:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    build:
+      context: ../..
+      dockerfile: deploy/e2e/Dockerfile.fast
+    container_name: ts-graph-ssh-bastion
+    command: ["bastion", "--listen", ":2222", "--user", "jumpuser", "--pass", "graph-bastion-2026", "--allow-targets", "172.30.2.10:18080"]
+    healthcheck:
+      disable: true
+    ports:
+      - "127.0.0.1:29222:2222"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.11
+      net_g_archive:
+        ipv4_address: 172.30.2.11
+
+  # ==================== 10 REAL GRAPHSYNC NODE CONTAINERS ====================
+  node-hq-main:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-hq-main
+    depends_on:
+      db-hq-main:
+        condition: service_healthy
+      ssh-bastion:
+        condition: service_started
+    environment:
+      GRAPH_NODE_ID: "hq-main"
+      GRAPH_LISTEN_ADDR: "0.0.0.0:18080"
+      GRAPH_CONSOLE_ADDR: "0.0.0.0:8080"
+      GRAPH_BASTION_PASS: "graph-bastion-2026"
+      DSN_HQ_MAIN: "treesync:treesync123@tcp(172.30.0.101:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    ports:
+      - "127.0.0.1:29320:8080"
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.10
+      net_g_biz_south:
+        ipv4_address: 172.30.1.10
+
+  node-branch-east:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-branch-east
+    depends_on:
+      db-branch-east:
+        condition: service_healthy
+    environment:
+      GRAPH_NODE_ID: "branch-east"
+      GRAPH_LISTEN_ADDR: "0.0.0.0:18080"
+      DSN_BRANCH_EAST: "treesync:treesync123@tcp(172.30.0.102:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.21
+
+  node-station-sh:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-station-sh
+    depends_on:
+      db-station-sh:
+        condition: service_healthy
+    environment:
+      GRAPH_NODE_ID: "station-sh"
+      GRAPH_LISTEN_ADDR: "0.0.0.0:18080"
+      DSN_STATION_SH: "postgres://treesync:treesync123@172.30.0.103:5432/treesync_biz?sslmode=disable"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.22
+
+  node-dc-beijing:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-dc-beijing
+    depends_on:
+      db-dc-beijing:
+        condition: service_healthy
+    environment:
+      GRAPH_NODE_ID: "dc-beijing"
+      GRAPH_LISTEN_ADDR: "0.0.0.0:18080"
+      DSN_DC_BEIJING: "treesync:treesync123@tcp(172.30.0.104:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.31
+
+  node-dc-shenzhen:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-dc-shenzhen
+    depends_on:
+      db-dc-shenzhen:
+        condition: service_healthy
+    environment:
+      GRAPH_NODE_ID: "dc-shenzhen"
+      GRAPH_LISTEN_ADDR: "0.0.0.0:18080"
+      DSN_DC_SHENZHEN: "treesync:treesync123@tcp(172.30.0.105:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.32
+
+  node-dc-hangzhou:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-dc-hangzhou
+    depends_on:
+      db-dc-hangzhou:
+        condition: service_healthy
+    environment:
+      GRAPH_NODE_ID: "dc-hangzhou"
+      GRAPH_LISTEN_ADDR: "0.0.0.0:18080"
+      DSN_DC_HANGZHOU: "postgres://treesync:treesync123@172.30.0.106:5432/treesync_biz?sslmode=disable"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.33
+
+  node-shop-alpha:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-shop-alpha
+    depends_on:
+      db-shop-alpha:
+        condition: service_healthy
+    environment:
+      GRAPH_NODE_ID: "shop-alpha"
+      GRAPH_LISTEN_ADDR: "0.0.0.0:18080"
+      DSN_SHOP_ALPHA: "treesync:treesync123@tcp(172.30.0.107:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.41
+
+  node-shop-beta:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-shop-beta
+    depends_on:
+      db-shop-beta:
+        condition: service_healthy
+    environment:
+      GRAPH_NODE_ID: "shop-beta"
+      GRAPH_LISTEN_ADDR: "172.30.1.20:18080"
+      DSN_SHOP_BETA: "postgres://treesync:treesync123@172.30.1.108:5432/treesync_biz?sslmode=disable"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://172.30.1.20:18080/healthz >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+      start_period: 3s
+    networks:
+      net_g_biz_south:
+        ipv4_address: 172.30.1.20
+
+  node-bi-warehouse:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-bi-warehouse
+    depends_on:
+      db-bi-warehouse:
+        condition: service_healthy
+      ssh-bastion:
+        condition: service_started
+    environment:
+      GRAPH_NODE_ID: "bi-warehouse"
+      # Bind ONLY on net_g_ctrl so shop-beta on net_g_biz_south has ZERO kernel TCP route to bi-warehouse!
+      GRAPH_LISTEN_ADDR: "172.30.0.43:18080"
+      GRAPH_BASTION_PASS: "graph-bastion-2026"
+      DSN_BI_WAREHOUSE: "treesync:treesync123@tcp(172.30.0.109:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://172.30.0.43:18080/healthz >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 3s
+      retries: 25
+      start_period: 3s
+    networks:
+      net_g_ctrl:
+        ipv4_address: 172.30.0.43
+      net_g_biz_south:
+        ipv4_address: 172.30.1.43
+
+  node-archive-cold:
+    image: ${TREESYNC_GRAPH_E2E_IMAGE:-treesync-e2e:local}
+    container_name: ts-graph-archive-cold
+    depends_on:
+      db-archive-cold:
+        condition: service_healthy
+      ssh-bastion:
+        condition: service_started
+    environment:
+      GRAPH_NODE_ID: "archive-cold"
+      GRAPH_LISTEN_ADDR: "0.0.0.0:18080"
+      DSN_ARCHIVE_COLD: "treesync:treesync123@tcp(172.30.2.110:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+    volumes:
+      - ./configs/graph/node.yaml:/etc/treesync/node.yaml:ro
+    command: ["serve", "--config", "/etc/treesync/node.yaml"]
+    networks:
+      net_g_archive:
+        ipv4_address: 172.30.2.10

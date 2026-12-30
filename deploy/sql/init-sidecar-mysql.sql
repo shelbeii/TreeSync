@@ -51,7 +51,9 @@ CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_outbox` (
   target_nodes_json TEXT COMMENT '显式目标节点列表 JSON（用于撤回/定向修复）',
   origin_node_id VARCHAR(128) NOT NULL COMMENT '事件最初产生的源头节点 ID',
   origin_level INT NOT NULL DEFAULT 0 COMMENT '源头节点树层级（L0 集团 / L1 分公司 / L2 站级 / L3+ 子站）',
+  origin_priority INT NOT NULL DEFAULT 0 COMMENT '源头节点图优先级权重（用于 NODE_PRIORITY_WINS 冲突仲裁）',
   received_from VARCHAR(128) DEFAULT '' COMMENT '中继接收来源邻居节点 ID（用于防回传防环）',
+  source_edge_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT '图模式中继事件的入边 ID（用于防折返与白名单中继）',
   hops_json TEXT COMMENT '事件传播跳点路径 JSON 数组',
   hlc_ts BIGINT NOT NULL COMMENT '混合逻辑时钟物理毫秒时间戳',
   hlc_logical INT UNSIGNED NOT NULL COMMENT '混合逻辑时钟逻辑计数器',
@@ -63,7 +65,9 @@ CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_outbox` (
   config_version BIGINT NOT NULL DEFAULT 0 COMMENT '产生该事件时的集群配置版本号',
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '事件入队时间',
   INDEX idx_outbox_table (table_name),
-  INDEX idx_outbox_created (created_at)
+  INDEX idx_outbox_created (created_at),
+  INDEX idx_outbox_created_seq (created_at, seq_id),
+  INDEX idx_outbox_op_seq (op, seq_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 数据同步流水与发件箱账本表（支撑断网续传与有界 GC 清理）';
 
 CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_applied_events` (
@@ -83,6 +87,7 @@ CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_row_meta` (
   last_hlc VARCHAR(191) NOT NULL COMMENT '该行最新胜出的混合逻辑时钟（HLC）',
   last_origin_node VARCHAR(128) NOT NULL COMMENT '该行最新写入来源节点 ID',
   last_origin_level INT NOT NULL DEFAULT 0 COMMENT '该行最新写入来源节点层级',
+  last_origin_priority INT NOT NULL DEFAULT 0 COMMENT '该行最新写入来源节点图优先级权重',
   last_event_id VARCHAR(128) NOT NULL COMMENT '该行最新应用的同步事件 ID',
   col_stamps_json LONGTEXT COMMENT '列级 HLC 版本映射 JSON（支撑 FIELD_MERGE 字段级无损合并及删除墓碑）',
   is_deleted TINYINT NOT NULL DEFAULT 0 COMMENT '是否已删除墓碑标记（1=已删墓碑，加速有界 GC 索引扫描）',
@@ -95,7 +100,7 @@ CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_row_meta` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 业务行与列级版本元数据表（记录每行每列最新 HLC 与边车归属节点，活跃行永不清理）';
 
 CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_checkpoints` (
-  peer_node_id VARCHAR(128) NOT NULL COMMENT '对端邻居节点 ID',
+  peer_node_id VARCHAR(128) NOT NULL COMMENT '对端邻居节点 ID（Tree 模式）或边级游标键 edge:<edgeID>（GraphSync 模式）',
   direction VARCHAR(32) NOT NULL COMMENT '同步方向（pull / push / peer_pull_ack）',
   last_seq_id BIGINT NOT NULL DEFAULT 0 COMMENT '已确认同步到的 _sync_outbox.seq_id 游标位置',
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '游标最后推进时间',
@@ -108,8 +113,9 @@ CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_conflicts` (
   table_name VARCHAR(128) NOT NULL COMMENT '业务表名',
   pk_column VARCHAR(128) NOT NULL COMMENT '业务主键列名',
   pk_value VARCHAR(255) NOT NULL COMMENT '业务记录主键值',
+  remote_op VARCHAR(32) NOT NULL DEFAULT '' COMMENT '触发冲突的远端操作类型（INSERT / UPDATE / DELETE）',
   owner_node_id VARCHAR(128) DEFAULT '' COMMENT '记录归属节点 ID',
-  strategy VARCHAR(64) NOT NULL COMMENT '命中的冲突解决策略（FIELD_MERGE / HLC_LWW / HIGHER_LEVEL_WINS / LOWER_LEVEL_WINS / MANUAL_REVIEW）',
+  strategy VARCHAR(64) NOT NULL COMMENT '命中的冲突解决策略（FIELD_MERGE / HLC_LWW / HIGHER_LEVEL_WINS / LOWER_LEVEL_WINS / MANUAL_REVIEW / NODE_PRIORITY_WINS / SOURCE_WINS / TARGET_WINS）',
   status VARCHAR(32) NOT NULL COMMENT '冲突处理状态（PENDING 待人工仲裁 / AUTO_RESOLVED 已自动解决 / RESOLVED 已人工裁决）',
   local_json LONGTEXT COMMENT '冲突时本地行数据快照（JSON）',
   remote_json LONGTEXT COMMENT '冲突时远端行数据快照（JSON）',
@@ -123,7 +129,8 @@ CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_conflicts` (
   summary TEXT COMMENT '冲突差异与仲裁结果摘要说明',
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP COMMENT '冲突发现时间',
   resolved_at TIMESTAMP NULL COMMENT '冲突解决时间',
-  INDEX idx_conflicts_status_time (status, resolved_at, created_at)
+  INDEX idx_conflicts_status_time (status, resolved_at, created_at),
+  INDEX idx_conflicts_status_created (status, created_at, conflict_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 数据并发冲突与人工仲裁队列表（PENDING 永不自动清理）';
 
 CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_dlq` (
@@ -140,7 +147,7 @@ CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_dlq` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 同步异常死信重试队列表（单条隔离不阻塞正常表，PENDING 永不自动清理）';
 
 CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_config_store` (
-  config_key VARCHAR(128) PRIMARY KEY COMMENT '配置键名（cluster_config / node_epoch / binlog_checkpoint）',
+  config_key VARCHAR(128) PRIMARY KEY COMMENT '配置键名（cluster_config / node_epoch / binlog_checkpoint / watermark_poll_checkpoint / history_gaps / gap_recovery_jobs / last_config_publish / mysql_ha_source / graph_draft / graph_layout 等）',
   version BIGINT NOT NULL DEFAULT 0 COMMENT '集群配置递增版本号（高于 YAML v1 时重启优先恢复）',
   payload_json LONGTEXT NOT NULL COMMENT '配置快照 JSON（不含数据库明文 DSN）',
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '配置最后保存时间'
@@ -195,8 +202,8 @@ CREATE TABLE IF NOT EXISTS `treesync_meta`.`_sync_sessions` (
 CREATE USER IF NOT EXISTS 'treesync'@'127.0.0.1' IDENTIFIED BY 'TreeSync@2026!';
 -- CREATE USER IF NOT EXISTS 'treesync'@'%' IDENTIFIED BY 'TreeSync@2026!';
 
--- 业务库权限（请将 `your_biz_db` 替换为实际业务库名；含 CREATE/ALTER 以支持安全 DDL 同步）
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, TRIGGER
+-- 业务库权限（请将 `your_biz_db` 替换为实际业务库名；含 CREATE/ALTER/REFERENCES 以支持安全 DDL 与外键同步）
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES, TRIGGER
   ON `your_biz_db`.* TO 'treesync'@'127.0.0.1';
 
 -- 独立边车库全部权限
@@ -205,7 +212,9 @@ GRANT ALL PRIVILEGES ON `treesync_meta`.* TO 'treesync'@'127.0.0.1';
 -- 【可选】如该节点采用零触发器的 mysql_binlog 模式，取消下一行注释（并确保 my.cnf 开启 binlog_format=ROW 与 binlog_row_image=FULL）：
 -- GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'treesync'@'127.0.0.1';
 
--- 【推荐】使用 trigger_outbox 模式且 MySQL 开启 Binlog 时防止建触发器报 1419 错误（建议同步写入 my.cnf）：
-SET GLOBAL log_bin_trust_function_creators = 1;
-
+-- 立即刷新授权表使上述账号与权限生效（确保不依赖下方可选全局参数权限）
 FLUSH PRIVILEGES;
+
+-- 【按需取消注释】自建 MySQL 使用 trigger_outbox 模式且开启 Binlog 时，取消下一行注释并写入 my.cnf [mysqld] 防止建触发器报 1419 错误；
+-- 托管云 RDS（无 SUPER 权限）请在云控制台参数组开启 log_bin_trust_function_creators = 1；使用 mysql_binlog 模式无需此项：
+-- SET GLOBAL log_bin_trust_function_creators = 1;

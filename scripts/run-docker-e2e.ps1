@@ -40,10 +40,13 @@ if ($CandidateImage) {
     $oldBuildEnv = @{ GOOS = $env:GOOS; GOARCH = $env:GOARCH; CGO_ENABLED = $env:CGO_ENABLED }
     Push-Location (Join-Path $RepoRoot "backend")
     try {
+        $dockerArch = (docker version --format '{{.Server.Arch}}' 2>$null | Select-Object -First 1)
+        if (-not $dockerArch) { $dockerArch = "amd64" }
+        if ($dockerArch -eq "aarch64") { $dockerArch = "arm64" } elseif ($dockerArch -eq "x86_64") { $dockerArch = "amd64" }
         $env:GOOS = "linux"
-        $env:GOARCH = "amd64"
+        $env:GOARCH = $dockerArch
         $env:CGO_ENABLED = "0"
-        go build -ldflags="-s -w" -o (Join-Path $binDir "treesync-linux") ./cmd/treesync
+        go build -trimpath -ldflags="-s -w" -o (Join-Path $binDir "treesync-linux") ./cmd/treesync
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {
         foreach ($name in $oldBuildEnv.Keys) {
@@ -87,8 +90,14 @@ try {
 } catch {
     $failed = $true
     Write-Host $_ -ForegroundColor Red
-    docker @compose ps -a *> (Join-Path $LogDir "docker-cluster-status.log")
-    docker @compose logs --no-color --tail 200 *> (Join-Path $LogDir "docker-cluster-containers.log")
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        docker @compose ps -a *> (Join-Path $LogDir "docker-cluster-status.log")
+        docker @compose logs --no-color --tail 200 *> (Join-Path $LogDir "docker-cluster-containers.log")
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
 } finally {
     if ($KeepUp) {
         Write-Host "Cluster left running: docker $($compose -join ' ') --profile l3 --profile ha down -v"

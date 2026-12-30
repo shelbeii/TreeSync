@@ -204,6 +204,8 @@ services:
       dockerfile: deploy/e2e/Dockerfile.fast
     container_name: ts-e2e-ssh-bastion
     command: ["bastion", "--listen", ":2222", "--user", "jumpuser", "--pass", "jump-pass-2026", "--allow-targets", "172.29.0.10:18080"]
+    healthcheck:
+      disable: true
     ports:
       - "127.0.0.1:22222:2222"
     networks:

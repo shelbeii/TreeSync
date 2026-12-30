@@ -1,7 +1,9 @@
 # Ultra-fast E2E container image using locally cached alpine:3.22 + pre-compiled static Linux binary (<2s build, zero network pull)
 FROM alpine:3.22
+RUN addgroup -S treesync && adduser -S -G treesync treesync
 WORKDIR /app
 COPY backend/bin/treesync-linux /app/treesync
-RUN chmod +x /app/treesync
+RUN chmod +x /app/treesync && chown -R treesync:treesync /app
+USER treesync
 EXPOSE 8080 18080 2222
 ENTRYPOINT ["/app/treesync"]

@@ -1,6 +1,6 @@
 # 生产级 3 级独立 MySQL 8.0 集群一键编排（集团 + 华东分公司 + 上海一号站）
-# 启动命令：cd deploy && docker compose -f docker-compose.mysql-cluster.yml up -d --build
-# 管理控制台：http://localhost:8080
+# 启动命令：cd deploy && TREESYNC_CLUSTER_SECRET=change-me-in-prod docker compose -f docker-compose.mysql-cluster.yml up -d --build
+# 集团控制面 REST API：http://localhost:8080（默认管理员 admin / Admin@123，首次登录强制改密；Web 控制台需独立部署 frontend/dist 并反代 /api、/metrics、/healthz、/readyz）
 
 services:
   mysql-group:
@@ -16,7 +16,7 @@ services:
     ports:
       - "127.0.0.1:33061:3306"
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h localhost -uroot --silent"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -34,7 +34,7 @@ services:
     ports:
       - "127.0.0.1:33062:3306"
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h localhost -uroot --silent"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -52,12 +52,13 @@ services:
     ports:
       - "127.0.0.1:33063:3306"
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysqladmin ping -h localhost -uroot --silent"]
       interval: 5s
       timeout: 3s
       retries: 20
 
   treesync-group:
+    image: treesync-local:latest
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -68,12 +69,14 @@ services:
       - ./config/group-hq.yaml:/etc/treesync/node.yaml:ro
     environment:
       TREESYNC_CLUSTER_SECRET: ${TREESYNC_CLUSTER_SECRET:?set TREESYNC_CLUSTER_SECRET}
+      TREESYNC_DB_DSN: ${TREESYNC_GROUP_DB_DSN:-treesync:treesync123@tcp(mysql-group:3306)/treesync_biz?parseTime=true&charset=utf8mb4}
     command: ["serve", "--config", "/etc/treesync/node.yaml"]
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:18080:18080"
 
   treesync-branch-east:
+    image: treesync-local:latest
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -84,11 +87,13 @@ services:
       - ./config/branch-east.yaml:/etc/treesync/node.yaml:ro
     environment:
       TREESYNC_CLUSTER_SECRET: ${TREESYNC_CLUSTER_SECRET:?set TREESYNC_CLUSTER_SECRET}
+      TREESYNC_DB_DSN: ${TREESYNC_BRANCH_EAST_DB_DSN:-treesync:treesync123@tcp(mysql-branch-east:3306)/treesync_biz?parseTime=true&charset=utf8mb4}
     command: ["serve", "--config", "/etc/treesync/node.yaml"]
     ports:
       - "127.0.0.1:18081:18080"
 
   treesync-station-e1:
+    image: treesync-local:latest
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -99,6 +104,7 @@ services:
       - ./config/station-e1.yaml:/etc/treesync/node.yaml:ro
     environment:
       TREESYNC_CLUSTER_SECRET: ${TREESYNC_CLUSTER_SECRET:?set TREESYNC_CLUSTER_SECRET}
+      TREESYNC_DB_DSN: ${TREESYNC_STATION_E1_DB_DSN:-treesync:treesync123@tcp(mysql-station-e1:3306)/treesync_biz?parseTime=true&charset=utf8mb4}
     command: ["serve", "--config", "/etc/treesync/node.yaml"]
     ports:
       - "127.0.0.1:18082:18080"

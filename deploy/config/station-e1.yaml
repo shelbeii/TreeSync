@@ -1,4 +1,4 @@
-# 站级节点（Level 2）生产配置文件模板 — 无需访问集团，仅与分公司直连，支持集团故障接管
+# 站级节点（Level 2）Docker Compose 3 级集群配置模板（生产单机标准端口默认 :27310）— 无需访问集团，仅与分公司直连，支持集团故障接管
 node_id: "station-e1"
 listen_addr: ":18080"
 cluster_secret: "${TREESYNC_CLUSTER_SECRET}"
@@ -14,7 +14,7 @@ nodes:
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(mysql-group:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
+      # 远端节点不填写数据库连接串（每个节点仅持有本机库凭据，杜绝跨节点凭据泄露）
       capture_mode: "trigger_outbox"
 
   - id: "branch-east"
@@ -26,7 +26,6 @@ nodes:
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(mysql-branch-east:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
       capture_mode: "trigger_outbox"
 
   - id: "station-e1"
@@ -39,8 +38,8 @@ nodes:
     online: true
     db:
       driver: "mysql"
-      dsn: "treesync:treesync123@tcp(mysql-station-e1:3306)/treesync_biz?parseTime=true&charset=utf8mb4"
-      # meta_db: "treesync_meta" # 可选：将 9 张 _sync_* 边车表隔离至同实例专用库，实现业务库零污染
+      dsn: "${TREESYNC_DB_DSN}"
+      # meta_db: "treesync_meta" # 可选：将 13 张 _sync_* 边车表隔离至同实例专用库，实现业务库零污染
       capture_mode: "trigger_outbox"
 
 rules:

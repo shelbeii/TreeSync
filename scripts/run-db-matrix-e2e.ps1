@@ -96,7 +96,13 @@ try {
 } catch {
     $failed = $true
     Write-Host $_ -ForegroundColor Red
-    docker @compose logs --no-color --tail 200 *> (Join-Path $LogDir "db-matrix-containers.log")
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        docker @compose logs --no-color --tail 200 *> (Join-Path $LogDir "db-matrix-containers.log")
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
 } finally {
     foreach ($name in $previous.Keys) {
         [Environment]::SetEnvironmentVariable($name, $previous[$name], "Process")
