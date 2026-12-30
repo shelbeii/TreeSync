@@ -991,9 +991,16 @@ func TestE2E09_RealMySQL_ConflictStrategiesAndRemoteArbitration(t *testing.T) {
 	mustExec(t, dbGroup, `UPDATE biz_device_telemetry SET metric_value = 50.0 WHERE device_id = 'DEV-E2E-1'`)
 	mustExec(t, dbSE1, `UPDATE biz_device_telemetry SET metric_value = 88.8 WHERE device_id = 'DEV-E2E-1'`)
 
-	// D. HLC_LWW: Group edits first, wait 300ms so Station's HLC is strictly greater -> Station MUST win!
+	// D. HLC_LWW: Group edits first; wait until group-hq actually captures it into _sync_outbox
+	// (stamping its HLC) before Station writes so Station's HLC is deterministically greater
+	// regardless of 500ms trigger_outbox ticker phase alignment -> Station MUST win!
 	mustExec(t, dbGroup, `UPDATE biz_station_notes SET content = 'group-earlier-lww', updated_by = 'group-hq' WHERE note_id = 'NOTE-LWW-1'`)
-	time.Sleep(300 * time.Millisecond)
+	waitUntil(t, 10*time.Second, "group-hq captures NOTE-LWW-1 into _sync_outbox before Station writes", func() bool {
+		var cnt int
+		err := dbGroup.QueryRow(`SELECT COUNT(*) FROM _sync_outbox WHERE table_name = 'biz_station_notes' AND pk_value = 'NOTE-LWW-1' AND after_json LIKE '%group-earlier-lww%'`).Scan(&cnt)
+		return err == nil && cnt > 0
+	})
+	time.Sleep(50 * time.Millisecond)
 	mustExec(t, dbSE1, `UPDATE biz_station_notes SET content = 'station-later-lww', updated_by = 'station-e1' WHERE note_id = 'NOTE-LWW-1'`)
 
 	// E1. MANUAL_REVIEW UPDATE conflict: Group sets amount=11000, Station sets amount=14500
@@ -1011,19 +1018,36 @@ func TestE2E09_RealMySQL_ConflictStrategiesAndRemoteArbitration(t *testing.T) {
 	reconnect()
 
 	// Verify A, B, C, D converge identically across all 3 real MySQL servers!
-	waitUntil(t, 25*time.Second, "FIELD_MERGE, HIGHER_LEVEL_WINS, LOWER_LEVEL_WINS, HLC_LWW converge across all 3 MySQLs", func() bool {
-		for _, db := range []*sql.DB{dbGroup, dbBE, dbSE1} {
+	// Wait window (45s) exceeds default CircuitMaxBackoffMS (30s) in case the 3s WAN partition opened backoff.
+	dbNames := []string{"group-hq", "branch-east", "station-e1"}
+	dbs := []*sql.DB{dbGroup, dbBE, dbSE1}
+	var lastSnap string
+	deadline := time.Now().Add(45 * time.Second)
+	converged := false
+	for time.Now().Before(deadline) {
+		allOK := true
+		var sb strings.Builder
+		for i, db := range dbs {
 			st, _ := queryCol(db, "SELECT status FROM biz_work_orders WHERE order_id = ?", "WO-E2E-EAST-1")
 			nt, _ := queryCol(db, "SELECT notes FROM biz_work_orders WHERE order_id = ?", "WO-E2E-EAST-1")
 			pr, _ := queryCol(db, "SELECT unit_price FROM biz_pricing_policy WHERE policy_id = ?", "POL-E2E-EAST")
 			mv, _ := queryCol(db, "SELECT metric_value FROM biz_device_telemetry WHERE device_id = ?", "DEV-E2E-1")
 			lc, _ := queryCol(db, "SELECT content FROM biz_station_notes WHERE note_id = ?", "NOTE-LWW-1")
+			fmt.Fprintf(&sb, "%s(st=%q,nt=%q,pr=%q,mv=%q,lc=%q) ", dbNames[i], st, nt, pr, mv, lc)
 			if st != "GROUP_MERGED" || nt != "STATION_MERGED" || pr != "1.25" || mv != "88.8" || lc != "station-later-lww" {
-				return false
+				allOK = false
 			}
 		}
-		return true
-	})
+		lastSnap = sb.String()
+		if allOK {
+			converged = true
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !converged {
+		t.Fatalf("timeout after 45s waiting for FIELD_MERGE/HIGHER_LEVEL_WINS/LOWER_LEVEL_WINS/HLC_LWW convergence across all 3 MySQLs; last state: %s", lastSnap)
+	}
 
 	// Regression Proof (v1.3.7 P0): Post-FIELD_MERGE sequential same-origin update MUST NOT be dropped!
 	mustExec(t, dbSE1, `UPDATE biz_work_orders SET notes = 'STATION_MERGED_V2' WHERE order_id = 'WO-E2E-EAST-1'`)
