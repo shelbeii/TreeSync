@@ -7,6 +7,8 @@
 [![MySQL](https://img.shields.io/badge/MySQL-5.6%20~%209.x%20%7C%20MariaDB-4479A1.svg)](https://www.mysql.com/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-10%20~%2017%2B-336791.svg)](https://www.postgresql.org/)
 
+[快速体验](#10-秒快速体验内置-9-节点--3-子图-graphsync-沙箱--独立-web-控制台) · [架构全景](#架构全景双模拓扑与非对称穿透) · [数据库支持矩阵](#数据库与采集模式支持矩阵) · [生产部署](#生产环境部署mysql--mariadb--postgresql) · [测试门禁](#运行自动化测试与发布门禁验证) · [文档目录](#标准软件工程文档目录) · [贡献指南](./CONTRIBUTING.md) · [安全策略](./SECURITY.md)
+
 **TreeSync / GraphSync** 是一款面向生产环境与开源社区设计的**轻量级、无外部中间件、插件化、支持非对称网络隔离**的分布式数据库同步引擎与可视化管理平台，**原生双模支持**：
 
 - **经典 N 级树形模式（`mode: "tree"`）**：专为 **“集团级 → 分公司级 → 站级 → 任意 N 级子集”** 多级隔离架构打造，基于物化路径自动按归属路由、汇聚与分发；
@@ -38,11 +40,56 @@
 
 ---
 
+## 架构全景（双模拓扑与非对称穿透）
+
+```mermaid
+flowchart LR
+  subgraph Control["可视化控制面 (:27320 · RBAC + Studio)"]
+    UI["React 19 + React Flow 双主题画布"]
+    API["18 个 Graph API + Tree 运维 API + Prometheus"]
+  end
+
+  subgraph Tree["模式一：TreeSync N 级树形 (mode: tree)"]
+    HQ["L0 集团级<br/>MySQL / PG"]
+    BR["L1 分公司级<br/>反向 WS / 拉推 / 跳板机"]
+    ST["L2~LN 站级与子站<br/>自动容灾旁路"]
+    HQ <-->|"子树路由 / 广播"| BR
+    BR <-->|"子树路由 / 广播"| ST
+    HQ -.->|"中间层失联自动旁路"| ST
+  end
+
+  subgraph Graph["模式二：GraphSync 自由多子图 (mode: graph)"]
+    AA1["主活 A"] <-->|"双向 HLC / FIELD_MERGE"| AA2["主活 B"]
+    SRC1["业务源 1"] -->|"脱敏 + SOURCE_NODE_TAG"| DW["汇聚数仓 PG"]
+    SRC2["业务源 2"] -->|"表改名 + Cron 归档"| DW
+  end
+
+  UI --> API
+  API -->|"热发布 / 边级 Merkle v2 对账"| Tree
+  API -->|"Tarjan 防环校验 + 原子发布"| Graph
+```
+
+---
+
+## 数据库与采集模式支持矩阵
+
+| 数据库引擎 | 适用场景 | `trigger_outbox`（默认） | `mysql_binlog`（零触发器） | `watermark_poll`（零 DDL） | 安全异构 DDL | 13 表边车 + HA 租约 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: |
+| **MySQL 5.6 ~ 9.x** | 生产主力（含 5.6 767B 索引自动限缩与 8.4 GTID 换源） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **MariaDB 10.2 ~ 11.x** | 生产主力（独立 `mariadb` 驱动与方言适配） | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **PostgreSQL 10 ~ 17+** | 生产主力（独立 `treesync_meta` Schema 隔离与 MySQL 异构互通） | ✅ | — | ✅ | ✅ | ✅ |
+| **SQLite 3.x（纯 Go）** | 零配置沙箱、轻量边缘节点与集成测试 | ✅ | — | ✅ | ✅ | ✅ |
+
+---
+
 ## 10 秒快速体验（内置 9 节点 / 3 子图 GraphSync 沙箱 + 独立 Web 控制台）
 
-无需提前安装任何数据库，两条命令即可在本地拉起内置沙箱（默认 `--mode graph` 启动 **9 节点 / 3 独立业务子图** GraphSync 沙箱；传入 `--mode tree` 可启动经典 **6 节点三级树形**沙箱；传入 `--data-dir ./sandbox-data` 可持久化重启）：
+无需提前安装任何数据库，拉取代码后两条命令即可在本地启动内置沙箱（默认 `--mode graph` 启动 **9 节点 / 3 独立业务子图** GraphSync 沙箱；传入 `--mode tree` 可启动经典 **6 节点三级树形**沙箱；传入 `--data-dir ./sandbox-data` 可持久化重启）：
 
 ```bash
+# 0. 克隆仓库
+git clone https://github.com/shelbeii/TreeSync.git && cd TreeSync
+
 # 1. 编译并启动后端纯 API 沙箱（控制面 API :8080，默认 --mode graph）
 cd backend
 go build -o treesync ./cmd/treesync
@@ -132,9 +179,9 @@ cd backend; go test -count=1 ./cmd/... ./internal/...
 
 | 文档 | 说明 |
 | --- | --- |
-| [docs/website/index.html](./docs/website/index.html) | **交互式网页版使用与运维文档**（双击打开或访问 `/docs/index.html`，含交互式 `node.yaml` 生成器、GraphSync/TreeSync 指南与高频排错） |
-| [docs/website/onboarding.html](./docs/website/onboarding.html) | **交互式节点上线指南**（双击打开或访问 `/docs/onboarding.html`，覆盖集团/分公司/站级与 GraphSync 节点上线，一键生成 `.sql` 与 `node.yaml`） |
-| [docs/website/implementation.html](./docs/website/implementation.html) | **交互式网页版实现原理与技术细节文档**（双击打开或访问 `/docs/implementation.html`，含架构图、流水线图、GraphSync 原理与技术栈全解） |
+| [docs/website/index.html](./docs/website/index.html) | **交互式网页版使用与运维文档**（克隆后本地浏览器打开，或经已部署控制台 `/docs/index.html` 访问，含交互式 `node.yaml` 生成器） |
+| [docs/website/onboarding.html](./docs/website/onboarding.html) | **交互式节点上线指南**（本地打开或访问 `/docs/onboarding.html`，覆盖集团/分公司/站级与 GraphSync 节点上线，一键生成 `.sql` 与 `node.yaml`） |
+| [docs/website/implementation.html](./docs/website/implementation.html) | **交互式网页版实现原理与技术细节文档**（本地打开或访问 `/docs/implementation.html`，含架构图、流水线图、GraphSync 原理与技术栈全解） |
 | [docs/04-operations-manual.md](./docs/04-operations-manual.md) | **快速使用与生产运维手册（Markdown 活文档）**（CLI、Tree/Graph YAML、35 项 `RuntimeTuning`、全部 API、双平面指标、安全加固与发布门禁） |
 | [docs/08-branch-node-onboarding-sop.md](./docs/08-branch-node-onboarding-sop.md) | **生产节点上线操作手册 SOP（Markdown 活文档）**（分步建库授权、Tree/Graph 配置、热挂载、存量安全对齐与验收排错） |
 | [docs/07-implementation-guide.md](./docs/07-implementation-guide.md) | **项目实现原理与技术细节文档（Markdown 活文档）**（技术栈、模块索引、核心实现原理与演进同步日志） |
@@ -163,6 +210,8 @@ cd backend; go test -count=1 ./cmd/... ./internal/...
 
 ---
 
-## License
+## 参与贡献、安全与开源协议
 
-Apache License 2.0 — 欢迎 Fork、二次开发、扩展自定义插件（`DBAdapter` / `CapturePlugin` / `TransportPlugin` / `ConflictResolver`）并向社区贡献 PR。
+- **贡献指南**：欢迎 Fork、提交 Issue 与 Pull Request，或基于五大插件接口（`DBAdapter` / `CapturePlugin` / `TransportPlugin` / `ConflictResolver` / `Reconcile`）扩展生态，详见 [CONTRIBUTING.md](./CONTRIBUTING.md) 与 [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)。
+- **安全披露**：如发现安全漏洞，请勿提交公开 Issue，请按 [SECURITY.md](./SECURITY.md) 指引私密上报。
+- **开源协议**：本项目基于 [Apache License 2.0](./LICENSE) 开源。

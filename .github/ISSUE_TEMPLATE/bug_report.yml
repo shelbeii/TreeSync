@@ -1,0 +1,58 @@
+name: Bug 报告 / Bug Report
+description: 反馈同步引擎、CDC、DDL、传输穿透、对账或 Web 控制台中的问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢提交 Bug 报告！如果是安全漏洞，请勿在此公开提交，请先参阅 `SECURITY.md`。
+  - type: input
+    id: version
+    attributes:
+      label: TreeSync 版本（`treesync version`）
+      placeholder: "例如：v1.4.5 或 Git Commit SHA"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 拓扑模式
+      options:
+        - "TreeSync 经典 N 级树形 (mode: tree)"
+        - "GraphSync 自由多子图 (mode: graph)"
+        - "内置沙箱 (treesync demo)"
+    validations:
+      required: true
+  - type: dropdown
+    id: db_and_cdc
+    attributes:
+      label: 数据库与采集模式
+      options:
+        - "MySQL 8.x / 9.x + trigger_outbox"
+        - "MySQL 8.x / 9.x + mysql_binlog"
+        - "MySQL 5.6 / 5.7 + trigger_outbox / mysql_binlog"
+        - "MariaDB 10.2+ / 11.x"
+        - "PostgreSQL 10~17+"
+        - "SQLite 3.x"
+        - "异构跨库（MySQL <-> PostgreSQL）"
+        - "watermark_poll 水位轮询"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      description: 请描述期望行为、实际表现及最小复现步骤
+      placeholder: |
+        1. 节点配置 / 规则配置...
+        2. 执行写入或网络切换操作...
+        3. 观察到的异常现象...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志、`--check-config` 输出或脱敏配置片段
+      description: 请务必移除密码、DSN 凭据与 TREESYNC_CLUSTER_SECRET！
+      render: shell

@@ -1,0 +1,24 @@
+name: 功能建议 / Feature Request
+description: 提出新数据库方言、冲突策略、传输插件、GraphSync 能力或控制台体验改进
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 业务场景与痛点
+      description: 描述你希望解决的同步拓扑、网络隔离、数据库适配或运维场景
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案或设计思路
+      description: 描述期望的配置、API、CLI 或界面交互方式
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 备选方案或补充上下文
+      description: 是否考虑过现有插件扩展点或其他替代方案？
