@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   Maximize2,
   Minimize2,
@@ -9,6 +10,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { NodeRuntimeStats, TopologyLink } from '../api/client'
+import { acquireBodyScrollLock, hasActiveModalOverlay } from './Modal'
 import {
   captureLabel,
   driverLabel,
@@ -283,6 +285,10 @@ interface HoverState {
   kind: 'node' | 'link'
   x: number
   y: number
+  stageW: number
+  stageH: number
+  nodeId?: string
+  linkKey?: string
   node?: NodeRuntimeStats
   link?: TopologyLink
 }
@@ -305,9 +311,18 @@ export const TopologyGraph: React.FC<Props> = React.memo(
     const [hoveredLinkKey, setHoveredLinkKey] = useState<string | null>(null)
     const [activeModeFilter, setActiveModeFilter] = useState<string | null>(null)
     const [tooltip, setTooltip] = useState<HoverState | null>(null)
+    const [entering, setEntering] = useState(() => {
+      if (typeof window === 'undefined') return false
+      return !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    })
 
     const stageRef = useRef<HTMLDivElement | null>(null)
+    const svgRef = useRef<SVGSVGElement | null>(null)
     const dragOriginRef = useRef<{ startX: number; startY: number; panX: number; panY: number } | null>(null)
+    const pendingPanRef = useRef<{ x: number; y: number } | null>(null)
+    const dragRafRef = useRef<number | null>(null)
+    const zoomRef = useRef(zoom)
+    zoomRef.current = zoom
 
     const isDark = theme === 'dark'
     const animateParticles = links.length <= 24
@@ -329,14 +344,42 @@ export const TopologyGraph: React.FC<Props> = React.memo(
       setPan({ x: 0, y: 0 })
     }, [])
 
-    // Esc exits fullscreen cleanly
+    // Clear transient hover/tooltip/drag state & entrance animation when toggling fullscreen portal
+    useEffect(() => {
+      setTooltip(null)
+      setHoveredNodeId(null)
+      setHoveredLinkKey(null)
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current)
+        dragRafRef.current = null
+      }
+      pendingPanRef.current = null
+      dragOriginRef.current = null
+      setDragging(false)
+      if (fullscreen) setEntering(false)
+    }, [fullscreen])
+
+    useEffect(() => {
+      return () => {
+        if (dragRafRef.current !== null) {
+          window.cancelAnimationFrame(dragRafRef.current)
+          dragRafRef.current = null
+        }
+      }
+    }, [])
+
+    // Lock body scroll and exit fullscreen cleanly on Esc (only when no modal/drawer sits above)
     useEffect(() => {
       if (!fullscreen) return
+      const releaseScroll = acquireBodyScrollLock()
       const onKey = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') setFullscreen(false)
+        if (e.key === 'Escape' && !hasActiveModalOverlay()) setFullscreen(false)
       }
       window.addEventListener('keydown', onKey)
-      return () => window.removeEventListener('keydown', onKey)
+      return () => {
+        releaseScroll()
+        window.removeEventListener('keydown', onKey)
+      }
     }, [fullscreen])
 
     const nodeMap = useMemo(() => {
@@ -661,13 +704,15 @@ export const TopologyGraph: React.FC<Props> = React.memo(
     }, [activeModeFilter, activeTransportCounts])
 
     const updateTooltipCoords = useCallback(
-      (e: React.MouseEvent, payload: Omit<HoverState, 'x' | 'y'>) => {
+      (e: React.MouseEvent, payload: Omit<HoverState, 'x' | 'y' | 'stageW' | 'stageH'>) => {
         const rect = stageRef.current?.getBoundingClientRect()
         if (!rect) return
         setTooltip({
           ...payload,
           x: e.clientX - rect.left,
           y: e.clientY - rect.top,
+          stageW: rect.width,
+          stageH: rect.height,
         })
       },
       [],
@@ -694,15 +739,32 @@ export const TopologyGraph: React.FC<Props> = React.memo(
       if (!dragOriginRef.current) return
       const dx = e.clientX - dragOriginRef.current.startX
       const dy = e.clientY - dragOriginRef.current.startY
-      setPan({
+      pendingPanRef.current = {
         x: dragOriginRef.current.panX + dx,
         y: dragOriginRef.current.panY + dy,
-      })
+      }
+      if (dragRafRef.current === null) {
+        dragRafRef.current = window.requestAnimationFrame(() => {
+          dragRafRef.current = null
+          const next = pendingPanRef.current
+          if (next && svgRef.current) {
+            svgRef.current.style.transform = `translate3d(${next.x}px, ${next.y}px, 0) scale(${zoomRef.current})`
+          }
+        })
+      }
     }, [])
 
     const handlePointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
       if (!dragOriginRef.current) return
       dragOriginRef.current = null
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current)
+        dragRafRef.current = null
+      }
+      if (pendingPanRef.current) {
+        setPan(pendingPanRef.current)
+        pendingPanRef.current = null
+      }
       setDragging(false)
       try {
         e.currentTarget.releasePointerCapture(e.pointerId)
@@ -711,14 +773,75 @@ export const TopologyGraph: React.FC<Props> = React.memo(
       }
     }, [])
 
-    const handleWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
-      if (!e.ctrlKey && !e.metaKey) return
-      e.preventDefault()
-      const factor = e.deltaY < 0 ? 1.1 : 0.91
-      setZoom((prev) => Math.max(0.55, Math.min(2.2, Number((prev * factor).toFixed(2)))))
-    }, [])
+    // Attach native non-passive wheel listener so Ctrl/Cmd+Wheel zoom calls preventDefault cleanly without console warnings
+    useEffect(() => {
+      const el = stageRef.current
+      if (!el) return
+      const onWheel = (e: WheelEvent) => {
+        if (!e.ctrlKey && !e.metaKey) return
+        e.preventDefault()
+        const factor = e.deltaY < 0 ? 1.1 : 0.91
+        setZoom((prev) => Math.max(0.55, Math.min(2.2, Number((prev * factor).toFixed(2)))))
+      }
+      el.addEventListener('wheel', onWheel, { passive: false })
+      return () => el.removeEventListener('wheel', onWheel)
+    }, [fullscreen])
 
     const hasFilteredLinks = !!activeModeFilter
+
+    // Tree Signal Cascade (Version 1) timing map — skip recomputation once entrance completes
+    const cascadeMeta = useMemo(() => {
+      if (!entering) {
+        return {
+          nodeDelayById: new Map<string, number>(),
+          linkDelayByKey: new Map<string, number>(),
+          particlesDelayMs: 0,
+          totalEnterMs: 0,
+        }
+      }
+      const maxLevel = nodes.reduce((m, n) => Math.max(m, n.level), 0)
+      const cappedMaxLevel = Math.min(maxLevel, 5)
+
+      const nodesByLevel = new Map<number, NodeRuntimeStats[]>()
+      for (const n of nodes) {
+        const list = nodesByLevel.get(n.level) || []
+        list.push(n)
+        nodesByLevel.set(n.level, list)
+      }
+      const nodeDelayById = new Map<string, number>()
+      nodesByLevel.forEach((row, lvl) => {
+        const sorted = [...row].sort((a, b) => (layout.pos.get(a.node_id)?.x ?? 0) - (layout.pos.get(b.node_id)?.x ?? 0))
+        sorted.forEach((n, idx) => {
+          nodeDelayById.set(n.node_id, 60 + Math.min(lvl, 5) * 460 + Math.min(idx, 6) * 75)
+        })
+      })
+
+      const linksByFromLevel = new Map<number, ComputedLink[]>()
+      for (const cl of layout.computedLinks) {
+        const fromLvl = nodeMap.get(cl.link.from_id)?.level ?? 0
+        const list = linksByFromLevel.get(fromLvl) || []
+        list.push(cl)
+        linksByFromLevel.set(fromLvl, list)
+      }
+      const linkDelayByKey = new Map<string, number>()
+      linksByFromLevel.forEach((list, fromLvl) => {
+        const sorted = [...list].sort((a, b) => a.toAnchor.x - b.toAnchor.x)
+        sorted.forEach((cl, idx) => {
+          linkDelayByKey.set(cl.key, 260 + Math.min(fromLvl, 5) * 460 + Math.min(idx, 6) * 55)
+        })
+      })
+
+      const particlesDelayMs = 360 + cappedMaxLevel * 460 + 460
+      const totalEnterMs = 60 + cappedMaxLevel * 460 + 1020
+
+      return { nodeDelayById, linkDelayByKey, particlesDelayMs, totalEnterMs }
+    }, [entering, nodes, layout.pos, layout.computedLinks, nodeMap])
+
+    useEffect(() => {
+      if (!entering) return
+      const timer = window.setTimeout(() => setEntering(false), cascadeMeta.totalEnterMs)
+      return () => window.clearTimeout(timer)
+    }, [entering, cascadeMeta.totalEnterMs])
 
     // Palette tokens based on selected canvas theme
     const P = isDark
@@ -773,19 +896,27 @@ export const TopologyGraph: React.FC<Props> = React.memo(
           gridDot: 'rgba(148, 163, 184, 0.28)',
         }
 
-    const stageHeight = fullscreen ? 'calc(100vh - 82px)' : Math.min(820, Math.max(640, layout.height + 120))
+    const stageHeight = Math.min(820, Math.max(640, layout.height + 120))
 
     const renderTooltip = () => {
-      if (!tooltip || !stageRef.current) return null
-      const rect = stageRef.current.getBoundingClientRect()
+      if (!tooltip) return null
+      const stageW = tooltip.stageW || 980
+      const stageH = tooltip.stageH || 640
       const tipW = 290
-      const tipH = tooltip.kind === 'node' ? 210 : 140
-      const left = Math.max(12, Math.min(rect.width - tipW - 12, tooltip.x + 16 > rect.width - tipW - 12 ? tooltip.x - tipW - 16 : tooltip.x + 16))
-      const top = Math.max(12, Math.min(rect.height - tipH - 12, tooltip.y + 14 > rect.height - tipH - 12 ? tooltip.y - tipH - 14 : tooltip.y + 14))
 
-      if (tooltip.kind === 'node' && tooltip.node) {
-        const n = tooltip.node
+      if (tooltip.kind === 'node') {
+        const n = tooltip.nodeId ? nodeMap.get(tooltip.nodeId) : undefined
+        if (!n) return null
         const st = resolveNodeStatus(n)
+        const alertCount =
+          (n.pending_conflicts > 0 || n.pending_dlq > 0 ? 1 : 0) +
+          ((n.open_history_gaps ?? 0) > 0 ? 1 : 0) +
+          (n.unreachable_peers && n.unreachable_peers.length > 0 ? 1 : 0) +
+          (st === 'unreachable' && n.probe_error ? 1 : 0) +
+          (st === 'policy_restricted' ? 1 : 0)
+        const tipH = 225 + alertCount * 46
+        const left = Math.max(12, Math.min(stageW - tipW - 12, tooltip.x + 16 > stageW - tipW - 12 ? tooltip.x - tipW - 16 : tooltip.x + 16))
+        const top = Math.max(12, Math.min(stageH - tipH - 12, tooltip.y + 14 > stageH - tipH - 12 ? tooltip.y - tipH - 14 : tooltip.y + 14))
         const cfgLag =
           st === 'online' &&
           !!clusterConfigVersion &&
@@ -809,7 +940,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
               </span>
               <span>捕获 / 同步</span>
               <span>
-                ↑ {n.outbox_seq.toLocaleString()} / ↓ {n.applied_count.toLocaleString()}
+                ↑ {(n.outbox_seq ?? 0).toLocaleString()} / ↓ {(n.applied_count ?? 0).toLocaleString()}
               </span>
               {n.probe_rtt_ms && n.probe_rtt_ms > 0 ? (
                 <>
@@ -864,8 +995,12 @@ export const TopologyGraph: React.FC<Props> = React.memo(
         )
       }
 
-      if (tooltip.kind === 'link' && tooltip.link) {
-        const lk = tooltip.link
+      if (tooltip.kind === 'link') {
+        const lk = tooltip.linkKey ? layout.computedLinks.find((cl) => cl.key === tooltip.linkKey)?.link : undefined
+        if (!lk) return null
+        const tipH = 165
+        const left = Math.max(12, Math.min(stageW - tipW - 12, tooltip.x + 16 > stageW - tipW - 12 ? tooltip.x - tipW - 16 : tooltip.x + 16))
+        const top = Math.max(12, Math.min(stageH - tipH - 12, tooltip.y + 14 > stageH - tipH - 12 ? tooltip.y - tipH - 14 : tooltip.y + 14))
         const meta = TRANSPORT_META[lk.transport_mode] || DEFAULT_TRANSPORT
         const fromNode = nodeMap.get(lk.from_id)
         const toNode = nodeMap.get(lk.to_id)
@@ -909,7 +1044,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
       return null
     }
 
-    return (
+    const shell = (
       <div className={`topo-shell ${isDark ? 'topo-shell-dark' : 'topo-shell-light'} ${fullscreen ? 'topo-shell-fullscreen' : ''}`}>
         {/* Top Interactive Telemetry & Controls Bar */}
         <div className="topo-toolbar">
@@ -954,6 +1089,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                 <button
                   key={mode}
                   type="button"
+                  aria-pressed={active}
                   className={`topo-filter-chip ${active ? 'active' : ''}`}
                   style={{
                     borderColor: active ? color : undefined,
@@ -977,6 +1113,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                 className="topo-tool-btn"
                 onClick={() => setZoom((z) => Math.max(0.55, Number((z - 0.15).toFixed(2))))}
                 title="缩小"
+                aria-label="缩小画布"
               >
                 <ZoomOut size={13} />
               </button>
@@ -986,6 +1123,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                 className="topo-tool-btn"
                 onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.15).toFixed(2))))}
                 title="放大"
+                aria-label="放大画布"
               >
                 <ZoomIn size={13} />
               </button>
@@ -994,6 +1132,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                 className="topo-tool-btn"
                 onClick={resetView}
                 title="重置视角并居中"
+                aria-label="重置视角并居中"
               >
                 <RotateCcw size={13} />
               </button>
@@ -1025,12 +1164,11 @@ export const TopologyGraph: React.FC<Props> = React.memo(
         <div
           ref={stageRef}
           className={`topo-stage ${dragging ? 'topo-stage-dragging' : ''}`}
-          style={{ height: stageHeight }}
+          style={fullscreen ? { minHeight: 0 } : { height: stageHeight }}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
-          onWheel={handleWheel}
           onClick={(e) => {
             const target = e.target as HTMLElement | SVGElement
             if (!target.closest('[data-topo-interactive="true"]') && activeModeFilter) {
@@ -1042,11 +1180,12 @@ export const TopologyGraph: React.FC<Props> = React.memo(
           <div className="topo-stage-aurora" aria-hidden="true" />
 
           <svg
+            ref={svgRef}
             className="topo-svg-canvas"
             viewBox={`${layout.viewMinX} 0 ${layout.viewWidth} ${layout.height}`}
             preserveAspectRatio="xMidYMid meet"
             style={{
-              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+              transform: `translate3d(${(pendingPanRef.current ?? pan).x}px, ${(pendingPanRef.current ?? pan).y}px, 0) scale(${zoom})`,
             }}
           >
             <defs>
@@ -1158,7 +1297,15 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                   : `${ls.online}/${ls.total} 在线`
 
               return (
-                <g key={ls.level}>
+                <g
+                  key={ls.level}
+                  className={entering ? 'topo-enter-lane' : undefined}
+                  style={
+                    entering
+                      ? ({ '--topo-delay': `${Math.min(ls.level, 5) * 340 + 40}ms` } as React.CSSProperties)
+                      : undefined
+                  }
+                >
                   <rect
                     x={layout.viewMinX + 12}
                     y={bandY}
@@ -1219,6 +1366,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                   ? `◌ ${meta.shortLabel}`
                   : `× ${meta.shortLabel}`
               const pillW = Math.max(88, pillText.length * 10 + 18)
+              const linkDelay = cascadeMeta.linkDelayByKey.get(cl.key) ?? 260
 
               return (
                 <g
@@ -1227,9 +1375,9 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                   style={{ opacity: groupOpacity, transition: 'opacity 0.2s ease', cursor: 'pointer' }}
                   onMouseEnter={(e) => {
                     setHoveredLinkKey(cl.key)
-                    updateTooltipCoords(e, { kind: 'link', link: lk })
+                    updateTooltipCoords(e, { kind: 'link', linkKey: cl.key, link: lk })
                   }}
-                  onMouseMove={(e) => updateTooltipCoords(e, { kind: 'link', link: lk })}
+                  onMouseMove={(e) => updateTooltipCoords(e, { kind: 'link', linkKey: cl.key, link: lk })}
                   onMouseLeave={() => {
                     setHoveredLinkKey(null)
                     setTooltip(null)
@@ -1247,6 +1395,12 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                       strokeWidth={isHighlighted ? 9 : lk.is_failover ? 8 : 6}
                       strokeOpacity={isDark ? (isHighlighted ? 0.28 : 0.15) : isHighlighted ? 0.2 : 0.11}
                       strokeLinecap="round"
+                      className={entering ? 'topo-enter-link-fade' : undefined}
+                      style={
+                        entering
+                          ? ({ '--topo-delay': `${linkDelay + 240}ms` } as React.CSSProperties)
+                          : undefined
+                      }
                     />
                   )}
 
@@ -1254,30 +1408,53 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                   <path
                     id={pathId}
                     d={d}
+                    pathLength={entering && lk.active ? 1 : undefined}
                     fill="none"
                     stroke={stroke}
                     strokeWidth={lk.is_failover ? 2.4 : isHighlighted ? 2.4 : 1.8}
                     strokeOpacity={lk.active ? (isDark ? 0.48 : 0.38) : 0.55}
                     strokeDasharray={lk.active ? undefined : '6 5'}
                     markerEnd={markerId}
+                    className={entering ? (lk.active ? 'topo-enter-link-draw' : 'topo-enter-link-fade') : undefined}
+                    style={
+                      entering
+                        ? ({ '--topo-delay': `${linkDelay}ms` } as React.CSSProperties)
+                        : undefined
+                    }
                   />
 
                   {/* Smooth animated energy dash overlay */}
                   {lk.active && (
-                    <path
-                      d={d}
-                      fill="none"
-                      stroke={stroke}
-                      strokeWidth={lk.is_failover ? 2.5 : isHighlighted ? 2.4 : 1.9}
-                      strokeLinecap="round"
-                      className={lk.is_failover ? 'topo-flow-fast' : 'topo-flow-smooth'}
-                      strokeOpacity={0.95}
-                    />
+                    <g
+                      className={entering ? 'topo-enter-link-fade' : undefined}
+                      style={
+                        entering
+                          ? ({ '--topo-delay': `${linkDelay + 340}ms` } as React.CSSProperties)
+                          : undefined
+                      }
+                    >
+                      <path
+                        d={d}
+                        fill="none"
+                        stroke={stroke}
+                        strokeWidth={lk.is_failover ? 2.5 : isHighlighted ? 2.4 : 1.9}
+                        strokeLinecap="round"
+                        className={lk.is_failover ? 'topo-flow-fast' : 'topo-flow-smooth'}
+                        strokeOpacity={0.95}
+                      />
+                    </g>
                   )}
 
                   {/* Animated glowing data packet orbs along active links */}
                   {lk.active && animateParticles && !dimmed && (
-                    <>
+                    <g
+                      className={entering ? 'topo-enter-particles' : undefined}
+                      style={
+                        entering
+                          ? ({ '--topo-delay': `${cascadeMeta.particlesDelayMs}ms` } as React.CSSProperties)
+                          : undefined
+                      }
+                    >
                       {/* Primary downstream orb */}
                       <circle r={lk.is_failover ? 4.2 : 3.4} fill={stroke} opacity={isDark ? 0.95 : 0.9}>
                         <animateMotion
@@ -1313,16 +1490,48 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                           </animateMotion>
                         </circle>
                       )}
-                    </>
+                    </g>
                   )}
 
                   {/* Port Anchor Sockets */}
-                  <circle cx={fromAnchor.x} cy={fromAnchor.y} r={3.6} fill={P.portCore} stroke={stroke} strokeWidth={1.8} />
-                  <circle cx={toAnchor.x} cy={toAnchor.y} r={3.6} fill={P.portCore} stroke={stroke} strokeWidth={1.8} />
+                  <circle
+                    cx={fromAnchor.x}
+                    cy={fromAnchor.y}
+                    r={3.6}
+                    fill={P.portCore}
+                    stroke={stroke}
+                    strokeWidth={1.8}
+                    className={entering ? 'topo-enter-link-fade' : undefined}
+                    style={
+                      entering
+                        ? ({ '--topo-delay': `${Math.max(0, linkDelay - 40)}ms` } as React.CSSProperties)
+                        : undefined
+                    }
+                  />
+                  <circle
+                    cx={toAnchor.x}
+                    cy={toAnchor.y}
+                    r={3.6}
+                    fill={P.portCore}
+                    stroke={stroke}
+                    strokeWidth={1.8}
+                    className={entering ? 'topo-enter-link-fade' : undefined}
+                    style={
+                      entering
+                        ? ({ '--topo-delay': `${linkDelay + 380}ms` } as React.CSSProperties)
+                        : undefined
+                    }
+                  />
 
-                  {/* Link Mode Floating Pill */}
+                  {/* Link Mode Floating Pill (shell pops, text fades purely to stay vector-sharp) */}
                   <g transform={`translate(${labelX - pillW / 2}, ${labelY - 11})`}>
                     <rect
+                      className={entering ? 'topo-enter-pill-shell' : undefined}
+                      style={
+                        entering
+                          ? ({ '--topo-delay': `${linkDelay + 280}ms` } as React.CSSProperties)
+                          : undefined
+                      }
                       width={pillW}
                       height={22}
                       rx={11}
@@ -1332,6 +1541,12 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                       strokeOpacity={lk.active ? 0.85 : 0.7}
                     />
                     <text
+                      className={entering ? 'topo-enter-pill-text' : undefined}
+                      style={
+                        entering
+                          ? ({ '--topo-delay': `${linkDelay + 330}ms` } as React.CSSProperties)
+                          : undefined
+                      }
                       x={pillW / 2}
                       y={14.5}
                       textAnchor="middle"
@@ -1546,9 +1761,16 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                     ? '#94a3b8'
                     : '#10b981'
 
+              const nodeDelay = cascadeMeta.nodeDelayById.get(n.node_id) ?? 60
+
               return (
                 <g
                   key={n.node_id}
+                  className="topo-node-group"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`${n.name}（${nodeStatusLabel(status, true)}）`}
+                  aria-pressed={selected}
                   data-topo-interactive="true"
                   transform={`translate(${p.x - CARD_W / 2}, ${p.y - CARD_H / 2})`}
                   style={{
@@ -1557,16 +1779,45 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                     transition: 'opacity 0.2s ease',
                   }}
                   onClick={() => onSelect(n)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      onSelect(n)
+                    }
+                  }}
                   onMouseEnter={(e) => {
                     setHoveredNodeId(n.node_id)
-                    updateTooltipCoords(e, { kind: 'node', node: n })
+                    updateTooltipCoords(e, { kind: 'node', nodeId: n.node_id, node: n })
                   }}
-                  onMouseMove={(e) => updateTooltipCoords(e, { kind: 'node', node: n })}
+                  onMouseMove={(e) => updateTooltipCoords(e, { kind: 'node', nodeId: n.node_id, node: n })}
                   onMouseLeave={() => {
                     setHoveredNodeId(null)
                     setTooltip(null)
                   }}
                 >
+                  {/* Root node ignition pulse wave on initial entrance */}
+                  {entering && n.level === 0 && (
+                    <rect
+                      className="topo-enter-pulse"
+                      style={{ '--topo-delay': `${nodeDelay + 60}ms` } as React.CSSProperties}
+                      x={0}
+                      y={0}
+                      width={CARD_W}
+                      height={CARD_H}
+                      rx={14}
+                      fill="none"
+                      stroke={P.selectGlow}
+                    />
+                  )}
+                  {/* Layer A: Geometric Card Shell & Glow (scale + optical ignite, zero text inside) */}
+                  <g
+                    className={entering ? 'topo-enter-node-shell' : undefined}
+                    style={
+                      entering
+                        ? ({ '--topo-delay': `${nodeDelay}ms` } as React.CSSProperties)
+                        : undefined
+                    }
+                  >
                   {/* Selection neon halo ring (independent of hierarchy level color!) */}
                   {selected && (
                     <>
@@ -1652,6 +1903,34 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                     />
                   </g>
 
+                  {/* Hairline divider */}
+                  <line x1={12} y1={56} x2={CARD_W - 12} y2={56} stroke={P.divider} strokeWidth={1} />
+
+                  {/* Row 3 Frame: Compact 3-Column Metrics Strip */}
+                  <rect
+                    x={12}
+                    y={62}
+                    width={CARD_W - 24}
+                    height={36}
+                    rx={8}
+                    fill={P.metricTray}
+                    stroke={P.metricTrayBorder}
+                    strokeWidth={0.9}
+                  />
+                  {/* Column dividers */}
+                  <line x1={88} y1={68} x2={88} y2={92} stroke={P.divider} strokeWidth={1} />
+                  <line x1={164} y1={68} x2={164} y2={92} stroke={P.divider} strokeWidth={1} />
+                  </g>
+
+                  {/* Layer B: Crisp Vector Text, Badges & Status Beacons (pure opacity, never scaled/filtered) */}
+                  <g
+                    className={entering ? 'topo-enter-node-content' : undefined}
+                    style={
+                      entering
+                        ? ({ '--topo-delay': `${nodeDelay + 85}ms` } as React.CSSProperties)
+                        : undefined
+                    }
+                  >
                   {/* Row 1: Pulsing Status Beacon + Clean Node Name + Leader/DB Badge */}
                   <g transform="translate(17, 23)">
                     {(isOnline || isUnreachable) && (
@@ -1742,24 +2021,6 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                     {showLeaderBadge ? `${dbBadge.text} · ${captureTag}` : captureTag}
                   </text>
 
-                  {/* Hairline divider */}
-                  <line x1={12} y1={56} x2={CARD_W - 12} y2={56} stroke={P.divider} strokeWidth={1} />
-
-                  {/* Row 3: Compact 3-Column Metrics Strip */}
-                  <rect
-                    x={12}
-                    y={62}
-                    width={CARD_W - 24}
-                    height={36}
-                    rx={8}
-                    fill={P.metricTray}
-                    stroke={P.metricTrayBorder}
-                    strokeWidth={0.9}
-                  />
-                  {/* Column dividers */}
-                  <line x1={88} y1={68} x2={88} y2={92} stroke={P.divider} strokeWidth={1} />
-                  <line x1={164} y1={68} x2={164} y2={92} stroke={P.divider} strokeWidth={1} />
-
                   {/* Metric 1: Outbox Captured */}
                   <text x={50} y={74} textAnchor="middle" fontSize={9.2} fill={P.textMuted}>
                     捕获发包
@@ -1811,11 +2072,23 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                   {/* Subtle tier dot indicator at bottom-left corner when selected */}
                   {selected && <circle cx={6} cy={CARD_H - 6} r={2} fill={tc.accent} opacity={0.8} />}
 
-                  {/* Exception-First Floating Alert Badges along Top Edge (stacked right-to-left) */}
+                  {/* Exception-First Floating Alert Badges along Top Edge (capped to 2 + '+N' overflow so badges never spill off-card) */}
                   {alerts.length > 0 && (() => {
+                    const visibleAlerts =
+                      alerts.length > 3
+                        ? [
+                            ...alerts.slice(0, 2),
+                            {
+                              label: `+${alerts.length - 2}`,
+                              bg: 'rgba(15, 23, 42, 0.92)',
+                              border: 'rgba(148, 163, 184, 0.6)',
+                              fg: '#e2e8f0',
+                            },
+                          ]
+                        : alerts
                     let rightCursor = CARD_W - 8
-                    return alerts.map((al, idx) => {
-                      const bw = Math.max(48, al.label.length * 9.5 + 14)
+                    return visibleAlerts.map((al, idx) => {
+                      const bw = Math.max(36, al.label.length * 9.5 + 14)
                       const bx = rightCursor - bw
                       rightCursor = bx - 5
                       return (
@@ -1842,6 +2115,7 @@ export const TopologyGraph: React.FC<Props> = React.memo(
                       )
                     })
                   })()}
+                  </g>
                 </g>
               )
             })}
@@ -1857,5 +2131,17 @@ export const TopologyGraph: React.FC<Props> = React.memo(
         </div>
       </div>
     )
+
+    if (fullscreen && typeof document !== 'undefined') {
+      const placeholderH = Math.min(820, Math.max(640, layout.height + 120)) + 48
+      return (
+        <>
+          <div style={{ height: placeholderH }} aria-hidden="true" />
+          {createPortal(shell, document.body)}
+        </>
+      )
+    }
+
+    return shell
   },
 )

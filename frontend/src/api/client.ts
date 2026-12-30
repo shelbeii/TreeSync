@@ -4,6 +4,7 @@ export interface BastionConfig {
   port: number
   username: string
   password?: string
+  private_key_pem?: string
   private_key_path?: string
   known_hosts_path?: string
   host_key_fingerprint?: string
@@ -133,6 +134,298 @@ export interface NodeRuntimeStats {
   hlc: string
   unreachable_peers?: string[]
   leader_active?: boolean
+  priority?: number
+  network_zone?: string
+  group_id?: string
+  position?: GraphNodePosition
+}
+
+// ============================= GraphSync Free-Form Multi-Subgraph Types =============================
+
+export type DialDirection = 'source_to_target' | 'target_to_source' | 'mutual'
+export type EdgeSyncMode = 'realtime_ws' | 'interval_poll' | 'cron_batch' | 'manual_once'
+export type RelayPolicy = 'local_only' | 'relay_all' | 'relay_from_edges'
+export type EdgeInitMode = 'from_now' | 'snapshot_and_cdc'
+export type ColumnTransformType =
+  | 'MASK_PHONE'
+  | 'MASK_IDCARD'
+  | 'MASK_EMAIL'
+  | 'SHA256'
+  | 'CONST_VALUE'
+  | 'SOURCE_NODE_TAG'
+export type GraphConflictStrategy =
+  | 'HLC_LWW'
+  | 'NODE_PRIORITY_WINS'
+  | 'SOURCE_WINS'
+  | 'TARGET_WINS'
+  | 'HIGHER_LEVEL_WINS'
+  | 'LOWER_LEVEL_WINS'
+  | 'FIELD_MERGE'
+  | 'MANUAL_REVIEW'
+
+export interface GraphNodePosition {
+  x: number
+  y: number
+}
+
+export interface SubgraphGroup {
+  id: string
+  name: string
+  color?: string
+  description?: string
+  auto_detected?: boolean
+}
+
+export interface GraphNode {
+  id: string
+  name: string
+  kind?: string
+  role?: string
+  priority: number
+  network_zone?: string
+  endpoint: string
+  db: DBConfig
+  online: boolean
+  group_id?: string
+  position: GraphNodePosition
+  tags?: string[]
+  biz_codes?: string[]
+  legacy_parent_id?: string
+  legacy_level?: number
+}
+
+export interface SyncEdge {
+  id: string
+  name?: string
+  source_node_id: string
+  target_node_id: string
+  bidirectional: boolean
+  enabled: boolean
+  dial_direction: DialDirection
+  transport_mode: 'parent_pull_push' | 'reverse_ws_tunnel' | 'direct_push_pull' | 'ssh_bastion' | ''
+  bastion?: BastionConfig
+  sync_mode: EdgeSyncMode
+  interval_ms?: number
+  cron_expr?: string
+  relay_policy: RelayPolicy
+  relay_from_edge_ids?: string[]
+  template_id?: string
+  max_lag_retention_hours?: number
+  failover_edge_ids?: string[]
+  init_mode?: EdgeInitMode
+  source_handle?: string
+  target_handle?: string
+  description?: string
+}
+
+export interface ZonePolicy {
+  from_zone: string
+  to_zone: string
+  allowed: boolean
+  require_bastion?: boolean
+  reason?: string
+}
+
+export interface GraphTopology {
+  version: number
+  control_plane_node_id?: string
+  nodes: Record<string, GraphNode>
+  edges: Record<string, SyncEdge>
+  groups?: Record<string, SubgraphGroup>
+  zone_policies?: ZonePolicy[]
+}
+
+export interface ColumnTransform {
+  column: string
+  type: ColumnTransformType
+  value?: unknown
+}
+
+export interface EdgeTableRule {
+  id: string
+  name?: string
+  enabled: boolean
+  source_table: string
+  exclude_tables?: string[]
+  target_table?: string
+  primary_key?: string
+  target_primary_key?: string
+  include_columns?: string[]
+  exclude_columns?: string[]
+  column_mapping?: Record<string, string>
+  column_transforms?: ColumnTransform[]
+  row_filters?: FilterCondition[]
+  conflict_strategy: GraphConflictStrategy
+  schema_mismatch_policy: 'IGNORE_EXTRA_COLS' | 'SEND_TO_DLQ'
+  sync_ddl?: boolean
+  auto_discover?: boolean
+  description?: string
+}
+
+export interface RuleTemplate {
+  id: string
+  name: string
+  description?: string
+  table_rules: EdgeTableRule[]
+}
+
+export interface EdgeRuleBinding {
+  edge_id: string
+  template_id?: string
+  table_rules?: EdgeTableRule[]
+}
+
+export interface GraphDiagnostic {
+  severity: 'error' | 'warning' | 'info'
+  code: string
+  message: string
+  node_ids?: string[]
+  edge_ids?: string[]
+  table?: string
+  fix_hint?: string
+}
+
+export interface SubgraphSummary {
+  id: string
+  name: string
+  node_ids: string[]
+  edge_ids: string[]
+  has_cycle: boolean
+  has_diamond: boolean
+  has_fan_in: boolean
+  topology_shape: 'isolated' | 'tree' | 'dag' | 'bidirectional_pair' | 'mesh_cycle' | string
+}
+
+export interface CycleSummary {
+  table: string
+  node_ids: string[]
+  edge_ids: string[]
+  safe: boolean
+}
+
+export interface DiamondSummary {
+  table: string
+  source_node_id: string
+  target_node_id: string
+  edge_ids: string[]
+  divergent_projection: boolean
+}
+
+export interface FanInSummary {
+  target_node_id: string
+  target_table: string
+  source_node_ids: string[]
+  edge_ids: string[]
+  has_source_tag_protect: boolean
+  has_auto_inc_risk: boolean
+}
+
+export interface GraphValidationReport {
+  valid: boolean
+  errors?: GraphDiagnostic[]
+  warnings?: GraphDiagnostic[]
+  subgraphs: SubgraphSummary[]
+  cycles?: CycleSummary[]
+  diamonds?: DiamondSummary[]
+  fan_ins?: FanInSummary[]
+}
+
+export interface GraphDraftPayload {
+  base_version: number
+  graph: GraphTopology
+  rule_templates: RuleTemplate[]
+  edge_bindings: Record<string, EdgeRuleBinding>
+  updated_at?: string
+}
+
+export interface GraphDiff {
+  has_changes: boolean
+  added_nodes?: string[]
+  updated_nodes?: string[]
+  removed_nodes?: string[]
+  added_edges?: string[]
+  updated_edges?: string[]
+  removed_edges?: string[]
+  template_change?: boolean
+  layout_only?: boolean
+}
+
+export interface GraphStateResponse {
+  mode: 'tree' | 'graph'
+  config_version: number
+  demo_mode: boolean
+  can_convert_from_tree: boolean
+  live: GraphDraftPayload
+  draft?: GraphDraftPayload | null
+  diff: GraphDiff
+  validation?: GraphValidationReport
+}
+
+export interface GraphEdgeStatusView {
+  edge: SyncEdge
+  effective_rules: EdgeTableRule[]
+  status: 'active' | 'paused' | 'circuit_open' | 'error' | 'idle' | string
+  last_sync_at?: string
+  next_cron_at?: string
+  last_error?: string
+  push_cursor: number
+  pull_cursor: number
+  ws_connected: boolean
+  has_lossy_transform: boolean
+}
+
+export interface GraphOverview {
+  mode: 'tree' | 'graph'
+  config_version: number
+  demo_mode: boolean
+  has_pending_draft: boolean
+  total_nodes: number
+  online_nodes: number
+  paused_nodes: number
+  unreachable_nodes: number
+  total_edges: number
+  active_edges: number
+  total_subgraphs: number
+  total_outbox: number
+  total_applied: number
+  pending_conflicts: number
+  pending_dlq: number
+  nodes: NodeRuntimeStats[]
+  edges: GraphEdgeStatusView[]
+  groups?: SubgraphGroup[]
+  subgraphs: SubgraphSummary[]
+  validation?: GraphValidationReport
+}
+
+export interface GraphPublishPreview {
+  current_version: number
+  next_version: number
+  diff: GraphDiff
+  validation: GraphValidationReport
+  bootstrap_recommended?: string[]
+  affected_node_ids?: string[]
+}
+
+export interface EdgeProbeResult {
+  edge_id: string
+  source_node_id: string
+  target_node_id: string
+  source_to_target_ok: boolean
+  source_to_target_rtt_ms?: number
+  source_to_target_error?: string
+  target_to_source_ok: boolean
+  target_to_source_rtt_ms?: number
+  target_to_source_error?: string
+  recommended_dial: DialDirection
+  recommended_transport: SyncEdge['transport_mode']
+  recommendation_summary: string
+}
+
+export interface GraphNodeTableInfo {
+  name: string
+  columns: string[]
+  primary_keys?: string[]
+  has_auto_inc_pk?: boolean
 }
 
 export interface TopologyLink {
@@ -147,6 +440,7 @@ export interface TopologyLink {
 }
 
 export interface ClusterOverview {
+  mode?: 'tree' | 'graph'
   config_version: number
   observer_node_id?: string
   observer_node_name?: string
@@ -800,30 +1094,60 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
   const exec = (async (): Promise<T> => {
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
+      ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...((init?.headers as Record<string, string>) || {}),
     }
     if (token && !headers.Authorization) {
       headers.Authorization = `Bearer ${token}`
     }
-    const res = await fetch(`${base}${path}`, {
-      ...init,
-      headers,
-    })
-    const text = await res.text()
+    let timeoutId: number | undefined
+    let timedOut = false
+    let signal = init?.signal
+    if (method === 'GET' && !signal && typeof AbortController !== 'undefined') {
+      const ac = new AbortController()
+      signal = ac.signal
+      timeoutId = window.setTimeout(() => {
+        timedOut = true
+        ac.abort()
+      }, 30_000)
+    }
+    let res: Response
+    let text: string
+    try {
+      res = await fetch(`${base}${path}`, {
+        ...init,
+        signal,
+        headers,
+      })
+      text = await res.text()
+    } catch (err) {
+      if (timedOut) {
+        throw new APIError(408, '请求超时（30 秒），请检查控制面连接后重试')
+      }
+      throw err
+    } finally {
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
+    }
     let data: Record<string, unknown> = {}
     if (text) {
       try {
         data = JSON.parse(text)
       } catch {
         if (!res.ok) throw new APIError(res.status, `HTTP ${res.status}: ${text.slice(0, 120)}`)
+        throw new APIError(res.status, `响应不是有效 JSON（HTTP ${res.status}）：${text.slice(0, 120)}`)
       }
     }
-    if (res.status === 401 && path !== '/api/v1/auth/login') {
+    // Guard against stale pre-login 401 (token === '') or rotated-token 401/403 wiping an active session
+    if (
+      res.status === 401 &&
+      path !== '/api/v1/auth/login' &&
+      path !== '/api/v1/auth/logout' &&
+      getConsoleToken() === token
+    ) {
       clearConsoleToken()
       if (onUnauthorizedCb) onUnauthorizedCb()
     }
-    if (res.status === 403 && data.must_change_password === true && onMustChangePasswordCb) {
+    if (res.status === 403 && data.must_change_password === true && getConsoleToken() === token && onMustChangePasswordCb) {
       onMustChangePasswordCb()
     }
     if (!res.ok) {
@@ -910,15 +1234,41 @@ export const api = {
     if (token) {
       headers.Authorization = `Bearer ${token}`
     }
-    const res = await fetch(`${base}/metrics`, { method: 'GET', headers })
-    const text = await res.text()
-    if (res.status === 401 && onUnauthorizedCb) {
-      onUnauthorizedCb()
+    let timeoutId: number | undefined
+    let timedOut = false
+    let signal: AbortSignal | undefined
+    if (typeof AbortController !== 'undefined') {
+      const ac = new AbortController()
+      signal = ac.signal
+      timeoutId = window.setTimeout(() => {
+        timedOut = true
+        ac.abort()
+      }, 30_000)
+    }
+    let res: Response
+    let text: string
+    try {
+      res = await fetch(`${base}/metrics`, { method: 'GET', headers, signal })
+      text = await res.text()
+    } catch (err) {
+      if (timedOut) {
+        throw new APIError(408, '获取监控指标超时（30 秒），请稍后重试')
+      }
+      throw err
+    } finally {
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
+    }
+    if (res.status === 401 && token && getConsoleToken() === token) {
+      clearConsoleToken()
+      if (onUnauthorizedCb) onUnauthorizedCb()
     }
     if (!res.ok) {
       let msg = `HTTP ${res.status}`
       try {
-        const parsed = JSON.parse(text) as { error?: string }
+        const parsed = JSON.parse(text) as { error?: string; must_change_password?: boolean }
+        if (res.status === 403 && parsed.must_change_password === true && getConsoleToken() === token && onMustChangePasswordCb) {
+          onMustChangePasswordCb()
+        }
         if (parsed.error) msg = parsed.error
       } catch {
         if (text) msg = `HTTP ${res.status}: ${text.slice(0, 120)}`
@@ -1011,7 +1361,7 @@ export const api = {
       body: JSON.stringify({ source_node_id, target_node_id, sync_ddl, ...(opts || {}) }),
     }),
   discoverSchema: (node_id?: string) =>
-    req<{ reports: SchemaDiscoveryReport[] }>('/api/v1/schema/discover', {
+    req<{ reports: SchemaDiscoveryReport[]; errors?: Record<string, string> }>('/api/v1/schema/discover', {
       method: 'POST',
       body: JSON.stringify(node_id ? { node_id } : {}),
     }),
@@ -1207,4 +1557,91 @@ export const api = {
       `/api/v1/cluster/gaps/${encodeURIComponent(nodeId)}/${encodeURIComponent(gapId)}/resolve`,
       { method: 'POST', ...(note ? { body: JSON.stringify({ note }) } : {}) },
     ),
+
+  // ============================= GraphSync Free-Form Multi-Subgraph APIs =============================
+  graphOverview: () => req<GraphOverview>('/api/v1/graph/overview'),
+  graphState: () => req<GraphStateResponse>('/api/v1/graph/state'),
+  saveGraphDraft: (draft: GraphDraftPayload, expectedVersion?: number) => {
+    const query =
+      expectedVersion !== undefined && expectedVersion > 0
+        ? `?expected_version=${encodeURIComponent(String(expectedVersion))}`
+        : ''
+    return req<GraphStateResponse>(`/api/v1/graph/draft${query}`, {
+      method: 'PUT',
+      body: JSON.stringify(draft),
+    })
+  },
+  discardGraphDraft: () =>
+    req<GraphStateResponse>('/api/v1/graph/draft', { method: 'DELETE' }),
+  validateGraphDraft: (draft: GraphDraftPayload) =>
+    req<GraphValidationReport>('/api/v1/graph/validate', {
+      method: 'POST',
+      body: JSON.stringify(draft),
+    }),
+  previewGraphPublish: (draft?: GraphDraftPayload) =>
+    req<GraphPublishPreview>('/api/v1/graph/publish/preview', {
+      method: 'POST',
+      ...(draft ? { body: JSON.stringify(draft) } : {}),
+    }),
+  publishGraphDraft: (expected_version: number, draft?: GraphDraftPayload) =>
+    req<{ status: string; publish: ConfigPublishResult; state: GraphStateResponse }>('/api/v1/graph/publish', {
+      method: 'POST',
+      body: JSON.stringify({ expected_version, ...(draft ? { draft } : {}) }),
+    }),
+  saveGraphLayout: (positions: Record<string, GraphNodePosition>, groups?: Record<string, SubgraphGroup>) =>
+    req<{ status: string }>('/api/v1/graph/layout', {
+      method: 'PUT',
+      body: JSON.stringify({ positions, ...(groups ? { groups } : {}) }),
+    }),
+  convertTreeToGraph: (publish = true) =>
+    req<{ state: GraphStateResponse; publish?: ConfigPublishResult }>('/api/v1/graph/convert-from-tree', {
+      method: 'POST',
+      body: JSON.stringify({ publish }),
+    }),
+  graphNodeTables: (nodeId: string) =>
+    req<{ node_id: string; tables: GraphNodeTableInfo[] }>(
+      `/api/v1/graph/nodes/${encodeURIComponent(nodeId)}/tables`,
+    ),
+  graphTriggerEdge: (edgeId: string) =>
+    req<{ status: string; edge_id: string }>(
+      `/api/v1/graph/edges/${encodeURIComponent(edgeId)}/trigger`,
+      { method: 'POST' },
+    ),
+  graphProbeEdge: (edgeId: string) =>
+    req<EdgeProbeResult>(`/api/v1/graph/edges/${encodeURIComponent(edgeId)}/probe`, {
+      method: 'POST',
+    }),
+  graphCompareEdge: (edgeId: string, table_name?: string) =>
+    req<{ edge_id: string; consistent: boolean; reports: AuditReport[] }>(
+      `/api/v1/graph/edges/${encodeURIComponent(edgeId)}/compare`,
+      { method: 'POST', body: JSON.stringify(table_name ? { table_name } : {}) },
+    ),
+  graphRepairEdge: (edgeId: string, table_name: string, repair_mode: ReconcileRepairMode = 'SOURCE_WINS') =>
+    req<{
+      edge_id: string
+      report: AuditReport
+      breakdown?: { applied_count: number; skipped_count: number; deleted_rows?: number; deleted_count?: number }
+    }>(
+      `/api/v1/graph/edges/${encodeURIComponent(edgeId)}/repair`,
+      { method: 'POST', body: JSON.stringify({ table_name, repair_mode }) },
+    ),
+  graphBootstrapEdge: (edgeId: string) =>
+    req<{
+      edge_id: string
+      tables_synced: number
+      applied_rows: number
+      tables: { table: string; applied_rows: number; consistent: boolean; source_rows: number; target_rows: number }[]
+    }>(`/api/v1/graph/edges/${encodeURIComponent(edgeId)}/bootstrap`, {
+      method: 'POST',
+    }),
+  listGraphTemplates: () => req<{ templates: RuleTemplate[] }>('/api/v1/graph/templates'),
+  upsertGraphTemplate: (tpl: RuleTemplate) =>
+    req<GraphStateResponse>('/api/v1/graph/templates', {
+      method: 'POST',
+      body: JSON.stringify(tpl),
+    }),
+  deleteGraphTemplate: (id: string) =>
+    req<GraphStateResponse>(`/api/v1/graph/templates/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 }

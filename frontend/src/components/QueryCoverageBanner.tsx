@@ -54,25 +54,13 @@ export const QueryCoverageBanner: React.FC<Props> = ({
 
   if (coverage.complete) {
     return (
-      <div
-        style={{
-          fontSize: 12,
-          color: 'var(--text-secondary)',
-          padding: '8px 14px',
-          background: 'rgba(6, 15, 32, 0.42)',
-          borderBottom: '1px solid var(--border)',
-          display: 'flex',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: 8,
-        }}
-      >
+      <div className="coverage-bar-ok">
         <span>
-          节点覆盖范围：已查询 <strong>{coverage.queried_nodes}/{coverage.requested_nodes}</strong> 个节点（全部可达，统计覆盖请求范围内的全部节点）
+          已覆盖 <strong>{coverage.queried_nodes}/{coverage.requested_nodes}</strong> 个节点（全部可达）
         </span>
         {showPending && (
           <span>
-            全范围待处理 <strong>{pendingCount.toLocaleString()}</strong> 条 · 当前筛选共{' '}
+            待处理 <strong>{pendingCount.toLocaleString()}</strong> 条 · 当前筛选{' '}
             <strong>{totalCount.toLocaleString()}</strong> 条
           </span>
         )}

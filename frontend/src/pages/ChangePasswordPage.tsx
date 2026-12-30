@@ -14,11 +14,13 @@ export const ChangePasswordPage: React.FC<ChangePasswordPageProps> = ({ user, on
   const [confirmValue, setConfirmValue] = useState('')
   const [show, setShow] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [loggingOut, setLoggingOut] = useState(false)
   const [error, setError] = useState('')
+  const busy = submitting || loggingOut
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (submitting) return
+    if (busy) return
     setError('')
     if (!current || !next || !confirmValue) {
       setError('请完整填写所有密码项')
@@ -28,8 +30,12 @@ export const ChangePasswordPage: React.FC<ChangePasswordPageProps> = ({ user, on
       setError('两次输入的新密码不一致')
       return
     }
-    if (next.length < 8) {
+    if (Array.from(next).length < 8) {
       setError('新密码长度至少需要 8 位')
+      return
+    }
+    if (new TextEncoder().encode(next).length > 72) {
+      setError('新密码 UTF-8 编码不能超过 72 字节')
       return
     }
     if (next === current) {
@@ -51,6 +57,7 @@ export const ChangePasswordPage: React.FC<ChangePasswordPageProps> = ({ user, on
   return (
     <main className="change-page">
       <form className="change-card" onSubmit={handleSubmit}>
+        <input type="text" name="username" autoComplete="username" value={user.username} readOnly hidden />
         <div className="change-icon">
           <KeyRound size={22} />
         </div>
@@ -69,7 +76,7 @@ export const ChangePasswordPage: React.FC<ChangePasswordPageProps> = ({ user, on
             type={show ? 'text' : 'password'}
             autoComplete="current-password"
             placeholder="输入当前密码"
-            disabled={submitting}
+            disabled={busy}
           />
         </label>
 
@@ -83,7 +90,7 @@ export const ChangePasswordPage: React.FC<ChangePasswordPageProps> = ({ user, on
             type={show ? 'text' : 'password'}
             autoComplete="new-password"
             placeholder="输入新的安全密码"
-            disabled={submitting}
+            disabled={busy}
           />
         </label>
 
@@ -95,7 +102,7 @@ export const ChangePasswordPage: React.FC<ChangePasswordPageProps> = ({ user, on
             type={show ? 'text' : 'password'}
             autoComplete="new-password"
             placeholder="再次输入新密码"
-            disabled={submitting}
+            disabled={busy}
           />
         </label>
 
@@ -116,16 +123,24 @@ export const ChangePasswordPage: React.FC<ChangePasswordPageProps> = ({ user, on
         )}
 
         <div className="change-actions">
-          <button type="submit" className="btn btn-primary change-submit" disabled={submitting}>
+          <button type="submit" className="btn btn-primary change-submit" disabled={busy}>
             {submitting ? '正在更新…' : '确认并进入控制台 →'}
           </button>
           <button
             type="button"
             className="btn change-logout-btn"
-            disabled={submitting}
-            onClick={() => void onLogout()}
+            disabled={busy}
+            onClick={async () => {
+              if (busy) return
+              setLoggingOut(true)
+              try {
+                await onLogout()
+              } finally {
+                setLoggingOut(false)
+              }
+            }}
           >
-            <LogOut size={14} /> 退出登录
+            <LogOut size={14} /> {loggingOut ? '正在退出…' : '退出登录'}
           </button>
         </div>
       </form>

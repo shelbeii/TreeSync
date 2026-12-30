@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 export interface HoverTipProps {
@@ -16,9 +16,18 @@ export const HoverTip: React.FC<HoverTipProps> = ({
   preferPlacement = 'bottom',
   children,
 }) => {
+  const tipId = useId()
   const hostRef = useRef<HTMLSpanElement | null>(null)
   const tipRef = useRef<HTMLDivElement | null>(null)
   const timerRef = useRef<number>(0)
+  const rafRef = useRef<number>(0)
+  const lastLayoutRef = useRef<{
+    left: number
+    top: number
+    arrowLeft: number
+    placement: 'top' | 'bottom'
+    maxWidth: string
+  } | null>(null)
   const [open, setOpen] = useState(false)
   const [placement, setPlacement] = useState<'top' | 'bottom'>(preferPlacement)
   const maxWidthCss = `min(${maxWidth}px, calc(100vw - 24px))`
@@ -45,6 +54,11 @@ export const HoverTip: React.FC<HoverTipProps> = ({
     const rect = host.getBoundingClientRect()
     const viewportW = document.documentElement.clientWidth || window.innerWidth
     const viewportH = document.documentElement.clientHeight || window.innerHeight
+    // Auto-dismiss when the trigger scrolls completely out of the viewport instead of pinning orphan tips.
+    if (rect.bottom < 0 || rect.top > viewportH || rect.right < 0 || rect.left > viewportW) {
+      setOpen(false)
+      return
+    }
     const gap = 10
     const pad = 12
     const tipW = tip.offsetWidth
@@ -67,13 +81,35 @@ export const HoverTip: React.FC<HoverTipProps> = ({
         : Math.max(pad, rect.top - gap - tipH)
     const arrowLeft = Math.min(tipW - 18, Math.max(18, rect.left + rect.width / 2 - left))
 
+    const roundedLeft = Math.round(left)
+    const roundedTop = Math.round(top)
+    const roundedArrowLeft = Math.round(arrowLeft)
+    const prev = lastLayoutRef.current
+    if (
+      prev &&
+      prev.left === roundedLeft &&
+      prev.top === roundedTop &&
+      prev.arrowLeft === roundedArrowLeft &&
+      prev.placement === nextPlacement &&
+      prev.maxWidth === maxWidthCss
+    ) {
+      return
+    }
+    lastLayoutRef.current = {
+      left: roundedLeft,
+      top: roundedTop,
+      arrowLeft: roundedArrowLeft,
+      placement: nextPlacement,
+      maxWidth: maxWidthCss,
+    }
+
     setPlacement(nextPlacement)
     setStyle({
-      left: `${Math.round(left)}px`,
-      top: `${Math.round(top)}px`,
+      left: `${roundedLeft}px`,
+      top: `${roundedTop}px`,
       maxWidth: maxWidthCss,
       opacity: 1,
-      '--tip-arrow-left': `${Math.round(arrowLeft)}px`,
+      '--tip-arrow-left': `${roundedArrowLeft}px`,
     } as React.CSSProperties)
   }, [preferPlacement, maxWidthCss])
 
@@ -91,18 +127,39 @@ export const HoverTip: React.FC<HoverTipProps> = ({
   }, [clearTimer])
 
   useLayoutEffect(() => {
-    if (!open) return
+    if (!open) {
+      lastLayoutRef.current = null
+      return
+    }
     place()
-  }, [open, place, content])
+  }, [open, place])
 
   useEffect(() => {
     if (!open) return
-    const onViewport = () => place()
-    window.addEventListener('resize', onViewport)
-    window.addEventListener('scroll', onViewport, true)
+    const onViewport = () => {
+      if (rafRef.current) return
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = 0
+        place()
+      })
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setOpen(false)
+      }
+    }
+    window.addEventListener('resize', onViewport, { passive: true })
+    window.addEventListener('scroll', onViewport, { capture: true, passive: true })
+    window.addEventListener('keydown', onKeyDown, true)
     return () => {
+      if (rafRef.current) {
+        window.cancelAnimationFrame(rafRef.current)
+        rafRef.current = 0
+      }
       window.removeEventListener('resize', onViewport)
       window.removeEventListener('scroll', onViewport, true)
+      window.removeEventListener('keydown', onKeyDown, true)
     }
   }, [open, place])
 
@@ -112,6 +169,7 @@ export const HoverTip: React.FC<HoverTipProps> = ({
     <span
       ref={hostRef}
       className="hover-tip-host"
+      aria-describedby={open && content ? tipId : undefined}
       onMouseEnter={show}
       onMouseLeave={hide}
       onFocus={show}
@@ -123,6 +181,7 @@ export const HoverTip: React.FC<HoverTipProps> = ({
         content &&
         createPortal(
           <div
+            id={tipId}
             ref={tipRef}
             className={`liquid-hover-tip placement-${placement}`}
             role="tooltip"

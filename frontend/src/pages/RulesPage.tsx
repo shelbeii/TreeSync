@@ -5,17 +5,24 @@ import {
   Download,
   Edit3,
   Globe,
+  HelpCircle,
+  Layers,
+  Network,
   Plus,
   Radar,
   RefreshCw,
   Save,
   Search,
+  Shield,
   Sliders,
   Trash2,
 } from 'lucide-react'
 import {
   api,
   APIError,
+  ClusterOverview,
+  GraphOverview,
+  GraphStateResponse,
   RuleImpactPreview,
   ConfigPublishResult,
   OwnerMode,
@@ -24,19 +31,28 @@ import {
   TableMeta,
   TopologyNode,
 } from '../api/client'
-import { FieldHelp, RULE_FIELD_HELP } from '../components/FieldHelp'
+import { Navigate } from '../utils/navigation'
+import { FieldHelp } from '../components/FieldHelp'
+import { RULE_FIELD_HELP } from '../components/RuleFieldHelp'
+import { HoverTip } from '../components/HoverTip'
 import { LoadingBanner, Spinner, TableSkeleton } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions, Drawer, Modal } from '../components/Modal'
-import { BootstrapDialog } from '../components/BootstrapDialog'
 import { ConfigPublishBanner, formatPublishToast } from '../components/ConfigPublishBanner'
 import { RulePublishReview } from '../components/RulePublishReview'
 import { Pagination } from '../components/Pagination'
 import { ThemeSelect } from '../components/ThemeSelect'
+
+const BootstrapDialog = React.lazy(() =>
+  import('../components/BootstrapDialog').then((m) => ({ default: m.BootstrapDialog })),
+)
 import {
   buildNodeNameMap,
+  CONFLICT_STRATEGY_LABELS,
   conflictStrategyLabel,
+  DIAL_DIRECTION_LABELS,
   directionLabel,
   displayNodeName,
+  EDGE_SYNC_MODE_LABELS,
   filterOpLabel,
   isWildcardPattern,
   levelLabel,
@@ -46,7 +62,10 @@ import {
 } from '../utils/labels'
 
 interface Props {
+  overview?: ClusterOverview | null
+  canWrite?: boolean
   onRefresh: () => void
+  onNavigate?: Navigate
   notify: (msg: string, type?: ToastType) => void
 }
 
@@ -93,8 +112,45 @@ const RULE_SCENARIOS: { name: string; description: string; defaults: Partial<Syn
     defaults: {} },
 ]
 
-export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => {
+const UNARY_FILTER_OPS = new Set(['is_null', 'is_not_null'])
+
+function areRulesPagePropsEqual(prev: Props, next: Props): boolean {
+  if (
+    prev.onRefresh !== next.onRefresh ||
+    prev.onNavigate !== next.onNavigate ||
+    prev.notify !== next.notify ||
+    prev.canWrite !== next.canWrite ||
+    prev.overview?.mode !== next.overview?.mode ||
+    prev.overview?.config_version !== next.overview?.config_version
+  ) {
+    return false
+  }
+  const pNodes = prev.overview?.nodes
+  const nNodes = next.overview?.nodes
+  if (pNodes === nNodes) return true
+  if (!pNodes || !nNodes || pNodes.length !== nNodes.length) return false
+  for (let i = 0; i < pNodes.length; i++) {
+    const a = pNodes[i]
+    const b = nNodes[i]
+    if (
+      a.node_id !== b.node_id ||
+      a.online !== b.online ||
+      a.configured_online !== b.configured_online ||
+      a.reachable !== b.reachable ||
+      a.status !== b.status
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+export const RulesPage: React.FC<Props> = React.memo(({ overview, canWrite = true, onRefresh, onNavigate, notify }) => {
+  const [graphOverview, setGraphOverview] = useState<GraphOverview | null>(null)
+  const [graphState, setGraphState] = useState<GraphStateResponse | null>(null)
+  const isGraphMode = overview?.mode === 'graph' || graphState?.mode === 'graph' || graphOverview?.mode === 'graph'
   const [rules, setRules] = useState<SyncRule[]>([])
+  const [dataSeq, setDataSeq] = useState(0)
   const [rulesVersion, setRulesVersion] = useState<number>(0)
   const [tables, setTables] = useState<TableMeta[]>([])
   const [nodes, setNodes] = useState<TopologyNode[]>([])
@@ -142,29 +198,66 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
   const [publishReport, setPublishReport] = useState<ConfigPublishResult | null>(null)
   const [retryingPublish, setRetryingPublish] = useState(false)
 
-  const nodeNameMap = useMemo(() => buildNodeNameMap(nodes), [nodes])
-  const childNodes = useMemo(() => nodes.filter((n) => n.level > 0), [nodes])
+  const enrichedNodes = useMemo(() => {
+    if (!overview?.nodes?.length) return nodes
+    const liveMap = new Map(overview.nodes.map((st) => [st.node_id, st]))
+    return nodes.map((n) => {
+      const live = liveMap.get(n.id)
+      if (!live) return n
+      return {
+        ...n,
+        online: live.online,
+        configured_online: live.configured_online ?? n.configured_online,
+        reachable: live.reachable ?? live.online,
+        status: live.status ?? n.status,
+      }
+    })
+  }, [nodes, overview])
+
+  const nodeNameMap = useMemo(() => buildNodeNameMap(enrichedNodes), [enrichedNodes])
+  const childNodes = useMemo(() => enrichedNodes.filter((n) => n.level > 0), [enrichedNodes])
+
+  const [discoveryErrors, setDiscoveryErrors] = useState<Record<string, string>>({})
+  const loadSeqRef = useRef(0)
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1
+    }
+  }, [])
 
   const load = async () => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
+    const knownGraph = overview?.mode === 'graph'
+    const knownTree = overview?.mode === 'tree'
     try {
-      const [r, t, n, pub] = await Promise.all([
-        api.listRules(),
-        api.listTables(),
+      const [r, t, n, pub, gov, gst] = await Promise.all([
+        knownGraph ? Promise.resolve({ version: 0, rules: [] as SyncRule[] }) : api.listRules(),
+        knownGraph ? Promise.resolve({ tables: [] as TableMeta[] }) : api.listTables(),
         api.listNodes(),
         api.configPublishStatus().catch(() => ({ publish: null })),
+        knownTree ? Promise.resolve(null) : api.graphOverview().catch(() => null),
+        knownTree ? Promise.resolve(null) : api.graphState().catch(() => null),
       ])
+      if (seq !== loadSeqRef.current) return
       setRules(r.rules || [])
       setRulesVersion(typeof r.version === 'number' ? r.version : 0)
       setTables(t.tables || [])
       const nodeList = n.nodes || []
       setNodes(nodeList)
+      if (gov) setGraphOverview(gov)
+      if (gst) setGraphState(gst)
+      setDataSeq((seqNum) => seqNum + 1)
       if (pub.publish) setPublishReport(pub.publish)
       if (!mapNodeId && nodeList.length > 0) {
         setMapNodeId(nodeList[nodeList.length - 1].id)
       }
+    } catch (e: unknown) {
+      if (seq === loadSeqRef.current) {
+        notify(`加载同步规则失败：${(e as Error).message}`, 'error')
+      }
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }
 
@@ -192,8 +285,9 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
   }
 
   useEffect(() => {
-    load().catch(() => {})
-  }, [])
+    void load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overview?.config_version])
 
   const filteredRules = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -275,6 +369,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
         scope_type: 'BROADCAST',
         direction: 'BIDIRECTIONAL',
         conflict_strategy: 'FIELD_MERGE',
+        sync_ddl: true,
+        auto_discover: true,
       },
       'wildcard',
       '整库通配同步',
@@ -363,6 +459,10 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
         editing.scope_type === 'SUBTREE_ROUTED' && mode !== 'AUTO_ORIGIN'
           ? (editing.owner_column || '').trim()
           : '',
+      owner_mapping:
+        editing.scope_type === 'SUBTREE_ROUTED' && mode !== 'AUTO_ORIGIN'
+          ? editing.owner_mapping
+          : {},
       owner_lookup:
         editing.scope_type === 'SUBTREE_ROUTED' && mode === 'LOOKUP' && editing.owner_lookup
           ? {
@@ -433,15 +533,25 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
     try {
       const res = await api.discoverSchema()
       const reps = res.reports || []
+      const errs = res.errors || {}
+      const errNodes = Object.keys(errs)
       setDiscoveryReports(reps)
+      setDiscoveryErrors(errs)
       const newTables = reps.reduce((acc, r) => acc + (r.discovered_tables?.length || 0), 0)
       const ddlEmitted = reps.reduce((acc, r) => acc + (r.ddl_events_emitted || 0), 0)
-      notify(
-        newTables > 0 || ddlEmitted > 0
-          ? `结构扫描完成：新纳管 ${newTables} 张表，已广播 ${ddlEmitted} 条安全 DDL 事件！`
-          : `全网结构扫描完成（已扫描 ${reps.length} 台在线节点），暂无新增未纳管表或新增列`,
-        'success',
-      )
+      if (errNodes.length > 0) {
+        notify(
+          `结构扫描部分节点失败（${errNodes.join('、')}）；已扫描 ${reps.length} 台节点（新纳管 ${newTables} 表，DDL ${ddlEmitted} 条）`,
+          'warning',
+        )
+      } else {
+        notify(
+          newTables > 0 || ddlEmitted > 0
+            ? `结构扫描完成：新纳管 ${newTables} 张表，已广播 ${ddlEmitted} 条安全 DDL 事件！`
+            : `全网结构扫描完成（已扫描 ${reps.length} 台在线节点），暂无新增未纳管表或新增列`,
+          'success',
+        )
+      }
       await load()
       onRefresh()
     } catch (e: unknown) {
@@ -488,9 +598,13 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
 
   const addFilter = () => {
     if (!editing || !filterCol.trim()) return
+    const isUnary = UNARY_FILTER_OPS.has(filterOp)
     setEditing({
       ...editing,
-      row_filters: [...(editing.row_filters || []), { column: filterCol.trim(), op: filterOp, value: filterVal }],
+      row_filters: [
+        ...(editing.row_filters || []),
+        { column: filterCol.trim(), op: filterOp, value: isUnary ? null : filterVal },
+      ],
     })
     setFilterCol('')
     setFilterVal('')
@@ -567,10 +681,10 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 6,
-                cursor: synced || !hasPK ? 'default' : 'pointer',
+                cursor: !canWrite || synced || !hasPK ? 'default' : 'pointer',
               }}
               onClick={() => {
-                if (!synced && hasPK) {
+                if (canWrite && !synced && hasPK) {
                   ruleRowActionsRef.current.setScenario({ table: t })
                 }
               }}
@@ -588,7 +702,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 </span>
               ) : (
                 <span className="badge badge-slate" style={{ fontSize: 10.5 }}>
-                  + 点击纳管
+                  {canWrite ? '+ 点击纳管' : '未纳管'}
                 </span>
               )}
               {hasPK && <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>PK: {t.primary_keys?.join(',')}</span>}
@@ -606,7 +720,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
         )}
       </>
     )
-  }, [showTableCoverage, filteredCoverageTables, coverageShowAll])
+  }, [showTableCoverage, filteredCoverageTables, coverageShowAll, canWrite])
 
   const rulesTableBody = useMemo(() => {
     if (loading && rules.length === 0) {
@@ -633,8 +747,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
           <td>
             <button
               className={`btn btn-sm ${r.enabled ? 'btn-success' : ''}`}
-              disabled={busy}
-              onClick={() => ruleRowActionsRef.current.handleToggleEnabled(r)}
+              disabled={busy || !canWrite}
+              onClick={() => canWrite && ruleRowActionsRef.current.handleToggleEnabled(r)}
             >
               {r.enabled ? '已启用' : '已停用'}
             </button>
@@ -720,7 +834,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                 {r.row_filters.map((f, i) => (
                   <span key={i} className="badge badge-amber">
-                    {f.column} {filterOpLabel(f.op)} {String(f.value)}
+                    {f.column} {filterOpLabel(f.op)}
+                    {!UNARY_FILTER_OPS.has(f.op) ? ` ${String(f.value ?? '')}` : ''}
                   </span>
                 ))}
               </div>
@@ -743,47 +858,288 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
             </span>
           </td>
           <td>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <button className="btn btn-sm" onClick={() => ruleRowActionsRef.current.openEditor(r)}>
-                <Edit3 size={12} /> 编辑
-              </button>
-              {r.enabled && childNodes.length > 0 && (
-                <button
-                  className="btn btn-sm"
-                  title={wildcard ? '按外键拓扑推送整库存量与表结构' : '将根节点历史数据按作用域初始化到下级节点'}
-                  disabled={busy}
-                  onClick={() => ruleRowActionsRef.current.setSnapshotRule(r)}
-                >
-                  <Download size={12} /> {wildcard ? '整库灌数' : '初始化快照'}
+            {canWrite ? (
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button className="btn btn-sm" onClick={() => ruleRowActionsRef.current.openEditor(r)}>
+                  <Edit3 size={12} /> 编辑
                 </button>
-              )}
-              <button
-                className="btn btn-sm btn-danger"
-                disabled={busy}
-                onClick={() => ruleRowActionsRef.current.requestDeleteRule(r)}
-              >
-                <Trash2 size={12} /> 删除
-              </button>
-            </div>
+                {r.enabled && childNodes.length > 0 && (
+                  <button
+                    className="btn btn-sm"
+                    title={wildcard ? '按外键拓扑推送整库存量与表结构' : '将根节点历史数据按作用域初始化到下级节点'}
+                    disabled={busy}
+                    onClick={() => ruleRowActionsRef.current.setSnapshotRule(r)}
+                  >
+                    <Download size={12} /> {wildcard ? '整库灌数' : '初始化快照'}
+                  </button>
+                )}
+                <button
+                  className="btn btn-sm btn-danger"
+                  disabled={busy}
+                  onClick={() => ruleRowActionsRef.current.requestDeleteRule(r)}
+                >
+                  <Trash2 size={12} /> 删除
+                </button>
+              </div>
+            ) : (
+              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>只读</span>
+            )}
           </td>
         </tr>
       )
     })
-  }, [loading, rules.length, filteredRules.length, pagedRules, busy, nodeNameMap, childNodes.length])
+  }, [loading, rules.length, filteredRules.length, pagedRules, busy, canWrite, nodeNameMap, childNodes.length])
+
+  if (isGraphMode) {
+    const q = search.trim().toLowerCase()
+    const edgeViews = (graphOverview?.edges || []).filter((ev) => {
+      if (statusFilter === 'ENABLED' && !ev.edge.enabled) return false
+      if (statusFilter === 'DISABLED' && ev.edge.enabled) return false
+      if (!q) return true
+      return (
+        ev.edge.id.toLowerCase().includes(q) ||
+        (ev.edge.name || '').toLowerCase().includes(q) ||
+        ev.edge.source_node_id.toLowerCase().includes(q) ||
+        ev.edge.target_node_id.toLowerCase().includes(q) ||
+        (ev.effective_rules || []).some(
+          (tr) =>
+            tr.source_table.toLowerCase().includes(q) ||
+            (tr.target_table || '').toLowerCase().includes(q),
+        )
+      )
+    })
+    const templates = graphState?.live?.rule_templates || []
+    return (
+      <div>
+        <div className="page-mode-bar">
+          <div className="page-mode-bar-main">
+            <span className="badge badge-cyan">GraphSync</span>
+            <span
+              className="page-mode-bar-text"
+              title="在自由多子图模式下，同步规则直接绑定在每条连线（Edge）及可复用规则模板（Rule Templates）上，每条连线可独立设置单/双向、脱敏、改名、过滤与冲突策略。"
+            >
+              规则绑定在每条同步连线与可复用模板上，每条边独立配置单/双向、脱敏、表改名与冲突策略
+            </span>
+          </div>
+          {onNavigate && (
+            <button type="button" className="btn btn-sm btn-primary page-mode-bar-cta" onClick={() => onNavigate('overview')}>
+              <Network size={13} /> 前往拓扑画布编排
+            </button>
+          )}
+        </div>
+
+        {discovering && <LoadingBanner text="正在扫描全网在线节点新增表与新增列并检查安全 DDL..." />}
+
+        <div className="card">
+          <div className="card-header">
+            <div className="card-title">
+              <Sliders size={17} color="var(--cyan)" />
+              <span>全图生效连线规则总览 ({edgeViews.length} 条连线)</span>
+            </div>
+            <div className="card-toolbar">
+              <div className="search-box">
+                <Search size={14} />
+                <input
+                  placeholder="搜索连线 / 节点 / 表名..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+              <ThemeSelect
+                className="select"
+                style={{ width: 118 }}
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as 'ALL' | 'ENABLED' | 'DISABLED')}
+              >
+                <option value="ALL">全部状态</option>
+                <option value="ENABLED">仅已启用</option>
+                <option value="DISABLED">仅已暂停</option>
+              </ThemeSelect>
+              {canWrite && (
+                <button className="btn btn-sm" disabled={discovering} onClick={handleDiscoverSchema}>
+                  {discovering ? <Spinner size={13} /> : <Radar size={13} />} {discovering ? '扫描中...' : '扫描新表/新列'}
+                </button>
+              )}
+              <button className="btn btn-sm" disabled={loading} onClick={() => void load()}>
+                <RefreshCw size={13} className={loading ? 'spin' : ''} /> 刷新
+              </button>
+            </div>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style={{ width: 82 }}>状态</th>
+                  <th>同步连线与流向</th>
+                  <th>调度与建连策略</th>
+                  <th>生效表规则（改名 / 脱敏 / 过滤 / 冲突策略）</th>
+                </tr>
+              </thead>
+              <tbody>
+                {loading && edgeViews.length === 0 ? (
+                  <TableSkeleton rows={4} cols={4} />
+                ) : edgeViews.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 24 }}>
+                      未找到匹配的同步边规则
+                    </td>
+                  </tr>
+                ) : (
+                  edgeViews.map((ev) => (
+                    <tr key={ev.edge.id}>
+                      <td className="cell-nowrap">
+                        <span className={`badge ${ev.edge.enabled ? 'badge-green' : 'badge-slate'}`}>
+                          {ev.edge.enabled ? '已启用' : '已暂停'}
+                        </span>
+                      </td>
+                      <td>
+                        <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{ev.edge.name || ev.edge.id}</div>
+                        <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                          {displayNodeName(nodeNameMap, ev.edge.source_node_id)}{' '}
+                          {ev.edge.bidirectional ? '⇄' : '→'}{' '}
+                          {displayNodeName(nodeNameMap, ev.edge.target_node_id)}
+                        </div>
+                        {ev.edge.template_id && (
+                          <span className="badge badge-purple" style={{ marginTop: 4, fontSize: 10.5 }}>
+                            模板: {ev.edge.template_id}
+                          </span>
+                        )}
+                      </td>
+                      <td className="cell-nowrap" style={{ fontSize: 12 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
+                            {EDGE_SYNC_MODE_LABELS[ev.edge.sync_mode] || ev.edge.sync_mode}
+                          </span>
+                          {ev.edge.cron_expr && (
+                            <span className="badge badge-amber mono cell-nowrap" style={{ fontSize: 10.5 }}>
+                              Cron: {ev.edge.cron_expr}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 3 }}>
+                          {DIAL_DIRECTION_LABELS[ev.edge.dial_direction] || ev.edge.dial_direction}
+                        </div>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                          {(ev.effective_rules || []).map((tr, idx) => (
+                            <span key={`${tr.id || tr.source_table}-${idx}`} className="gs-rule-pill">
+                              <span className="mono gs-rule-pill-table">
+                                {tr.source_table}
+                                {tr.target_table && tr.target_table !== tr.source_table ? ` → ${tr.target_table}` : ''}
+                              </span>
+                              <span className="gs-rule-pill-meta">
+                                {CONFLICT_STRATEGY_LABELS[tr.conflict_strategy] || tr.conflict_strategy}
+                              </span>
+                              {(tr.column_transforms?.length || 0) > 0 && (
+                                <span className="gs-rule-pill-tag" title={`包含 ${tr.column_transforms!.length} 项字段脱敏/转换规则`}>
+                                  <Shield size={10} /> {tr.column_transforms!.length} 转换
+                                </span>
+                              )}
+                              {(tr.row_filters?.length || 0) > 0 && (
+                                <span className="gs-rule-pill-tag is-filter">
+                                  {tr.row_filters!.length} 过滤
+                                </span>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-header">
+            <div className="card-title">
+              <Layers size={17} color="var(--purple)" />
+              <span>可复用边规则模板库 ({templates.length} 个模板)</span>
+            </div>
+          </div>
+          <div className="card-body">
+            {templates.length === 0 ? (
+              <div className="gs-empty-box">暂无规则模板，可在拓扑画布的编排模式中创建并复用。</div>
+            ) : (
+              <div className="grid-2">
+                {templates.map((tpl) => (
+                  <div key={tpl.id} className="gs-section-card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                      <strong style={{ color: 'var(--text-primary)' }}>{tpl.name}</strong>
+                      <span className="badge badge-slate mono">{tpl.id}</span>
+                    </div>
+                    {tpl.description && (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 8 }}>{tpl.description}</div>
+                    )}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      {(tpl.table_rules || []).map((tr, i) => (
+                        <span key={`${tr.id || i}`} className="gs-rule-pill">
+                          <span className="mono gs-rule-pill-table">
+                            {tr.source_table}
+                            {tr.target_table && tr.target_table !== tr.source_table ? ` → ${tr.target_table}` : ''}
+                          </span>
+                          <span className="gs-rule-pill-meta">
+                            {CONFLICT_STRATEGY_LABELS[tr.conflict_strategy] || tr.conflict_strategy}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <Modal
+          open={!!discoveryReports}
+          onClose={() => { setDiscoveryReports(null); setDiscoveryErrors({}) }}
+          title="全网结构扫描结果"
+          width={680}
+          footer={
+            <button className="btn btn-primary" onClick={() => { setDiscoveryReports(null); setDiscoveryErrors({}) }}>
+              关闭
+            </button>
+          }
+        >
+          {Object.keys(discoveryErrors).length > 0 && (
+            <div className="banner banner-warning" style={{ marginBottom: 10, fontSize: 12 }}>
+              <div>
+                <strong>以下节点扫描失败：</strong>
+                {Object.entries(discoveryErrors).map(([nid, msg]) => (
+                  <div key={nid} className="mono" style={{ marginTop: 2 }}>
+                    {displayNodeName(nodeNameMap, nid)}: {msg}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {(discoveryReports || []).map((rep) => (
+            <div key={rep.node_id} className="gs-section-card" style={{ marginBottom: 10 }}>
+              <strong>{displayNodeName(nodeNameMap, rep.node_id)}</strong>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>
+                新纳管表：{rep.discovered_tables?.join(', ') || '无'} · 广播 DDL：{rep.ddl_events_emitted} 条 · 托管表总数：
+                {rep.active_synced_tables?.length || 0}
+              </div>
+            </div>
+          ))}
+        </Modal>
+      </div>
+    )
+  }
 
   return (
     <div>
-      <div className="page-tip">
-        <strong>功能说明：</strong>
-        支持<strong>单表精准规则</strong>与<strong>整库通配规则（<code>*</code> / <code>biz_*</code>）</strong>混合配置。单表精准规则优先级高于通配规则；开启「安全 DDL 同步 + 自动发现」后，新增表与新增列可在 MySQL / PostgreSQL / SQLite 异构库间自动无损翻译并同步。
-      </div>
-
       {discovering && <LoadingBanner text="正在扫描全网在线节点新增表与新增列并检查安全 DDL..." />}
 
       {/* Per-Node Config Publish Rollout Status */}
       <ConfigPublishBanner
         publishReport={publishReport}
         retrying={retryingPublish}
+        canWrite={canWrite}
         onRetry={handleRetryPublish}
         onDismiss={() => setPublishReport(null)}
       />
@@ -794,6 +1150,22 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
           <div className="card-title">
             <Sliders size={17} color="var(--cyan)" />
             <span>同步规则清单 ({filteredRules.length} / {rules.length} 条)</span>
+            <HoverTip
+              preferPlacement="bottom"
+              maxWidth={360}
+              content={
+                <div className="tip-card">
+                  <div className="tip-card-title">规则优先级与安全 DDL</div>
+                  <p className="tip-card-desc">
+                    支持<strong>单表精准规则</strong>与<strong>整库通配规则（<code>*</code> / <code>biz_*</code>）</strong>混合配置。单表精准规则优先级高于通配规则；开启「安全 DDL 同步 + 自动发现」后，新增表与新增列可在异构库间自动无损翻译并同步。
+                  </p>
+                </div>
+              }
+            >
+              <span className="title-help-btn" aria-label="同步规则说明">
+                <HelpCircle size={12} />
+              </span>
+            </HoverTip>
             <button
               type="button"
               className="badge badge-blue"
@@ -804,11 +1176,11 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               <Database size={11} /> 已覆盖 {coveredCount}/{tables.length} 张表 {showTableCoverage ? '▲' : '▼'}
             </button>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="card-toolbar">
             <div className="search-box">
               <Search size={14} />
               <input
-                placeholder="搜索表名 / 规则名 / 归属列..."
+                placeholder="搜索表名 / 规则名..."
                 value={search}
                 onChange={(e) => {
                   setSearch(e.target.value)
@@ -829,21 +1201,25 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               <option value="ENABLED">仅已启用</option>
               <option value="DISABLED">仅已停用</option>
             </ThemeSelect>
-            <button className="btn btn-sm" disabled={discovering} onClick={handleDiscoverSchema}>
-              {discovering ? <Spinner size={13} /> : <Radar size={13} />} {discovering ? '扫描中...' : '扫描新表/新列'}
-            </button>
-            <button className="btn btn-sm" onClick={openWholeDBPreset}>
-              <Globe size={13} /> 整库通配规则
-            </button>
-            <button className="btn btn-primary btn-sm" onClick={() => setScenario({})}>
-              <Plus size={13} /> 新建规则
-            </button>
+            {canWrite && (
+              <>
+                <button className="btn btn-sm" disabled={discovering} onClick={handleDiscoverSchema}>
+                  {discovering ? <Spinner size={13} /> : <Radar size={13} />} {discovering ? '扫描中...' : '扫描新表/新列'}
+                </button>
+                <button className="btn btn-sm" onClick={openWholeDBPreset}>
+                  <Globe size={13} /> 整库通配规则
+                </button>
+                <button className="btn btn-primary btn-sm" onClick={() => setScenario({})}>
+                  <Plus size={13} /> 新建规则
+                </button>
+              </>
+            )}
           </div>
         </div>
 
         {/* Collapsible Database Table Coverage Overview */}
         {showTableCoverage && (
-          <div style={{ padding: '12px 18px', background: 'rgba(6, 15, 32, 0.45)', borderBottom: '1px solid var(--border)' }}>
+          <div className="data-fade-in" style={{ padding: '12px 18px', background: 'rgba(6, 15, 32, 0.45)', borderBottom: '1px solid var(--border)' }}>
             <div
               style={{
                 display: 'flex',
@@ -855,7 +1231,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
               }}
             >
               <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                根节点主库业务表纳管状态总览（显示 {filteredCoverageTables.length} / {tables.length} 张，点击未纳管表可快速创建规则）：
+                根节点主库业务表纳管状态总览（显示 {filteredCoverageTables.length} / {tables.length} 张
+                {canWrite ? '，点击未纳管表可快速创建规则' : ''}）：
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
                 <div className="search-box" style={{ minWidth: 180 }}>
@@ -891,7 +1268,10 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 ))}
               </div>
             </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 260, overflowY: 'auto', paddingRight: 4 }}>
+            <div
+              className="data-stagger-grid"
+              style={{ display: 'flex', flexWrap: 'wrap', gap: 8, maxHeight: 260, overflowY: 'auto', paddingRight: 4 }}
+            >
               {coverageItems}
             </div>
           </div>
@@ -910,7 +1290,12 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 <th>操作</th>
               </tr>
             </thead>
-            <tbody>{rulesTableBody}</tbody>
+            <tbody
+              key={loading && rules.length === 0 ? 'skeleton' : `rules-${dataSeq}-p${safeRulesPage}`}
+              className={loading && rules.length > 0 ? 'data-loading-dim' : loading ? undefined : 'data-fade-in-flat'}
+            >
+              {rulesTableBody}
+            </tbody>
           </table>
         </div>
         <Pagination
@@ -948,7 +1333,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
 
       <Drawer
         open={!!editing}
-        onClose={() => { if (!reviewPending.current) setEditing(null) }}
+        onClose={() => { if (!busy && !reviewPending.current) setEditing(null) }}
+        closeDisabled={busy}
         title={review ? '确认规则发布' : editing?.id ? '编辑同步规则 · ' + editing.table_name : '新建同步规则'}
         subtitle={review ? '确认表与节点范围后再发布。' : preset ? '场景 · ' + preset : undefined}
         width={740}
@@ -1052,6 +1438,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                     value={editing.table_name}
                     onChange={(e) => {
                       const tbl = tables.find((t) => t.name === e.target.value)
+                      const nextOwnerCol =
+                        editing.owner_column && tbl?.columns.includes(editing.owner_column) ? editing.owner_column : ''
                       setEditing({
                         ...editing,
                         table_name: e.target.value,
@@ -1059,6 +1447,7 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                           tbl?.primary_keys && tbl.primary_keys.length > 0
                             ? tbl.primary_keys.join(',')
                             : tbl?.columns[0] || editing.primary_key,
+                        owner_column: nextOwnerCol,
                       })
                     }}
                   >
@@ -1390,12 +1779,14 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                               value={editing.owner_lookup?.table || ''}
                               onChange={(e) => {
                                 const tbl = tables.find((t) => t.name === e.target.value)
+                                const prevValCol = editing.owner_lookup?.value_column || ''
+                                const nextValCol = prevValCol && tbl?.columns.includes(prevValCol) ? prevValCol : ''
                                 setEditing({
                                   ...editing,
                                   owner_lookup: {
                                     table: e.target.value,
                                     key_column: tbl?.primary_keys?.[0] || tbl?.columns[0] || '',
-                                    value_column: editing.owner_lookup?.value_column || '',
+                                    value_column: nextValCol,
                                     cache_ttl_sec: editing.owner_lookup?.cache_ttl_sec || 60,
                                   },
                                 })
@@ -1701,9 +2092,13 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 )}
                 <ThemeSelect
                   className="select"
-                  style={{ width: 132 }}
+                  style={{ width: 150 }}
                   value={filterOp}
-                  onChange={(e) => setFilterOp(e.target.value)}
+                  onChange={(e) => {
+                    const nextOp = e.target.value
+                    setFilterOp(nextOp)
+                    if (UNARY_FILTER_OPS.has(nextOp)) setFilterVal('')
+                  }}
                 >
                   <option value="=">等于 (=)</option>
                   <option value="!=">不等于 (!=)</option>
@@ -1714,14 +2109,18 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                   <option value="contains">包含</option>
                   <option value="in">在列表中 (in)</option>
                   <option value="not_in">不在列表中</option>
+                  <option value="is_null">为空 (IS NULL)</option>
+                  <option value="is_not_null">非空 (IS NOT NULL)</option>
                 </ThemeSelect>
-                <input
-                  className="input"
-                  style={{ flex: 1, minWidth: 140 }}
-                  placeholder="对比值，如 DRAFT"
-                  value={filterVal}
-                  onChange={(e) => setFilterVal(e.target.value)}
-                />
+                {!UNARY_FILTER_OPS.has(filterOp) && (
+                  <input
+                    className="input"
+                    style={{ flex: 1, minWidth: 140 }}
+                    placeholder="对比值，如 DRAFT"
+                    value={filterVal}
+                    onChange={(e) => setFilterVal(e.target.value)}
+                  />
+                )}
                 <button className="btn btn-sm" type="button" onClick={addFilter}>
                   + 添加条件
                 </button>
@@ -1730,7 +2129,8 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   {(editing.row_filters || []).map((f, idx) => (
                     <span key={idx} className="badge badge-amber" style={{ gap: 6 }}>
-                      {f.column} {filterOpLabel(f.op)} {String(f.value)}
+                      {f.column} {filterOpLabel(f.op)}
+                      {!UNARY_FILTER_OPS.has(f.op) ? ` ${String(f.value ?? '')}` : ''}
                       <button
                         type="button"
                         style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', padding: 0 }}
@@ -1754,19 +2154,21 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
       </Drawer>
 
       {snapshotRule && (
-        <BootstrapDialog
-          sources={nodes.filter((n) => n.level === 0)}
-          targets={childNodes.filter((n) => resolveNodeStatus(n) === 'online')}
-          rule={snapshotRule}
-          onClose={() => setSnapshotRule(null)}
-          onRefresh={onRefresh}
-        />
+        <React.Suspense fallback={null}>
+          <BootstrapDialog
+            sources={enrichedNodes.filter((n) => n.level === 0)}
+            targets={childNodes.filter((n) => resolveNodeStatus(n) === 'online')}
+            rule={snapshotRule}
+            onClose={() => setSnapshotRule(null)}
+            onRefresh={onRefresh}
+          />
+        </React.Suspense>
       )}
 
       {/* Schema Discovery Result Modal */}
       <Modal
         open={!!discoveryReports}
-        onClose={() => setDiscoveryReports(null)}
+        onClose={() => { setDiscoveryReports(null); setDiscoveryErrors({}) }}
         title={
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <Radar size={17} color="var(--cyan)" />
@@ -1775,13 +2177,25 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
         }
         width={680}
         footer={
-          <button className="btn btn-primary" onClick={() => setDiscoveryReports(null)}>
+          <button className="btn btn-primary" onClick={() => { setDiscoveryReports(null); setDiscoveryErrors({}) }}>
             知道了
           </button>
         }
       >
         {discoveryReports && (
           <div style={{ display: 'grid', gap: 12 }}>
+            {Object.keys(discoveryErrors).length > 0 && (
+              <div className="banner banner-warning" style={{ fontSize: 12 }}>
+                <div>
+                  <strong>以下节点扫描失败：</strong>
+                  {Object.entries(discoveryErrors).map(([nid, msg]) => (
+                    <div key={nid} className="mono" style={{ marginTop: 2 }}>
+                      {displayNodeName(nodeNameMap, nid)}: {msg}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {discoveryReports.map((rep) => {
               const addedColEntries = Object.entries(rep.added_columns || {})
               return (
@@ -1850,4 +2264,4 @@ export const RulesPage: React.FC<Props> = React.memo(({ onRefresh, notify }) => 
       />
     </div>
   )
-})
+}, areRulesPagePropsEqual)

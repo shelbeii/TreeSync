@@ -40,11 +40,12 @@ export function formatPublishToast(baseMsg: string, pub?: ConfigPublishResult): 
 interface Props {
   publishReport: ConfigPublishResult | null
   retrying: boolean
+  canWrite?: boolean
   onRetry: () => void
   onDismiss: () => void
 }
 
-export const ConfigPublishBanner: React.FC<Props> = ({ publishReport, retrying, onRetry, onDismiss }) => {
+export const ConfigPublishBanner: React.FC<Props> = ({ publishReport, retrying, canWrite = true, onRetry, onDismiss }) => {
   if (!publishReport || !publishReport.nodes || publishReport.nodes.length === 0) {
     return null
   }
@@ -77,7 +78,7 @@ export const ConfigPublishBanner: React.FC<Props> = ({ publishReport, retrying, 
           {offlineCount > 0 && <span className="badge badge-slate">离线/暂停 {offlineCount}</span>}
         </div>
         <div style={{ display: 'flex', gap: 6 }}>
-          {hasIncomplete && (
+          {canWrite && hasIncomplete && (
             <button
               type="button"
               className="btn btn-sm btn-primary"

@@ -2,6 +2,7 @@ import React, {
   isValidElement,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -62,12 +63,13 @@ function parseChildren(
   entries: ParsedEntry[],
   flatOptions: ThemeSelectOption[],
   groupName?: string,
+  groupDisabled = false,
 ) {
   React.Children.forEach(children, (child, idx) => {
     if (!isValidElement(child)) return
     if (child.type === React.Fragment) {
       const props = child.props as { children?: React.ReactNode }
-      parseChildren(props.children, entries, flatOptions, groupName)
+      parseChildren(props.children, entries, flatOptions, groupName, groupDisabled)
       return
     }
     if (child.type === 'optgroup') {
@@ -78,7 +80,7 @@ function parseChildren(
         key: `grp-${entries.length}-${idx}-${label}`,
         label,
       })
-      parseChildren(props.children, entries, flatOptions, label)
+      parseChildren(props.children, entries, flatOptions, label, groupDisabled || Boolean(props.disabled))
       return
     }
     if (child.type === 'option') {
@@ -90,10 +92,11 @@ function parseChildren(
       const label = extractNodeText(props.children)
       const val = props.value !== undefined ? String(props.value) : label
       const optIdx = flatOptions.length
+      const isDisabled = groupDisabled || Boolean(props.disabled)
       flatOptions.push({
         value: val,
         label,
-        disabled: Boolean(props.disabled),
+        disabled: isDisabled,
         group: groupName,
       })
       entries.push({
@@ -101,7 +104,7 @@ function parseChildren(
         key: `opt-${optIdx}-${val}`,
         label,
         value: val,
-        disabled: Boolean(props.disabled),
+        disabled: isDisabled,
         optionIndex: optIdx,
       })
     }
@@ -187,22 +190,23 @@ export const ThemeSelect: React.FC<ThemeSelectProps> = ({
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLUListElement | null>(null)
   const closeTimerRef = useRef<number | null>(null)
+  const openRef = useRef(false)
+  openRef.current = open
   const tokenRef = useRef({})
 
   const closeMenu = useCallback(() => {
-    setOpen((prev) => {
-      if (!prev) return false
-      setMenuClosing(true)
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current)
-      }
-      closeTimerRef.current = window.setTimeout(() => {
-        setMenuMounted(false)
-        setMenuClosing(false)
-        closeTimerRef.current = null
-      }, 200)
-      return false
-    })
+    if (!openRef.current) return
+    openRef.current = false
+    setOpen(false)
+    setMenuClosing(true)
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current)
+    }
+    closeTimerRef.current = window.setTimeout(() => {
+      setMenuMounted(false)
+      setMenuClosing(false)
+      closeTimerRef.current = null
+    }, 200)
   }, [])
 
   useEffect(() => {
@@ -308,8 +312,8 @@ export const ThemeSelect: React.FC<ThemeSelectProps> = ({
   }, [disabled, open, closeMenu])
 
   useEffect(() => {
-    const onDocPointerDown = (event: MouseEvent) => {
-      if (!open) return
+    if (!open) return
+    const onDocPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null
       if (target && triggerRef.current?.contains(target)) return
       if (target && menuRef.current?.contains(target)) return
@@ -320,20 +324,34 @@ export const ThemeSelect: React.FC<ThemeSelectProps> = ({
       if (detail !== tokenRef.current) closeMenu()
     }
     const onViewportChange = (event: Event) => {
-      if (!open) return
       // Don't reposition if scrolling inside the dropdown menu itself
       if (event.type === 'scroll' && menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) {
         return
       }
+      const rect = triggerRef.current?.getBoundingClientRect()
+      if (rect && (rect.bottom < 0 || rect.top > window.innerHeight)) {
+        closeMenu()
+        return
+      }
       positionMenu()
     }
-    document.addEventListener('mousedown', onDocPointerDown)
+    const onEscapeCapture = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeMenu()
+        triggerRef.current?.focus({ preventScroll: true })
+      }
+    }
+    document.addEventListener('pointerdown', onDocPointerDown)
     document.addEventListener(OPEN_EVENT, onPeerOpen)
+    window.addEventListener('keydown', onEscapeCapture, true)
     window.addEventListener('resize', onViewportChange)
     window.addEventListener('scroll', onViewportChange, true)
     return () => {
-      document.removeEventListener('mousedown', onDocPointerDown)
+      document.removeEventListener('pointerdown', onDocPointerDown)
       document.removeEventListener(OPEN_EVENT, onPeerOpen)
+      window.removeEventListener('keydown', onEscapeCapture, true)
       window.removeEventListener('resize', onViewportChange)
       window.removeEventListener('scroll', onViewportChange, true)
     }
@@ -365,13 +383,26 @@ export const ThemeSelect: React.FC<ThemeSelectProps> = ({
     }
   }, [])
 
+  useEffect(() => {
+    if (!open) return
+    if (focusedIndex >= flatOptions.length || (focusedIndex >= 0 && flatOptions[focusedIndex]?.disabled)) {
+      const fallback = flatOptions.findIndex((o) => !o.disabled)
+      setFocusedIndex(fallback)
+    }
+  }, [open, flatOptions, focusedIndex])
+
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (disabled) return
+    if (event.key === 'Tab') {
+      if (open) closeMenu()
+      return
+    }
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'Enter', ' ', 'Escape'].includes(event.key)) return
     if (event.key === 'Escape') {
       if (open) {
         event.preventDefault()
         event.stopPropagation()
+        event.nativeEvent.stopPropagation()
         closeMenu()
       }
       return
@@ -412,6 +443,10 @@ export const ThemeSelect: React.FC<ThemeSelectProps> = ({
 
   // Detect compact size from className (e.g. pagination-size / pagination-select)
   const isCompact = /\bpagination-(size|select)\b/.test(className)
+  const listboxId = useId()
+  const activeOptionId = open && focusedIndex >= 0 && focusedIndex < flatOptions.length
+    ? `${listboxId}-opt-${focusedIndex}`
+    : undefined
 
   return (
     <div
@@ -423,6 +458,7 @@ export const ThemeSelect: React.FC<ThemeSelectProps> = ({
         ref={triggerRef}
         id={id}
         type="button"
+        role="combobox"
         className="theme-select-trigger"
         disabled={disabled}
         title={title || displayLabel}
@@ -430,6 +466,8 @@ export const ThemeSelect: React.FC<ThemeSelectProps> = ({
         aria-describedby={ariaDescribedBy}
         aria-expanded={open}
         aria-haspopup="listbox"
+        aria-controls={open ? listboxId : undefined}
+        aria-activedescendant={activeOptionId}
         onClick={toggle}
         onKeyDown={handleKeyDown}
       >
@@ -443,14 +481,19 @@ export const ThemeSelect: React.FC<ThemeSelectProps> = ({
         createPortal(
           <ul
             ref={menuRef}
+            id={listboxId}
             className={`theme-select-menu ${menuClosing ? 'leaving' : 'entering'}`}
             role="listbox"
+            aria-label={ariaLabel || title || '选项列表'}
             style={menuStyle}
-            onMouseDown={(e) => e.stopPropagation()}
+            onMouseDown={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+            }}
             onClick={(e) => e.stopPropagation()}
           >
             {entries.length === 0 ? (
-              <li className="theme-select-empty">暂无可选项</li>
+              <li className="theme-select-empty" role="option" aria-disabled="true" aria-selected="false">暂无可选项</li>
             ) : (
               entries.map((entry) => {
                 if (entry.kind === 'group') {
@@ -465,6 +508,7 @@ export const ThemeSelect: React.FC<ThemeSelectProps> = ({
                 return (
                   <li
                     key={entry.key}
+                    id={`${listboxId}-opt-${entry.optionIndex}`}
                     role="option"
                     aria-selected={isSelected}
                     aria-disabled={entry.disabled || undefined}

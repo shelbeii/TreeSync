@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  HelpCircle,
   KeyRound,
   LockOpen,
   Plus,
@@ -12,13 +13,15 @@ import {
   Users,
 } from 'lucide-react'
 import { api, ConsoleUser, UserRole } from '../api/client'
+import { HoverTip } from '../components/HoverTip'
 import { ConfirmDialog, ConfirmOptions, Modal } from '../components/Modal'
 import { LoadingBanner } from '../components/Loading'
 import { ThemeSelect } from '../components/ThemeSelect'
-import { ToastType } from '../utils/labels'
+import { formatIsoTime, ToastType } from '../utils/labels'
 
 interface UsersPageProps {
   currentUser: ConsoleUser | null
+  onCurrentUserUpdated?: (user: ConsoleUser) => void
   notify: (msg: string, type?: ToastType) => void
 }
 
@@ -45,17 +48,47 @@ function roleBadgeClass(role: UserRole): string {
 
 function formatTime(iso?: string): string {
   if (!iso) return '—'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString('zh-CN', { hour12: false })
+  const formatted = formatIsoTime(iso)
+  return formatted === '-' ? '—' : formatted
 }
 
-export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => {
+export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, onCurrentUserUpdated, notify }) => {
   const [users, setUsers] = useState<ConsoleUser[]>([])
+  const [summaryUsers, setSummaryUsers] = useState<ConsoleUser[]>([])
   const [loading, setLoading] = useState(true)
+  const [dataSeq, setDataSeq] = useState(0)
   const [query, setQuery] = useState('')
+  const [debouncedQuery, setDebouncedQuery] = useState('')
   const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all')
-  const [busyId, setBusyId] = useState<string | null>(null)
+  const [busyIds, setBusyIds] = useState<Record<string, boolean>>({})
+  const reqSeqRef = useRef(0)
+
+  useEffect(() => {
+    return () => {
+      reqSeqRef.current += 1
+    }
+  }, [])
+
+  const setRowBusy = (id: string, active: boolean) => {
+    setBusyIds((prev) => {
+      if (active) return { ...prev, [id]: true }
+      if (!prev[id]) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }
+
+  const validateClientPassword = (pwd: string): string | null => {
+    if (Array.from(pwd).length < 8) return '密码长度至少为 8 个字符'
+    if (new TextEncoder().encode(pwd).length > 72) return '密码 UTF-8 字节长度不能超过 72 字节（bcrypt 限制）'
+    return null
+  }
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 260)
+    return () => window.clearTimeout(t)
+  }, [query])
 
   // Modals
   const [createOpen, setCreateOpen] = useState(false)
@@ -85,32 +118,57 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
   const [confirmBusy, setConfirmBusy] = useState(false)
 
   const loadUsers = useCallback(async () => {
+    const seq = ++reqSeqRef.current
     setLoading(true)
     try {
-      const res = await api.listUsers({ q: query, role: roleFilter })
-      setUsers(res.users || [])
+      const res = await api.listUsers()
+      if (seq !== reqSeqRef.current) return
+      const all = res.users || []
+      setSummaryUsers(all)
+      setDataSeq((n) => n + 1)
     } catch (err) {
-      notify(err instanceof Error ? err.message : '加载用户列表失败', 'error')
+      if (seq === reqSeqRef.current) {
+        notify(err instanceof Error ? err.message : '加载用户列表失败', 'error')
+      }
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) {
+        setLoading(false)
+      }
     }
-  }, [query, roleFilter, notify])
+  }, [notify])
 
   useEffect(() => {
     void loadUsers()
   }, [loadUsers])
 
+  const filteredUsers = useMemo(() => {
+    const q = debouncedQuery.toLowerCase()
+    return summaryUsers.filter((u) => {
+      if (roleFilter !== 'all' && u.role !== roleFilter) return false
+      if (!q) return true
+      return (
+        u.username.toLowerCase().includes(q) ||
+        (u.display_name || '').toLowerCase().includes(q) ||
+        u.id.toLowerCase().includes(q)
+      )
+    })
+  }, [summaryUsers, debouncedQuery, roleFilter])
+
+  useEffect(() => {
+    setUsers(filteredUsers)
+  }, [filteredUsers])
+
   const stats = useMemo(() => {
     let enabled = 0
     let admins = 0
     let attention = 0
-    for (const u of users) {
+    for (const u of summaryUsers) {
       if (u.enabled) enabled++
       if (u.role === 'admin' && u.enabled) admins++
       if (u.locked || u.must_change_password) attention++
     }
-    return { total: users.length, enabled, admins, attention }
-  }, [users])
+    return { total: summaryUsers.length, enabled, admins, attention }
+  }, [summaryUsers])
 
   const openCreateModal = () => {
     setCreateForm({ username: '', display_name: '', password: '', role: 'operator' })
@@ -127,8 +185,9 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
       setCreateError('请输入用户名（3~64 位字母、数字或 . _ -）')
       return
     }
-    if (createForm.password.length < 8) {
-      setCreateError('初始密码长度至少为 8 位')
+    const pwdErr = validateClientPassword(createForm.password)
+    if (pwdErr) {
+      setCreateError(pwdErr)
       return
     }
     setCreateBusy(true)
@@ -162,10 +221,13 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
     setEditBusy(true)
     setEditError('')
     try {
-      await api.updateUser(editTarget.id, {
+      const res = await api.updateUser(editTarget.id, {
         display_name: editForm.display_name.trim(),
         role: editForm.role,
       })
+      if (currentUser && res.user && res.user.id === currentUser.id) {
+        onCurrentUserUpdated?.(res.user)
+      }
       notify(`已更新用户「${editTarget.username}」的信息与角色`, 'success')
       setEditTarget(null)
       await loadUsers()
@@ -177,6 +239,10 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
   }
 
   const openResetModal = (u: ConsoleUser) => {
+    if (currentUser && u.id === currentUser.id) {
+      notify('修改当前登录账号密码请点击左侧边栏底部账号栏的「修改个人密码」按钮', 'info')
+      return
+    }
     setResetTarget(u)
     setResetPassword('')
     setResetError('')
@@ -185,8 +251,9 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
   const handleResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!resetTarget || resetBusy) return
-    if (resetPassword.length < 8) {
-      setResetError('新密码长度至少为 8 位')
+    const pwdErr = validateClientPassword(resetPassword)
+    if (pwdErr) {
+      setResetError(pwdErr)
       return
     }
     setResetBusy(true)
@@ -222,7 +289,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
       return
     }
     void (async () => {
-      setBusyId(u.id)
+      setRowBusy(u.id, true)
       try {
         await api.updateUser(u.id, { enabled: true })
         notify(`已启用账号「${u.username}」`, 'success')
@@ -230,13 +297,13 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
       } catch (err) {
         notify(err instanceof Error ? err.message : '启用失败', 'error')
       } finally {
-        setBusyId(null)
+        setRowBusy(u.id, false)
       }
     })()
   }
 
   const handleUnlock = async (u: ConsoleUser) => {
-    setBusyId(u.id)
+    setRowBusy(u.id, true)
     try {
       await api.unlockUser(u.id)
       notify(`已解除账号「${u.username}」的登录锁定`, 'success')
@@ -244,7 +311,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
     } catch (err) {
       notify(err instanceof Error ? err.message : '解锁失败', 'error')
     } finally {
-      setBusyId(null)
+      setRowBusy(u.id, false)
     }
   }
 
@@ -279,12 +346,6 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
 
   return (
     <div>
-      <div className="page-tip">
-        <strong style={{ color: 'var(--text-primary)' }}>边车库统一账号与权限治理：</strong>
-        所有账号与持久化会话均存储在控制面节点边车库的 <code>_sync_users</code> / <code>_sync_sessions</code> 表中，与业务表严格隔离。
-        <strong>仅系统管理员（admin）</strong>有权管理用户；变更角色、禁用或重置密码将立即吊销目标用户的全部活跃会话。
-      </div>
-
       <div className="kpi-grid">
         <div className="kpi-card">
           <div className="kpi-label">
@@ -328,13 +389,34 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
 
       <section className="card">
         <div className="card-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div className="card-title">
+            <Users size={17} color="var(--cyan)" />
+            <span>用户与账号权限清单 ({users.length} 人)</span>
+            <HoverTip
+              preferPlacement="bottom"
+              maxWidth={380}
+              content={
+                <div className="tip-card">
+                  <div className="tip-card-title">边车库统一账号与权限治理</div>
+                  <p className="tip-card-desc">
+                    所有账号与持久化会话均存储在控制面节点边车库的 <code>_sync_users</code> / <code>_sync_sessions</code> 表中，与业务表严格隔离。仅系统管理员（admin）有权管理用户；变更角色、禁用或重置密码将立即吊销目标用户的全部活跃会话。
+                  </p>
+                </div>
+              }
+            >
+              <span className="title-help-btn" aria-label="权限治理说明">
+                <HelpCircle size={12} />
+              </span>
+            </HoverTip>
+          </div>
+
+          <div className="card-toolbar">
             <div className="search-box">
               <Search size={14} />
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="按用户名或显示名搜索…"
+                placeholder="搜索用户名或显示名..."
               />
             </div>
             <div className="segmented" role="tablist" aria-label="按角色筛选">
@@ -349,6 +431,8 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
                 <button
                   key={item.key}
                   type="button"
+                  role="tab"
+                  aria-selected={roleFilter === item.key}
                   className={`segmented-btn ${roleFilter === item.key ? 'active' : ''}`}
                   onClick={() => setRoleFilter(item.key)}
                 >
@@ -356,9 +440,6 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
                 </button>
               ))}
             </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button type="button" className="btn btn-sm" onClick={() => void loadUsers()} disabled={loading}>
               <RefreshCw size={13} className={loading ? 'spin' : ''} /> 刷新
             </button>
@@ -381,20 +462,23 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
                   <th>账号状态</th>
                   <th>最近登录</th>
                   <th>创建时间</th>
-                  <th style={{ textAlign: 'right' }}>操作</th>
+                  <th className="col-actions">操作</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody
+                key={`users-${dataSeq}`}
+                className={loading ? 'data-loading-dim' : 'data-fade-in-flat'}
+              >
                 {users.length === 0 ? (
                   <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--text-muted)' }}>
+                    <td colSpan={7} style={{ textAlign: 'center', padding: 36, color: 'var(--text-muted)' }}>
                       暂无匹配的用户记录
                     </td>
                   </tr>
                 ) : (
                   users.map((u) => {
                     const isSelf = currentUser?.id === u.id
-                    const isBusy = busyId === u.id
+                    const isBusy = Boolean(busyIds[u.id])
                     return (
                       <tr key={u.id}>
                         <td>
@@ -405,10 +489,10 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
                           </div>
                         </td>
                         <td>{u.display_name || <span style={{ color: 'var(--text-muted)' }}>—</span>}</td>
-                        <td>
+                        <td className="cell-nowrap">
                           <span className={`badge ${roleBadgeClass(u.role)}`}>{roleLabel(u.role)}</span>
                         </td>
-                        <td>
+                        <td className="cell-nowrap">
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                             <span className={`badge ${u.enabled ? 'badge-green' : 'badge-slate'}`}>
                               {u.enabled ? '启用' : '已禁用'}
@@ -420,17 +504,17 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
                             )}
                           </div>
                         </td>
-                        <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        <td className="mono cell-nowrap" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                           {formatTime(u.last_login_at)}
                         </td>
-                        <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        <td className="mono cell-nowrap" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                           {formatTime(u.created_at)}
                         </td>
-                        <td style={{ textAlign: 'right' }}>
-                          <div style={{ display: 'inline-flex', justifyContent: 'flex-end', gap: 6, flexWrap: 'wrap' }}>
+                        <td className="col-actions">
+                          <div className="row-actions">
                             <button
                               type="button"
-                              className="link-pill"
+                              className="btn btn-sm"
                               disabled={isBusy}
                               onClick={() => openEditModal(u)}
                             >
@@ -438,7 +522,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
                             </button>
                             <button
                               type="button"
-                              className="link-pill"
+                              className="btn btn-sm"
                               disabled={isBusy}
                               onClick={() => openResetModal(u)}
                             >
@@ -447,7 +531,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
                             {u.locked && (
                               <button
                                 type="button"
-                                className="link-pill"
+                                className="btn btn-sm btn-primary"
                                 disabled={isBusy}
                                 onClick={() => void handleUnlock(u)}
                               >
@@ -456,7 +540,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
                             )}
                             <button
                               type="button"
-                              className="link-pill"
+                              className="btn btn-sm"
                               disabled={isBusy || isSelf}
                               title={isSelf ? '不能禁用当前登录账号自身' : undefined}
                               onClick={() => requestToggleEnabled(u)}
@@ -465,7 +549,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
                             </button>
                             <button
                               type="button"
-                              className="link-pill danger"
+                              className="btn btn-sm btn-danger"
                               disabled={isBusy || isSelf}
                               title={isSelf ? '不能删除当前登录账号自身' : undefined}
                               onClick={() => requestDeleteUser(u)}
@@ -488,6 +572,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
       <Modal
         open={createOpen}
         onClose={createBusy ? () => {} : () => setCreateOpen(false)}
+        closeDisabled={createBusy}
         title="新建控制台用户"
         subtitle="新账号写入边车库 _sync_users，首次登录将强制修改初始密码"
         width={480}
@@ -529,6 +614,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
             <input
               className="input"
               type="password"
+              autoComplete="new-password"
               value={createForm.password}
               onChange={(e) => setCreateForm((f) => ({ ...f, password: e.target.value }))}
               placeholder="设置临时初始密码"
@@ -561,6 +647,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
       <Modal
         open={Boolean(editTarget)}
         onClose={editBusy ? () => {} : () => setEditTarget(null)}
+        closeDisabled={editBusy}
         title={`编辑用户：${editTarget?.username || ''}`}
         subtitle="若变更用户角色，目标账号现有登录会话将立即失效以强制刷新权限"
         width={460}
@@ -614,6 +701,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
       <Modal
         open={Boolean(resetTarget)}
         onClose={resetBusy ? () => {} : () => setResetTarget(null)}
+        closeDisabled={resetBusy}
         title={`重置密码：${resetTarget?.username || ''}`}
         subtitle="重置后立即解除锁定、吊销全部在线会话，并要求用户下次登录时设置新密码"
         width={440}
@@ -634,6 +722,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ currentUser, notify }) => 
             <input
               className="input"
               type="password"
+              autoComplete="new-password"
               value={resetPassword}
               onChange={(e) => setResetPassword(e.target.value)}
               placeholder="输入新密码"

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { Navigate } from '../utils/navigation'
+import { Navigate, NavigationContext } from '../utils/navigation'
 import {
   ArrowRightLeft,
   ChevronDown,
@@ -11,6 +11,7 @@ import {
   Database,
   Edit3,
   GitMerge,
+  HelpCircle,
   LayoutGrid,
   LayoutList,
   Play,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react'
 import { api, SyncRule, TableMeta, TopologyNode, WorkbenchData, WorkbenchQueryOptions } from '../api/client'
 import { CardSkeleton, LoadingBanner, Spinner } from '../components/Loading'
+import { HoverTip } from '../components/HoverTip'
 import { ConfirmDialog, ConfirmOptions, Drawer, JsonViewerModal, Modal } from '../components/Modal'
 import { ThemeSelect } from '../components/ThemeSelect'
 import {
@@ -31,6 +33,8 @@ import {
   displayNodeName,
   filterOpLabel,
   findEffectiveRule,
+  globMatch,
+  GRAPH_NODE_ROLE_LABELS,
   levelBadgeClass,
   levelLabel,
   nodeStatusBadgeClass,
@@ -41,6 +45,10 @@ import {
 } from '../utils/labels'
 
 interface Props {
+  context?: NavigationContext
+  mode?: 'tree' | 'graph'
+  canWrite?: boolean
+  demoEndpoints?: boolean
   onRefresh: () => void
   notify: (msg: string, type?: ToastType) => void
   onNavigate: Navigate
@@ -62,14 +70,20 @@ function readInitialLayoutMode(): LayoutMode {
   return 'single'
 }
 
-export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, onNavigate }) => {
+export const WorkbenchPage: React.FC<Props> = React.memo(({ context, mode, canWrite = true, demoEndpoints, onRefresh, notify, onNavigate }) => {
+  const isGraphMode = mode === 'graph'
   const [tables, setTables] = useState<TableMeta[]>([])
   const [rules, setRules] = useState<SyncRule[]>([])
+  const [graphSyncedPatterns, setGraphSyncedPatterns] = useState<string[]>([])
   const [nodes, setNodes] = useState<TopologyNode[]>([])
-  const [selectedTable, setSelectedTable] = useState('')
-  const tableRef = useRef('')
+  const [selectedTable, setSelectedTable] = useState(context?.table || '')
+  const tableRef = useRef(context?.table || '')
+  const contextNodeAppliedRef = useRef<string | undefined>(undefined)
   const queryGeneration = useRef(0)
   const nodeRequests = useRef(new Map<string, number>())
+  useEffect(() => () => {
+    queryGeneration.current += 1
+  }, [])
   const [nodeData, setNodeData] = useState<Record<string, WorkbenchData>>({})
   const [nodeErrors, setNodeErrors] = useState<Record<string, string>>({})
   const [nodeLoading, setNodeLoading] = useState<Record<string, boolean>>({})
@@ -82,12 +96,18 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     value: '',
   })
   const [selectedNodeIds, setSelectedNodeIds] = useState<string[] | null>(null)
+  const [tableNodeIndex, setTableNodeIndex] = useState<Record<string, string[]>>({})
+  const tableNodeIndexRef = useRef<Record<string, string[]>>({})
+  tableNodeIndexRef.current = tableNodeIndex
+  const [autoScopeNodes, setAutoScopeNodes] = useState(true)
   const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({})
   const [showAllCols, setShowAllCols] = useState(false)
   const [layoutMode, setLayoutMode] = useState<LayoutMode>(readInitialLayoutMode)
   const [loading, setLoading] = useState(true)
+  const [gridSeq, setGridSeq] = useState(0)
+  const [nodeSeqMap, setNodeSeqMap] = useState<Record<string, number>>({})
   const [busy, setBusy] = useState(false)
-  const [rowBusyKey, setRowBusyKey] = useState<string | null>(null)
+  const [busyRowKeys, setBusyRowKeys] = useState<Record<string, boolean>>({})
 
   // Write/Edit Slide-over Drawer state
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -112,10 +132,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     action: () => Promise<void>
   } | null>(null)
 
-  const selectTable = (table: string) => {
+  const selectTable = (table: string, bumpGeneration = true) => {
     if (tableRef.current === table) return
     tableRef.current = table
-    queryGeneration.current++
+    if (bumpGeneration) queryGeneration.current++
     setSelectedTable(table)
     setNodeData({})
     setNodeErrors({})
@@ -128,15 +148,29 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   const nodeNameMap = useMemo(() => buildNodeNameMap(nodes), [nodes])
 
   const isDemoCluster = useMemo(
-    () => nodes.some((n) => n.id === 'station-e1') && tables.some((t) => t.name === 'biz_work_orders'),
-    [nodes, tables],
+    () =>
+      demoEndpoints !== false &&
+      !isGraphMode &&
+      nodes.some((n) => n.id === 'station-e1') &&
+      tables.some((t) => t.name === 'biz_work_orders'),
+    [demoEndpoints, isGraphMode, nodes, tables],
   )
+
+  const isGraphSyncedTable = (tableName: string): boolean => {
+    if (!isGraphMode || !tableName) return false
+    return graphSyncedPatterns.some((pat) => globMatch(pat, tableName))
+  }
 
   const groupedTables = useMemo(() => {
     const enabled: TableMeta[] = []
     const disabled: TableMeta[] = []
     const localOnly: TableMeta[] = []
     for (const t of tables) {
+      if (isGraphMode) {
+        if (graphSyncedPatterns.some((pat) => globMatch(pat, t.name))) enabled.push(t)
+        else localOnly.push(t)
+        continue
+      }
       const eff = findEffectiveRule(rules, t.name)
       const disabledExact = rules.find((r) => !r.enabled && r.table_name === t.name)
       if (eff) enabled.push(t)
@@ -144,7 +178,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       else localOnly.push(t)
     }
     return { enabled, disabled, localOnly }
-  }, [tables, rules])
+  }, [tables, rules, isGraphMode, graphSyncedPatterns])
 
   const buildQueryOpts = (
     afterPK: string,
@@ -167,8 +201,8 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     afterPK: string,
     limit = pageSize,
     filter = appliedSearch,
-  ) => {
-    if (!table || table !== tableRef.current) return
+  ): Promise<boolean> => {
+    if (!table || table !== tableRef.current) return false
     const generation = queryGeneration.current
     const request = (nodeRequests.current.get(nodeId) ?? 0) + 1
     nodeRequests.current.set(nodeId, request)
@@ -176,21 +210,30 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     setNodeLoading((prev) => ({ ...prev, [nodeId]: true }))
     try {
       const d = await api.workbenchQuery(nodeId, table, buildQueryOpts(afterPK, limit, filter))
-      if (!isCurrent()) return
+      if (!isCurrent()) return false
       if (d.table !== table || d.node_id !== nodeId) throw new Error('查询结果与选定的服务器或表不一致')
       setNodeData((prev) => ({ ...prev, [nodeId]: d }))
+      setNodeSeqMap((prev) => ({ ...prev, [nodeId]: (prev[nodeId] ?? 0) + 1 }))
       setNodeErrors((prev) => {
         if (!prev[nodeId]) return prev
         const next = { ...prev }
         delete next[nodeId]
         return next
       })
+      return true
     } catch (err: unknown) {
       if (isCurrent()) setNodeErrors((prev) => ({ ...prev, [nodeId]: (err as Error).message || '查询失败' }))
+      return false
     } finally {
       if (isCurrent()) setNodeLoading((prev) => ({ ...prev, [nodeId]: false }))
     }
   }
+
+  const catalogLoadedRef = useRef(false)
+  const skipNextTableEffectRef = useRef(false)
+  const nodesRef = useRef<TopologyNode[]>([])
+  const tablesRef = useRef<TableMeta[]>([])
+  const rulesRef = useRef<SyncRule[]>([])
 
   const loadAll = async (
     tbl = selectedTable,
@@ -199,6 +242,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       filter?: { mode: SearchMode; value: string }
       resetCursors?: boolean
       targetIds?: string[] | null
+      refreshCatalog?: boolean
     },
   ) => {
     if (tbl !== tableRef.current) return
@@ -207,29 +251,188 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     const effectiveLimit = opts?.limit ?? pageSize
     const effectiveFilter = opts?.filter ?? appliedSearch
     const shouldReset = opts?.resetCursors ?? true
+    const shouldFetchCatalog = opts?.refreshCatalog ?? !catalogLoadedRef.current
 
     setLoading(true)
     setNodeLoading({})
     try {
-      const [tRes, nRes, rRes] = await Promise.all([api.listTables(), api.listNodes(), api.listRules()])
-      if (!isCurrent()) return
-      const ruleList = rRes.rules || []
-      setRules(ruleList)
+      let ruleList = rulesRef.current
+      let nodeList = nodesRef.current
+      let sortedTables = tablesRef.current
+      let graphActive = isGraphMode
+      let syncedPats = graphSyncedPatterns
+      let syncedPatsByNode = new Map<string, Set<string>>()
+      let nextTableNodeIndex = tableNodeIndexRef.current
+      let onlineIds = nodeList.filter((n) => resolveNodeStatus(n) === 'online').map((n) => n.id)
 
-      const sortedTables = [...(tRes.tables || [])].sort((a, b) => {
-        const aScore = findEffectiveRule(ruleList, a.name) ? 0 : 1
-        const bScore = findEffectiveRule(ruleList, b.name) ? 0 : 1
-        if (aScore !== bScore) return aScore - bScore
-        return a.name.localeCompare(b.name)
-      })
-      setTables(sortedTables)
-      const nodeList = nRes.nodes || []
-      setNodes(nodeList)
+      if (shouldFetchCatalog) {
+        const [tRes, nRes, rRes, gOv] = await Promise.all([
+          api.listTables(),
+          api.listNodes(),
+          api.listRules(),
+          api.graphOverview().catch(() => null),
+        ])
+        if (!isCurrent()) return
+        ruleList = rRes.rules || []
+        rulesRef.current = ruleList
+        setRules(ruleList)
+        nodeList = nRes.nodes || []
+        nodesRef.current = nodeList
+        setNodes(nodeList)
 
-      // Default to querying online nodes so opening the workbench does not block on offline/firewalled nodes.
+        graphActive = isGraphMode || gOv?.mode === 'graph'
+        const syncedPatSet = new Set<string>()
+        syncedPatsByNode = new Map<string, Set<string>>()
+        const addNodePat = (nid: string, pat?: string) => {
+          if (!nid || !pat) return
+          let s = syncedPatsByNode.get(nid)
+          if (!s) {
+            s = new Set<string>()
+            syncedPatsByNode.set(nid, s)
+          }
+          s.add(pat)
+        }
+        if (graphActive && gOv?.edges) {
+          for (const ev of gOv.edges) {
+            if (!ev.edge?.enabled) continue
+            for (const er of ev.effective_rules || []) {
+              if (!er.enabled) continue
+              if (er.source_table) {
+                syncedPatSet.add(er.source_table)
+                addNodePat(ev.edge.source_node_id, er.source_table)
+                if (ev.edge.bidirectional) addNodePat(ev.edge.target_node_id, er.source_table)
+              }
+              const tgtTbl = er.target_table || er.source_table
+              if (tgtTbl) {
+                syncedPatSet.add(tgtTbl)
+                addNodePat(ev.edge.target_node_id, tgtTbl)
+                if (ev.edge.bidirectional) addNodePat(ev.edge.source_node_id, tgtTbl)
+              }
+            }
+          }
+        }
+        syncedPats = Array.from(syncedPatSet)
+        setGraphSyncedPatterns(syncedPats)
+
+        // Fetch per-node table catalog for all online nodes in Graph mode so we know
+        // exactly which nodes actually host each table (avoiding bogus 403/502 error cards).
+        onlineIds = nodeList.filter((n) => resolveNodeStatus(n) === 'online').map((n) => n.id)
+        const nodeActualTables = new Map<string, Set<string>>()
+        const mergedTableMap = new Map<string, TableMeta>()
+        for (const t of tRes.tables || []) mergedTableMap.set(t.name, t)
+        if (graphActive && onlineIds.length > 0) {
+          const perNodeTables: { node_id: string; tables: { name: string; columns: string[]; primary_keys?: string[]; has_auto_inc_pk?: boolean }[] }[] = []
+          const batchSize = 8
+          for (let i = 0; i < onlineIds.length; i += batchSize) {
+            const chunk = onlineIds.slice(i, i + batchSize)
+            const chunkRes = await Promise.all(
+              chunk.map((nid) => api.graphNodeTables(nid).catch(() => ({ node_id: nid, tables: [] }))),
+            )
+            if (!isCurrent()) return
+            perNodeTables.push(...chunkRes)
+          }
+          for (const res of perNodeTables) {
+            const set = new Set<string>()
+            for (const gt of res.tables || []) {
+              set.add(gt.name)
+              if (!mergedTableMap.has(gt.name)) {
+                mergedTableMap.set(gt.name, {
+                  name: gt.name,
+                  columns: gt.columns || [],
+                  primary_keys: gt.primary_keys || [],
+                  has_auto_inc_pk: gt.has_auto_inc_pk,
+                })
+              }
+            }
+            nodeActualTables.set(res.node_id, set)
+          }
+        }
+
+        // Build table -> relevant online nodes index for smart Graph-mode node scoping
+        nextTableNodeIndex = {}
+        if (graphActive) {
+          for (const t of mergedTableMap.values()) {
+            const syncedAndPresent = onlineIds.filter((nid) => {
+              const pats = Array.from(syncedPatsByNode.get(nid) || [])
+              const matchesEdge = pats.some((p) => globMatch(p, t.name))
+              const actual = nodeActualTables.get(nid)
+              return matchesEdge && (!actual || actual.size === 0 || actual.has(t.name))
+            })
+            const presentOnly =
+              syncedAndPresent.length > 0
+                ? syncedAndPresent
+                : onlineIds.filter((nid) => nodeActualTables.get(nid)?.has(t.name))
+            nextTableNodeIndex[t.name] = presentOnly.length > 0 ? presentOnly : onlineIds
+          }
+          setTableNodeIndex(nextTableNodeIndex)
+          tableNodeIndexRef.current = nextTableNodeIndex
+        }
+
+        sortedTables = Array.from(mergedTableMap.values()).sort((a, b) => {
+          const aSynced = graphActive ? syncedPats.some((p) => globMatch(p, a.name)) : Boolean(findEffectiveRule(ruleList, a.name))
+          const bSynced = graphActive ? syncedPats.some((p) => globMatch(p, b.name)) : Boolean(findEffectiveRule(ruleList, b.name))
+          const aScore = aSynced ? 0 : 1
+          const bScore = bSynced ? 0 : 1
+          if (aScore !== bScore) return aScore - bScore
+          if (graphActive) {
+            const aCnt = nextTableNodeIndex[a.name]?.length || 0
+            const bCnt = nextTableNodeIndex[b.name]?.length || 0
+            if (aCnt !== bCnt) return bCnt - aCnt
+          }
+          return a.name.localeCompare(b.name)
+        })
+        tablesRef.current = sortedTables
+        setTables(sortedTables)
+        catalogLoadedRef.current = true
+      }
+
+      // Determine active table BEFORE deciding active node IDs so Graph mode auto-scopes cleanly!
+      let activeTable = tbl
+      const ctxNodeMatch =
+        opts?.targetIds === undefined &&
+        context?.nodeId &&
+        contextNodeAppliedRef.current !== context.nodeId &&
+        nodeList.some((n) => n.id === context.nodeId)
+          ? context.nodeId
+          : ''
+
+      if (!activeTable || !sortedTables.some((t) => t.name === activeTable)) {
+        const focusedNodePats =
+          graphActive && ctxNodeMatch ? Array.from(syncedPatsByNode.get(ctxNodeMatch) || []) : []
+        const syncedCandidates = sortedTables.filter((t) =>
+          graphActive ? syncedPats.some((p) => globMatch(p, t.name)) : Boolean(findEffectiveRule(ruleList, t.name)),
+        )
+        // Prefer operational biz_* tables with broad multi-node coverage (e.g. biz_work_orders / biz_orders)
+        const preferredBiz = syncedCandidates.find((t) => /^biz_(orders|work_orders)/i.test(t.name))
+        activeTable =
+          (focusedNodePats.length > 0
+            ? sortedTables.find((t) => focusedNodePats.some((p) => globMatch(p, t.name)))?.name
+            : undefined) ||
+          preferredBiz?.name ||
+          syncedCandidates[0]?.name ||
+          sortedTables[0]?.name ||
+          ''
+        if (activeTable && activeTable !== tbl) {
+          // Select auto-detected table WITHOUT bumping queryGeneration so this in-flight loadAll
+          // remains current and populates node cards cleanly instead of deadlocking in loading state!
+          skipNextTableEffectRef.current = true
+          selectTable(activeTable, false)
+        }
+      }
+
+      // Honor deep-link context.nodeId or smart Graph-mode relevant-node scoping
       let activeIds = opts?.targetIds !== undefined ? opts.targetIds : selectedNodeIds
-      if (activeIds === null) {
-        const onlineIds = nodeList.filter((n) => resolveNodeStatus(n) === 'online').map((n) => n.id)
+      if (ctxNodeMatch) {
+        contextNodeAppliedRef.current = ctxNodeMatch
+        activeIds = [ctxNodeMatch]
+        setAutoScopeNodes(false)
+        setSelectedNodeIds(activeIds)
+        setWriteNodeId(ctxNodeMatch)
+      } else if (opts?.targetIds === undefined && graphActive && autoScopeNodes && activeTable) {
+        const relevant = nextTableNodeIndex[activeTable]
+        activeIds = relevant && relevant.length > 0 ? relevant : onlineIds.length > 0 ? onlineIds : nodeList.map((n) => n.id)
+        setSelectedNodeIds(activeIds)
+      } else if (activeIds === null) {
         activeIds = onlineIds.length > 0 ? onlineIds : nodeList.map((n) => n.id)
         setSelectedNodeIds(activeIds)
       } else {
@@ -237,16 +440,8 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
         activeIds = activeIds.filter((id) => validSet.has(id))
       }
 
-      let activeTable = tbl
-      if (!activeTable || !sortedTables.some((t) => t.name === activeTable)) {
-        activeTable = sortedTables.find((t) => findEffectiveRule(ruleList, t.name))?.name || sortedTables[0]?.name || ''
-        if (activeTable !== tbl) {
-          selectTable(activeTable)
-          return
-        }
-      }
-      if ((!writeNodeId || !nodeList.some((n) => n.id === writeNodeId)) && nodeList.length > 0) {
-        setWriteNodeId(nodeList[nodeList.length - 1].id)
+      if ((!writeNodeId || !nodeList.some((n) => n.id === writeNodeId) || (activeIds.length > 0 && !activeIds.includes(writeNodeId))) && nodeList.length > 0) {
+        setWriteNodeId(activeIds[0] || nodeList[nodeList.length - 1].id)
       }
       if (!activeTable) return
 
@@ -280,32 +475,42 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       }
       setNodeData(dataMap)
       setNodeErrors(errMap)
+      setGridSeq((n) => n + 1)
+    } catch (err: unknown) {
+      if (isCurrent()) {
+        notify(`加载数据台失败：${(err as Error).message}`, 'error')
+      }
     } finally {
       if (isCurrent()) setLoading(false)
     }
   }
 
   useEffect(() => {
-    loadAll(selectedTable, { resetCursors: true }).catch(() => {})
+    if (skipNextTableEffectRef.current) {
+      skipNextTableEffectRef.current = false
+      return
+    }
+    void loadAll(selectedTable, { resetCursors: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTable])
 
   const handleApplySearch = (e?: React.FormEvent) => {
     if (e) e.preventDefault()
     const nextFilter = { mode: searchMode, value: searchInput.trim() }
     setAppliedSearch(nextFilter)
-    loadAll(selectedTable, { filter: nextFilter, resetCursors: true }).catch(() => {})
+    void loadAll(selectedTable, { filter: nextFilter, resetCursors: true, refreshCatalog: false })
   }
 
   const handleClearSearch = () => {
     setSearchInput('')
     const cleared = { mode: searchMode, value: '' }
     setAppliedSearch(cleared)
-    loadAll(selectedTable, { filter: cleared, resetCursors: true }).catch(() => {})
+    void loadAll(selectedTable, { filter: cleared, resetCursors: true, refreshCatalog: false })
   }
 
   const handlePageSizeChange = (nextSize: number) => {
     setPageSize(nextSize)
-    loadAll(selectedTable, { limit: nextSize, resetCursors: true }).catch(() => {})
+    void loadAll(selectedTable, { limit: nextSize, resetCursors: true, refreshCatalog: false })
   }
 
   const handleToggleVisibleNode = (nodeId: string) => {
@@ -315,6 +520,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       notify('至少保留一个显示节点', 'info')
       return
     }
+    setAutoScopeNodes(false)
     const next = exists ? current.filter((id) => id !== nodeId) : [...current, nodeId]
     setSelectedNodeIds(next)
     if (!exists && selectedTable) {
@@ -323,37 +529,52 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     }
   }
 
-  const handleSelectAllNodes = () => {
-    const allIds = nodes.map((n) => n.id)
-    setSelectedNodeIds(allIds)
-    loadAll(selectedTable, { resetCursors: true, targetIds: allIds }).catch(() => {})
+  const handleSelectRelevantNodes = () => {
+    const relevant = tableNodeIndexRef.current[selectedTable]
+    const nextIds = relevant && relevant.length > 0 ? relevant : nodes.map((n) => n.id)
+    setAutoScopeNodes(true)
+    setSelectedNodeIds(nextIds)
+    void loadAll(selectedTable, { resetCursors: true, targetIds: nextIds, refreshCatalog: false })
   }
 
-  const handleNextPage = (nodeId: string) => {
+  const handleSelectAllNodes = () => {
+    const allIds = nodes.map((n) => n.id)
+    setAutoScopeNodes(false)
+    setSelectedNodeIds(allIds)
+    void loadAll(selectedTable, { resetCursors: true, targetIds: allIds, refreshCatalog: false })
+  }
+
+  const handleNextPage = async (nodeId: string) => {
     const data = nodeData[nodeId]
     if (loading || data?.table !== selectedTable || !data.has_more || !data.next_after_pk) return
     const nextCursor = data.next_after_pk
-    setCursorStackByNode((prev) => ({
-      ...prev,
-      [nodeId]: [...(prev[nodeId] || ['']), nextCursor],
-    }))
-    fetchSingleNode(nodeId, selectedTable, nextCursor).catch(() => {})
+    const ok = await fetchSingleNode(nodeId, selectedTable, nextCursor)
+    if (ok) {
+      setCursorStackByNode((prev) => ({
+        ...prev,
+        [nodeId]: [...(prev[nodeId] || ['']), nextCursor],
+      }))
+    }
   }
 
-  const handlePrevPage = (nodeId: string) => {
+  const handlePrevPage = async (nodeId: string) => {
     if (loading) return
     const stack = cursorStackByNode[nodeId] || ['']
     if (stack.length <= 1) return
     const nextStack = stack.slice(0, -1)
     const prevCursor = nextStack[nextStack.length - 1] || ''
-    setCursorStackByNode((prev) => ({ ...prev, [nodeId]: nextStack }))
-    fetchSingleNode(nodeId, selectedTable, prevCursor).catch(() => {})
+    const ok = await fetchSingleNode(nodeId, selectedTable, prevCursor)
+    if (ok) {
+      setCursorStackByNode((prev) => ({ ...prev, [nodeId]: nextStack }))
+    }
   }
 
-  const handleFirstPage = (nodeId: string) => {
+  const handleFirstPage = async (nodeId: string) => {
     if (loading) return
-    setCursorStackByNode((prev) => ({ ...prev, [nodeId]: [''] }))
-    fetchSingleNode(nodeId, selectedTable, '').catch(() => {})
+    const ok = await fetchSingleNode(nodeId, selectedTable, '')
+    if (ok) {
+      setCursorStackByNode((prev) => ({ ...prev, [nodeId]: [''] }))
+    }
   }
 
   const currentTableMeta = tables.find((t) => t.name === selectedTable)
@@ -459,7 +680,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   ): Promise<Record<string, unknown> | null> => {
     if (!truncated) return row
     const key = `${table}:${nodeId}:${pkVal}`
-    setRowBusyKey(key)
+    setBusyRowKeys((prev) => ({ ...prev, [key]: true }))
     try {
       const full = await api.workbenchGetRow(nodeId, table, pkVal)
       if (!full) throw new Error('未取得匹配的完整记录')
@@ -468,7 +689,12 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       notify(`加载完整记录失败：${(err as Error).message}`, 'warning')
       return null
     } finally {
-      setRowBusyKey((current) => current === key ? null : current)
+      setBusyRowKeys((prev) => {
+        if (!prev[key]) return prev
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
     }
   }
 
@@ -479,8 +705,9 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     pkVal: string,
   ) => {
     if (data.table !== tableRef.current) return
+    const generation = queryGeneration.current
     const fullRow = await resolveFullRowIfTruncated(n.id, data.table, row, pkVal, data.truncated_cols)
-    if (!fullRow || data.table !== tableRef.current) return
+    if (!fullRow || generation !== queryGeneration.current || data.table !== tableRef.current) return
     setInspectRow({
       title: `${n.name} · ${data.table}[${pkVal}]`,
       subtitle: `主键列：${data.pk_col}${data.truncated_cols ? ' · 已按主键拉取未截断完整内容' : ''}`,
@@ -508,6 +735,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
         vals[k] = ''
         nulls[k] = true
         types[k] = 'null'
+      } else if (typeof v === 'object') {
+        vals[k] = JSON.stringify(v)
+        nulls[k] = false
+        types[k] = 'object'
       } else {
         vals[k] = String(v)
         nulls[k] = false
@@ -529,19 +760,33 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     setBusy(true)
     try {
       const payload: Record<string, unknown> = {}
+      const isNewInsert = editPKColumns.length === 0
+      const knownPKSet = new Set(currentTableMeta?.primary_keys || [])
       for (const col of writeCols) {
         if (nullCols[col]) {
           payload[col] = null
           continue
         }
         const raw = formValues[col] ?? ''
+        // On brand-new row insert, omit untouched blank non-PK fields so DB DEFAULTs / nullable columns work naturally.
+        if (isNewInsert && raw === '' && !knownPKSet.has(col) && !(col in sourceRowTypes)) {
+          continue
+        }
         const origType = sourceRowTypes[col]
         if (origType === 'number') {
           const digits = raw.match(/\d/g)?.length ?? 0
           const number = Number(raw)
           payload[col] = raw !== '' && Number.isFinite(number) && (Number.isSafeInteger(number) || (!Number.isInteger(number) && digits <= 15)) ? number : raw
         } else if (origType === 'boolean') {
-          payload[col] = raw === 'true' || raw === '1'
+          const norm = raw.trim().toLowerCase()
+          payload[col] = norm === 'true' || norm === '1'
+        } else if (origType === 'object') {
+          try {
+            payload[col] = JSON.parse(raw)
+          } catch {
+            notify(`字段「${col}」的 JSON 格式不合法，请检查后再保存`, 'warning')
+            return
+          }
         } else {
           payload[col] = raw
         }
@@ -600,15 +845,19 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
     try {
       await api.simulateConflict(scenario)
       if (scenario === 'field_merge_order') {
-        selectTable('biz_work_orders')
+        const alreadyOnTable = tableRef.current === 'biz_work_orders'
+        if (!alreadyOnTable) selectTable('biz_work_orders')
         notify('已模拟根节点修改状态 + 下级节点离线修改备注的并发冲突，字段无损合并已自动完成！', 'success')
+        if (alreadyOnTable) {
+          await loadAll('biz_work_orders', { refreshCatalog: false })
+        }
+        onRefresh()
       } else {
         selectTable('biz_finance_audit')
         notify('已模拟根节点与下级节点并发修改金额字段，已进入人工仲裁队列！', 'warning')
+        onRefresh()
         onNavigate('conflicts')
       }
-      await loadAll(scenario === 'field_merge_order' ? 'biz_work_orders' : 'biz_finance_audit')
-      onRefresh()
     } catch (err: unknown) {
       notify(`演练失败：${(err as Error).message}`, 'error')
     } finally {
@@ -633,12 +882,27 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   const excludeColSet = useMemo(() => new Set(currentRule?.exclude_columns || []), [currentRule])
 
   const rowDiffersFromRoot = (nodeId: string, row: Record<string, unknown>, pkVal: string, cols: string[]) => {
-    if (!rootNodeId || nodeId === rootNodeId) return false
+    // Only compare against root when Tree mode is active AND root node is actually loaded/selected on screen!
+    if (isGraphMode || !rootNodeId || nodeId === rootNodeId || rootRowsByPK.size === 0) return false
     const rootRow = rootRowsByPK.get(pkVal)
-    if (!rootRow) return true
+    if (!rootRow) {
+      // Only flag absence from rootRowsByPK as drift when root holds the complete unfiltered result on page 1;
+      // otherwise child page 2+ rows are simply outside root's currently loaded page slice.
+      const rootCompleteOnPage1 = !nodeData[rootNodeId]?.has_more && (cursorStackByNode[rootNodeId]?.length ?? 1) === 1
+      return rootCompleteOnPage1
+    }
     for (const c of cols) {
       if (excludeColSet.has(c)) continue
-      if (String(row[c] ?? '') !== String(rootRow[c] ?? '')) return true
+      const a = row[c]
+      const b = rootRow[c]
+      const aNull = a === null || a === undefined
+      const bNull = b === null || b === undefined
+      if (aNull !== bNull) return true
+      if (!aNull) {
+        const aStr = typeof a === 'object' ? JSON.stringify(a) : String(a)
+        const bStr = typeof b === 'object' ? JSON.stringify(b) : String(b)
+        if (aStr !== bStr) return true
+      }
     }
     return false
   }
@@ -724,7 +988,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
   // Memoize multi-node tables grid so typing in search input or Edit/Write Drawer never re-renders hundreds of table rows!
   const multiNodeGrid = useMemo(
     () => (
-      <div className={effectiveLayoutMode === 'single' ? 'wb-grid-single' : 'grid-2'}>
+      <div className={effectiveLayoutMode === 'single' ? 'wb-grid-single data-stagger-list' : 'grid-2 data-stagger-grid'}>
         {visibleNodeList.map((n) => {
           const data = nodeData[n.id]?.table === selectedTable ? nodeData[n.id] : undefined
           const errMsg = nodeErrors[n.id]
@@ -766,7 +1030,9 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                 <div className="card-title">
                   <Database size={15} color={n.level === 0 ? 'var(--cyan)' : n.level === 1 ? 'var(--primary-bright)' : 'var(--success)'} />
                   <span>{n.name}</span>
-                  <span className={`badge ${levelBadgeClass(n.level)}`}>{levelLabel(n.level)}</span>
+                  <span className={`badge ${isGraphMode ? 'badge-purple' : levelBadgeClass(n.level)}`}>
+                    {isGraphMode ? GRAPH_NODE_ROLE_LABELS[n.role] || n.role || n.id : levelLabel(n.level)}
+                  </span>
                   <span className={`badge ${nodeStatusBadgeClass(resolveNodeStatus(n))}`}>
                     {nodeStatusLabel(resolveNodeStatus(n), true)}
                   </span>
@@ -786,6 +1052,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                     className="btn btn-sm"
                     style={{ padding: '2px 6px' }}
                     title="仅刷新该节点当前页"
+                    aria-label={`刷新 ${n.name} 当前页`}
                     disabled={isCardLoading || loading}
                     onClick={() => wbActionsRef.current.fetchSingleNode(n.id, selectedTable, stack[stack.length - 1] || '')}
                   >
@@ -796,6 +1063,8 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                     className="btn btn-sm"
                     style={{ padding: '2px 6px' }}
                     title={isCollapsed ? '展开数据表' : '折叠数据表'}
+                    aria-label={isCollapsed ? `展开 ${n.name} 数据表` : `折叠 ${n.name} 数据表`}
+                    aria-expanded={!isCollapsed}
                     onClick={() =>
                       wbActionsRef.current.setCollapsedNodes((prev) => ({ ...prev, [n.id]: !prev[n.id] }))
                     }
@@ -824,7 +1093,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                           <th className="wb-col-actions">操作</th>
                         </tr>
                       </thead>
-                      <tbody>
+                      <tbody
+                        key={isCardLoading && rows.length === 0 ? 'loading' : `wb-${n.id}-${nodeSeqMap[n.id] ?? 0}-${gridSeq}`}
+                        className={isCardLoading && rows.length > 0 ? 'data-loading-dim' : isCardLoading ? undefined : 'data-fade-in-flat'}
+                      >
                         {errMsg ? (
                           <tr>
                             <td colSpan={totalColSpan} style={{ textAlign: 'center', color: '#fda4af', padding: 18, fontSize: 12.5, whiteSpace: 'normal' }}>
@@ -850,14 +1122,18 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                           rows.map((row, idx) => {
                             const pkVal = data.row_keys?.[idx] ?? ''
                             const isDiff = pkVal !== '' && wbActionsRef.current.rowDiffersFromRoot(n.id, row, pkVal, cols)
-                            const isRowBusy = rowBusyKey === `${data.table}:${n.id}:${pkVal}`
+                            const isRowBusy = Boolean(busyRowKeys[`${data.table}:${n.id}:${pkVal}`])
                             const rowOwner = data.row_owners?.[pkVal] || ''
                             return (
                               <tr key={pkVal || `preview-${idx}`} className={isDiff ? 'row-diff-highlight' : ''}>
                                 {visibleCols.map((c) => {
                                   const rawVal = row[c]
                                   const isNull = rawVal === null || rawVal === undefined
-                                  const textVal = isNull ? '' : String(rawVal)
+                                  const textVal = isNull
+                                    ? ''
+                                    : typeof rawVal === 'object'
+                                      ? JSON.stringify(rawVal)
+                                      : String(rawVal)
                                   return (
                                     <td key={c} className={pkColSet.has(c) ? 'mono' : ''}>
                                       <div
@@ -888,12 +1164,13 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                                     <button
                                       className="btn btn-sm"
                                       title="查看完整行 JSON"
+                                      aria-label={`查看 ${pkVal || '该行'} 完整 JSON`}
                                       disabled={!pkVal || isRowBusy}
                                       onClick={() => wbActionsRef.current.openInspectRowModal(n, data, row, pkVal)}
                                     >
                                       <Code2 size={11} />
                                     </button>
-                                    {canTransferOwner && (
+                                    {canWrite && canTransferOwner && (
                                       <button
                                         className="btn btn-sm"
                                         title="在 TreeSync 边车内在线调拨该行归属节点（零修改业务表，自动撤回旧分支并同步至新分支）"
@@ -914,24 +1191,29 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                                         <ArrowRightLeft size={11} /> 调拨
                                       </button>
                                     )}
-                                    <button
-                                      className="btn btn-sm"
-                                      title="在侧边抽屉中编辑此行"
-                                      disabled={!pkVal || isRowBusy || loading}
-                                      onClick={() =>
-                                        wbActionsRef.current.openEditRowDrawer(n.id, data, row, pkVal)
-                                      }
-                                    >
-                                      <Edit3 size={11} /> 编辑
-                                    </button>
-                                    <button
-                                      className="btn btn-sm btn-danger"
-                                      title="删除此行并触发同步删除"
-                                      disabled={!pkVal || busy || isRowBusy || loading}
-                                      onClick={() => wbActionsRef.current.requestDelete(n.id, data.table, pkVal)}
-                                    >
-                                      <Trash2 size={11} />
-                                    </button>
+                                    {canWrite && (
+                                      <>
+                                        <button
+                                          className="btn btn-sm"
+                                          title="在侧边抽屉中编辑此行"
+                                          disabled={!pkVal || isRowBusy || loading}
+                                          onClick={() =>
+                                            wbActionsRef.current.openEditRowDrawer(n.id, data, row, pkVal)
+                                          }
+                                        >
+                                          <Edit3 size={11} /> 编辑
+                                        </button>
+                                        <button
+                                          className="btn btn-sm btn-danger"
+                                          title="删除此行并触发同步删除"
+                                          aria-label={`删除 ${n.name} 主键 ${pkVal || '该行'}`}
+                                          disabled={!pkVal || busy || isRowBusy || loading}
+                                          onClick={() => wbActionsRef.current.requestDelete(n.id, data.table, pkVal)}
+                                        >
+                                          <Trash2 size={11} />
+                                        </button>
+                                      </>
+                                    )}
                                   </div>
                                 </td>
                               </tr>
@@ -1019,20 +1301,30 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       pageSize,
       selectedTable,
       loading,
+      gridSeq,
+      nodeSeqMap,
       busy,
-      rowBusyKey,
+      busyRowKeys,
+      canWrite,
+      isGraphMode,
     ],
   )
 
   return (
     <div>
-      {/* Compact Sticky-like Control Bar */}
-      <div className="card" style={{ marginBottom: 16 }}>
+      {/* Compact Focus-First Control Bar */}
+      <div className="card" style={{ marginBottom: 14 }}>
         <div className="card-header">
           <div className="card-title">
             <Zap size={17} color="var(--warning)" />
             <span>多节点实时数据工作台</span>
-            {currentRule ? (
+            {isGraphMode ? (
+              isGraphSyncedTable(selectedTable) ? (
+                <span className="badge badge-green">已由同步边纳管</span>
+              ) : (
+                <span className="badge badge-slate">节点本地表</span>
+              )
+            ) : currentRule ? (
               <span className="badge badge-green">
                 已同步 · {scopeLabel(currentRule.scope_type)}
                 {currentRule.owner_column ? ` (${currentRule.owner_column})` : ''}
@@ -1040,32 +1332,85 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
             ) : (
               <span className="badge badge-slate">仅本地未同步</span>
             )}
+            <HoverTip
+              preferPlacement="bottom"
+              maxWidth={380}
+              content={
+                <div className="tip-card">
+                  <div className="tip-card-title">多节点数据查询与比对说明</div>
+                  <ul className="tip-card-list">
+                    <li>采用主键游标分页，百万级大表建议切换为「按主键精查」直走主键索引</li>
+                    <li>琥珀色高亮行表示该节点当前记录与基准节点主库存在差异</li>
+                    {isGraphMode && <li>自由多子图模式下默认自动筛选拥有当前业务表的关联节点，可随时切回「全部节点」</li>}
+                    {currentRule && (
+                      <li>
+                        当前规则主键：<code>{currentRule.primary_key || currentTableMeta?.primary_keys?.join(',') || '自动'}</code>
+                        {currentRule.exclude_columns?.length ? ` · 排除列：${currentRule.exclude_columns.join('、')}` : ''}
+                        {currentRule.row_filters?.length
+                          ? ` · 行过滤：${currentRule.row_filters.map((f) => `${f.column} ${filterOpLabel(f.op)} ${String(f.value)}`).join(' 且 ')}`
+                          : ''}
+                      </li>
+                    )}
+                  </ul>
+                </div>
+              }
+            >
+              <span className="title-help-btn" aria-label="工作台使用说明">
+                <HelpCircle size={12} />
+              </span>
+            </HoverTip>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {isDemoCluster && (
+          <div className="card-toolbar">
+            {isDemoCluster && canWrite && (
               <>
                 <button className="btn btn-sm btn-success" disabled={busy} onClick={() => handleSimConflict('field_merge_order')}>
-                  <GitMerge size={13} /> 演练字段无损合并
+                  <GitMerge size={13} /> 演练合并
                 </button>
                 <button className="btn btn-sm btn-warning" disabled={busy} onClick={() => handleSimConflict('manual_finance')}>
-                  <ShieldAlert size={13} /> 演练高敏人工仲裁
+                  <ShieldAlert size={13} /> 演练仲裁
                 </button>
                 <button className="btn btn-sm btn-danger" disabled={busy} onClick={handleInjectDrift}>
-                  <Play size={13} /> 注入漂移测试对账
+                  <Play size={13} /> 注入漂移
                 </button>
               </>
             )}
+            <div className="wb-layout-toggle" role="group" aria-label="节点列表排版切换">
+              <button
+                type="button"
+                className={layoutMode === 'single' ? 'active' : ''}
+                onClick={() => handleChangeLayoutMode('single')}
+                title="每行展示 1 个节点全宽数据表"
+              >
+                <LayoutList size={13} /> 单列宽表
+              </button>
+              <button
+                type="button"
+                className={layoutMode === 'double' ? 'active' : ''}
+                onClick={() => handleChangeLayoutMode('double')}
+                title="每行并排对比 2 个节点数据表"
+              >
+                <LayoutGrid size={13} /> 双列对比
+              </button>
+            </div>
+            <button className="btn btn-sm" onClick={() => setShowAllCols((v) => !v)}>
+              <Columns size={13} /> {showAllCols ? '精简列' : `全部列 (${currentCols.length})`}
+            </button>
+            <button className="btn btn-sm" disabled={loading} onClick={() => void loadAll(selectedTable, { resetCursors: false, refreshCatalog: true })}>
+              <RefreshCw size={13} className={loading ? 'spin' : ''} /> {loading ? '查询中...' : '刷新'}
+            </button>
+            {canWrite && (
+              <button className="btn btn-primary btn-sm" onClick={openNewRowDrawer} disabled={!selectedTable}>
+                <Plus size={14} /> 新增记录
+              </button>
+            )}
           </div>
         </div>
-        <div className="card-body" style={{ padding: '14px 18px' }}>
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
-            <form
-              onSubmit={handleApplySearch}
-              style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
-            >
+        <div className="card-body" style={{ padding: '10px 16px' }}>
+          <div className="wb-toolbar-row">
+            <form onSubmit={handleApplySearch} className="wb-query-form">
               <ThemeSelect
                 className="select"
-                style={{ minWidth: 230 }}
+                style={{ width: 230 }}
                 value={selectedTable}
                 onChange={(e) => {
                   setSearchInput('')
@@ -1078,7 +1423,7 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
 
               <ThemeSelect
                 className="select"
-                style={{ width: 158 }}
+                style={{ width: 152 }}
                 value={searchMode}
                 onChange={(e) => setSearchMode(e.target.value as SearchMode)}
                 title="大表推荐使用「按主键精查」直走主键索引；「关键字检索」将在各节点数据库服务端执行筛选"
@@ -1087,14 +1432,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                 <option value="pk">按主键精查 (索引)</option>
               </ThemeSelect>
 
-              <div className="search-box" style={{ minWidth: 230 }}>
+              <div className="search-box" style={{ width: 224 }}>
                 <Search size={14} />
                 <input
-                  placeholder={
-                    searchMode === 'pk'
-                      ? '输入主键值（复合主键用 | 分隔）回车查询...'
-                      : '服务端关键字检索，按回车查询...'
-                  }
+                  placeholder={searchMode === 'pk' ? '输入主键值回车查询...' : '输入关键字回车查询...'}
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
                 />
@@ -1103,12 +1444,15 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                     type="button"
                     onClick={handleClearSearch}
                     title="清空检索条件"
+                    aria-label="清空检索条件"
                     style={{
                       background: 'transparent',
                       border: 'none',
                       cursor: 'pointer',
                       color: 'var(--text-muted)',
                       padding: 0,
+                      position: 'absolute',
+                      right: 8,
                       display: 'inline-flex',
                     }}
                   >
@@ -1135,89 +1479,51 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
                 ))}
               </ThemeSelect>
             </form>
-
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <div className="wb-layout-toggle" role="group" aria-label="节点列表排版切换">
-                <button
-                  type="button"
-                  className={layoutMode === 'single' ? 'active' : ''}
-                  onClick={() => handleChangeLayoutMode('single')}
-                  title="每行展示 1 个节点全宽数据表，适合字段较多的业务表完整浏览"
-                >
-                  <LayoutList size={13} /> 单列宽表
-                </button>
-                <button
-                  type="button"
-                  className={layoutMode === 'double' ? 'active' : ''}
-                  onClick={() => handleChangeLayoutMode('double')}
-                  title="每行并排展示 2 个节点数据表，支持横向滚动与右侧固定操作列"
-                >
-                  <LayoutGrid size={13} /> 双列对比
-                </button>
-              </div>
-              <button className="btn btn-sm" onClick={() => setShowAllCols((v) => !v)}>
-                <Columns size={13} /> {showAllCols ? '精简列 (前 6 列)' : `全部列 (${currentCols.length})`}
-              </button>
-              <button className="btn btn-sm" disabled={loading} onClick={() => loadAll(selectedTable, { resetCursors: false })}>
-                <RefreshCw size={13} className={loading ? 'spin' : ''} /> {loading ? '查询中...' : '刷新已选节点'}
-              </button>
-              <button className="btn btn-primary btn-sm" onClick={openNewRowDrawer} disabled={!selectedTable}>
-                <Plus size={14} /> 新增 / 写入记录
-              </button>
-            </div>
           </div>
 
-          {/* Node selector pills (avoid querying unneeded or offline nodes on large tables) */}
+          {/* Compact single-row scrollable node selector */}
           {nodes.length > 0 && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 10 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>显示节点 ({visibleNodeList.length}/{nodes.length})：</span>
+            <div className="wb-node-strip">
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
+                节点 ({visibleNodeList.length}/{nodes.length})：
+              </span>
+              {isGraphMode && tableNodeIndex[selectedTable] && tableNodeIndex[selectedTable].length < nodes.length && (
+                <button
+                  type="button"
+                  className={`wb-node-pill ${autoScopeNodes ? 'active' : ''}`}
+                  onClick={handleSelectRelevantNodes}
+                  title="仅展示同步或拥有当前业务表的关联节点"
+                >
+                  仅关联 ({tableNodeIndex[selectedTable].length})
+                </button>
+              )}
+              {selectedNodeIds && selectedNodeIds.length < nodes.length && (
+                <button
+                  type="button"
+                  className="wb-node-pill"
+                  onClick={handleSelectAllNodes}
+                >
+                  全部
+                </button>
+              )}
               {nodes.map((n) => {
                 const checked = !selectedNodeIds || selectedNodeIds.includes(n.id)
                 const st = resolveNodeStatus(n)
+                const dotCls = st === 'online' ? '' : st === 'unreachable' ? 'is-err' : 'is-warn'
                 return (
                   <button
                     key={n.id}
                     type="button"
-                    className={`btn btn-sm ${checked ? 'btn-primary' : ''}`}
-                    style={{
-                      padding: '2px 9px',
-                      fontSize: 11.5,
-                      opacity: st === 'online' ? 1 : 0.78,
-                    }}
+                    className={`wb-node-pill ${checked ? 'active' : ''}`}
+                    style={{ opacity: st === 'online' ? 1 : 0.72 }}
                     onClick={() => handleToggleVisibleNode(n.id)}
                     title={`${n.name}（${nodeStatusLabel(st)}）— 点击${checked ? '隐藏并停止查询' : '显示并加载'}`}
                   >
-                    {n.name}
-                    {st !== 'online' ? ` · ${nodeStatusLabel(st, true)}` : ''}
+                    <span className={`wb-node-pill-dot ${dotCls}`} />
+                    <span>{n.name}</span>
                   </button>
                 )
               })}
-              {selectedNodeIds && selectedNodeIds.length < nodes.length && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ padding: '2px 8px', fontSize: 11.5 }}
-                  onClick={handleSelectAllNodes}
-                >
-                  全部显示
-                </button>
-              )}
-            </div>
-          )}
-
-          {currentRule && (
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 8 }}>
-              规则摘要：主键 <code className="mono">{currentRule.primary_key || currentTableMeta?.primary_keys?.join(',') || '自动'}</code>
-              {currentRule.exclude_columns && currentRule.exclude_columns.length > 0
-                ? ` · 排除列：${currentRule.exclude_columns.join('、')}`
-                : ''}
-              {currentRule.row_filters && currentRule.row_filters.length > 0
-                ? ` · 行过滤：${currentRule.row_filters.map((f) => `${f.column} ${filterOpLabel(f.op)} ${String(f.value)}`).join(' 且 ')}`
-                : ''}
-              {' · '}
-              <span>主键游标分页（走主键索引，百万级表建议切换「按主键精查」）</span>
-              {' · '}
-              <span style={{ color: 'var(--warning)' }}>琥珀高亮行表示与根节点主库当前页存在差异</span>
             </div>
           )}
         </div>
@@ -1236,7 +1542,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
       {/* Write / Edit Slide-over Drawer */}
       <Drawer
         open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
+        closeDisabled={busy}
+        onClose={() => {
+          if (!busy) setDrawerOpen(false)
+        }}
         title={drawerTitle}
         subtitle="写入后立即触发本地变更捕获并按同步规则自动收敛至关联上/下级服务器"
         width={600}
@@ -1263,7 +1572,8 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
             >
               {nodes.map((n) => (
                 <option key={n.id} value={n.id}>
-                  {levelLabel(n.level)} · {n.name}（{nodeStatusLabel(resolveNodeStatus(n), true)}）
+                  {isGraphMode ? GRAPH_NODE_ROLE_LABELS[n.role] || n.id : levelLabel(n.level)} · {n.name}（
+                  {nodeStatusLabel(resolveNodeStatus(n), true)}）
                 </option>
               ))}
             </ThemeSelect>
@@ -1331,7 +1641,10 @@ export const WorkbenchPage: React.FC<Props> = React.memo(({ onRefresh, notify, o
 
       <Modal
         open={!!transferTarget}
-        onClose={() => setTransferTarget(null)}
+        closeDisabled={busy}
+        onClose={() => {
+          if (!busy) setTransferTarget(null)
+        }}
         title="在线调拨记录归属节点（零侵入业务表）"
         subtitle={
           transferTarget

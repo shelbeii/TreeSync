@@ -13,6 +13,12 @@ export default defineConfig({
           if (id.includes('node_modules/lucide-react/')) {
             return 'vendor-icons'
           }
+          if (id.includes('node_modules/elkjs/')) {
+            return 'vendor-elk'
+          }
+          if (id.includes('node_modules/@xyflow/')) {
+            return 'vendor-graph'
+          }
         },
       },
     },
@@ -20,9 +26,9 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://127.0.0.1:8080',
-      '/metrics': 'http://127.0.0.1:8080',
-      '/healthz': 'http://127.0.0.1:8080',
+      '/api': process.env.VITE_API_PROXY || 'http://127.0.0.1:8080',
+      '/metrics': process.env.VITE_API_PROXY || 'http://127.0.0.1:8080',
+      '/healthz': process.env.VITE_API_PROXY || 'http://127.0.0.1:8080',
     },
   },
 })

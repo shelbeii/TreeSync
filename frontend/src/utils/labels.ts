@@ -122,11 +122,63 @@ export const SCOPE_LABELS: Record<string, string> = {
 }
 
 export const CONFLICT_STRATEGY_LABELS: Record<string, string> = {
-  HLC_LWW: '最新写入优先',
+  HLC_LWW: '最新写入优先 (HLC)',
+  NODE_PRIORITY_WINS: '节点权重优先',
+  SOURCE_WINS: '源端权威覆盖（仅单向）',
+  TARGET_WINS: '目标端保留（仅单向）',
   HIGHER_LEVEL_WINS: '上级权威优先',
   LOWER_LEVEL_WINS: '下级节点优先',
   FIELD_MERGE: '字段无损合并',
   MANUAL_REVIEW: '人工仲裁队列',
+}
+
+export const DIAL_DIRECTION_LABELS: Record<string, string> = {
+  source_to_target: '源端主动拨号（正向推/拉）',
+  target_to_source: '目标端主动拨号（穿透反向防火墙）',
+  mutual: '双向直连互通',
+}
+
+export const EDGE_SYNC_MODE_LABELS: Record<string, string> = {
+  realtime_ws: '实时隧道 (WS)',
+  interval_poll: '周期轮询',
+  cron_batch: 'Cron 定时批处理',
+  manual_once: '手动触发',
+}
+
+export const RELAY_POLICY_LABELS: Record<string, string> = {
+  relay_all: '多跳级联中继 (Relay All)',
+  local_only: '仅同步本端变更 (Local Only)',
+  relay_from_edges: '仅中继指定入边',
+}
+
+export const TRANSFORM_TYPE_LABELS: Record<string, string> = {
+  MASK_PHONE: '手机号脱敏 (138****5678)',
+  MASK_IDCARD: '证件号脱敏 (保留首6尾4)',
+  MASK_EMAIL: '邮箱脱敏 (ab***@domain)',
+  SHA256: 'SHA-256 不可逆哈希',
+  CONST_VALUE: '固定常量赋值',
+  SOURCE_NODE_TAG: '注入源节点 ID（防汇聚主键冲突）',
+}
+
+export const TOPOLOGY_SHAPE_LABELS: Record<string, string> = {
+  isolated: '独立单节点',
+  tree: '层次树形',
+  dag: '有向汇聚 DAG',
+  bidirectional_pair: '双活对等主主',
+  mesh_cycle: '多跳网状/环形',
+}
+
+export const GRAPH_NODE_ROLE_LABELS: Record<string, string> = {
+  group: '集团总部',
+  branch: '区域分支',
+  station: '边缘站级',
+  primary: '双活主库',
+  replica: '只读副本',
+  source: '业务源库',
+  warehouse: '分析数仓',
+  analytics: '实时分析',
+  archive: '归档冷库',
+  custom: '自定义节点',
 }
 
 export const SCHEMA_POLICY_LABELS: Record<string, string> = {
@@ -144,6 +196,8 @@ export const FILTER_OP_LABELS: Record<string, string> = {
   contains: '包含',
   in: '在列表中',
   not_in: '不在列表中',
+  is_null: '为空 (IS NULL)',
+  is_not_null: '非空 (IS NOT NULL)',
 }
 
 export const EVENT_OP_LABELS: Record<string, string> = {
@@ -329,12 +383,32 @@ export function isWildcardPattern(pattern?: string): boolean {
 /** Lightweight glob matcher matching backend Go path.Match semantics for table names. */
 export function globMatch(pattern: string, text: string): boolean {
   if (pattern === '*') return true
-  const escaped = pattern
-    .replace(/[.+^${}()|\\]/g, '\\$&')
-    .replace(/\*/g, '.*')
-    .replace(/\?/g, '.')
+  let out = '^'
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]
+    if (ch === '*') {
+      out += '.*'
+    } else if (ch === '?') {
+      out += '.'
+    } else if (ch === '[') {
+      const closeIdx = pattern.indexOf(']', i + 1)
+      if (closeIdx > i + 1) {
+        let cls = pattern.slice(i + 1, closeIdx)
+        if (cls.startsWith('!')) cls = '^' + cls.slice(1)
+        out += '[' + cls.replace(/\\/g, '\\\\') + ']'
+        i = closeIdx
+      } else {
+        out += '\\['
+      }
+    } else if (/[.+^${}()|\\[\]]/.test(ch)) {
+      out += '\\' + ch
+    } else {
+      out += ch
+    }
+  }
+  out += '$'
   try {
-    return new RegExp(`^${escaped}$`, 'i').test(text)
+    return new RegExp(out, 'i').test(text)
   } catch {
     return pattern.toLowerCase() === text.toLowerCase()
   }
@@ -375,8 +449,10 @@ export function diffRowObjects(
   return keys.map((column) => {
     const sv = sourceRow?.[column]
     const tv = targetRow?.[column]
-    const sourceVal = sv === undefined || sv === null ? 'NULL' : typeof sv === 'object' ? JSON.stringify(sv) : String(sv)
-    const targetVal = tv === undefined || tv === null ? 'NULL' : typeof tv === 'object' ? JSON.stringify(tv) : String(tv)
-    return { column, sourceVal, targetVal, changed: sourceVal !== targetVal }
+    const aNull = sv === undefined || sv === null
+    const bNull = tv === undefined || tv === null
+    const sourceVal = aNull ? 'NULL' : typeof sv === 'object' ? JSON.stringify(sv) : String(sv)
+    const targetVal = bNull ? 'NULL' : typeof tv === 'object' ? JSON.stringify(tv) : String(tv)
+    return { column, sourceVal, targetVal, changed: aNull !== bNull || (!aNull && sourceVal !== targetVal) }
   })
 }

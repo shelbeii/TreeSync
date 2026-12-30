@@ -42,8 +42,12 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
       setError('请完整填写所有密码项')
       return
     }
-    if (next.length < 8) {
+    if (Array.from(next).length < 8) {
       setError('新密码长度至少为 8 位')
+      return
+    }
+    if (new TextEncoder().encode(next).length > 72) {
+      setError('新密码 UTF-8 编码不能超过 72 字节')
       return
     }
     if (next !== confirmValue) {
@@ -71,6 +75,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
     <Modal
       open={open}
       onClose={busy ? () => {} : onClose}
+      closeDisabled={busy}
       width={460}
       title={
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -91,9 +96,11 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
       }
     >
       <form id="self-change-password-form" onSubmit={handleSubmit} style={{ display: 'grid', gap: 13 }}>
+        <input type="text" name="username" autoComplete="username" value={username} readOnly hidden />
         <div className="field">
-          <label>当前密码</label>
+          <label htmlFor="modal-pwd-current">当前密码</label>
           <input
+            id="modal-pwd-current"
             className="input"
             type={show ? 'text' : 'password'}
             autoComplete="current-password"
@@ -104,8 +111,9 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
           />
         </div>
         <div className="field">
-          <label>新密码（至少 8 位）</label>
+          <label htmlFor="modal-pwd-next">新密码（至少 8 位，不超过 72 字节）</label>
           <input
+            id="modal-pwd-next"
             className="input"
             type={show ? 'text' : 'password'}
             autoComplete="new-password"
@@ -116,8 +124,9 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
           />
         </div>
         <div className="field">
-          <label>确认新密码</label>
+          <label htmlFor="modal-pwd-confirm">确认新密码</label>
           <input
+            id="modal-pwd-confirm"
             className="input"
             type={show ? 'text' : 'password'}
             autoComplete="new-password"

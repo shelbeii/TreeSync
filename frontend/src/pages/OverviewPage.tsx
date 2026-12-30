@@ -1,5 +1,5 @@
 import { Navigate } from '../utils/navigation'
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -25,6 +25,8 @@ import {
   ClusterRuntimeInfo,
   GapRecoveryJob,
   getOnboardingDocsUrl,
+  GraphOverview,
+  GraphStateResponse,
   HistoryGapRecord,
   NetworkCell,
   NodeRuntimeStats,
@@ -34,7 +36,13 @@ import { ConfirmDialog, ConfirmOptions } from '../components/Modal'
 import { HoverTip } from '../components/HoverTip'
 import { LoadingBanner, Spinner } from '../components/Loading'
 import { Pagination } from '../components/Pagination'
-import { TopologyGraph } from '../components/TopologyGraph'
+
+const TopologyGraph = React.lazy(() =>
+  import('../components/TopologyGraph').then((m) => ({ default: m.TopologyGraph })),
+)
+const GraphCanvas = React.lazy(() =>
+  import('../components/graph/GraphCanvas').then((m) => ({ default: m.GraphCanvas })),
+)
 import {
   captureLabel,
   driverLabel,
@@ -54,11 +62,13 @@ import {
 interface Props {
   overview: ClusterOverview | null
   runtime: ClusterRuntimeInfo | null
+  canWrite?: boolean
   autoRefresh: boolean
   apiError: string | null
   lastRefreshedAt?: number
   onToggleAutoRefresh: () => void
   onRefresh: () => Promise<ClusterOverview | null> | void
+  onUnsavedStateChange?: (unsaved: boolean) => void
   notify: (msg: string, type?: ToastType) => void
   onNavigate?: Navigate
 }
@@ -73,7 +83,12 @@ function formatClockHMS(ts?: number): string {
 const GUIDE_STORAGE_KEY = 'treesync_show_quickstart_guide'
 
 export const OverviewPage: React.FC<Props> = React.memo(
-  ({ overview, runtime, autoRefresh, apiError, lastRefreshedAt, onToggleAutoRefresh, onRefresh, notify, onNavigate }) => {
+  ({ overview, runtime, canWrite = true, autoRefresh, apiError, lastRefreshedAt, onToggleAutoRefresh, onRefresh, onUnsavedStateChange, notify, onNavigate }) => {
+  const hadInitialRuntimeRef = useRef(Boolean(runtime))
+  const prevGraphOvJsonRef = useRef('')
+  const prevGraphStateJsonRef = useRef('')
+  const graphStateSeqRef = useRef(0)
+  const graphOvSeqRef = useRef(0)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [matrix, setMatrix] = useState<{ nodes: TopologyNode[]; matrix: NetworkCell[] } | null>(null)
   const [matrixOpen, setMatrixOpen] = useState<boolean | null>(null)
@@ -88,10 +103,121 @@ export const OverviewPage: React.FC<Props> = React.memo(
   const [gapJobs, setGapJobs] = useState<Record<string, GapRecoveryJob>>({})
   const [resolvingGapId, setResolvingGapId] = useState<string | null>(null)
   const [rebuildingGapId, setRebuildingGapId] = useState<string | null>(null)
+  const [graphState, setGraphState] = useState<GraphStateResponse | null>(null)
+  const [graphOverview, setGraphOverview] = useState<GraphOverview | null>(null)
+  const [upgradingToGraph, setUpgradingToGraph] = useState(false)
   const [confirmState, setConfirmState] = useState<{
     options: ConfirmOptions
     action: () => Promise<void>
   } | null>(null)
+
+  const refreshGraphData = useCallback(async () => {
+    const seq = ++graphStateSeqRef.current
+    const ovSeq = ++graphOvSeqRef.current
+    try {
+      const [st, gov] = await Promise.all([
+        api.graphState().catch(() => null),
+        api.graphOverview().catch(() => null),
+      ])
+      if (seq !== graphStateSeqRef.current) return
+      if (st) {
+        const stJson = JSON.stringify(st)
+        if (stJson !== prevGraphStateJsonRef.current) {
+          prevGraphStateJsonRef.current = stJson
+          setGraphState(st)
+        }
+      }
+      if (gov && ovSeq === graphOvSeqRef.current) {
+        const serialized = JSON.stringify(gov)
+        if (serialized !== prevGraphOvJsonRef.current) {
+          prevGraphOvJsonRef.current = serialized
+          setGraphOverview(gov)
+        }
+      }
+    } catch {
+      // ignore fallback errors
+    }
+  }, [])
+
+  const handleGraphStateChange = useCallback<React.Dispatch<React.SetStateAction<GraphStateResponse | null>>>((next) => {
+    setGraphState((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next
+      prevGraphStateJsonRef.current = resolved ? JSON.stringify(resolved) : ''
+      return resolved
+    })
+  }, [])
+
+  const handleRefreshClusterFromGraph = useCallback(() => {
+    void onRefresh()
+  }, [onRefresh])
+
+  useEffect(() => {
+    void refreshGraphData()
+  }, [refreshGraphData, overview?.config_version])
+
+  useEffect(() => {
+    if (!autoRefresh || graphState?.mode !== 'graph') return
+    let active = true
+    const tick = () => {
+      if (!active || (typeof document !== 'undefined' && document.hidden)) return
+      const ovSeq = ++graphOvSeqRef.current
+      api
+        .graphOverview()
+        .then((gov) => {
+          if (!active || ovSeq !== graphOvSeqRef.current) return
+          const serialized = JSON.stringify(gov)
+          if (serialized !== prevGraphOvJsonRef.current) {
+            prevGraphOvJsonRef.current = serialized
+            setGraphOverview(gov)
+          }
+        })
+        .catch(() => {})
+    }
+    const timer = window.setInterval(tick, 3500)
+    const onVis = () => {
+      if (!document.hidden) tick()
+    }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [autoRefresh, graphState?.mode])
+
+  const handleUpgradeToGraph = () => {
+    setConfirmState({
+      options: {
+        title: '无损升级为自由多子图拓扑 (GraphSync)',
+        message: (
+          <>
+            将把当前树形拓扑的所有节点、链路与同步规则<strong>无损自动转换</strong>为多子图自由连线模型，升级后支持：
+            <ul style={{ marginTop: 8, paddingLeft: 18, fontSize: 12.5 }}>
+              <li>自由动态添加独立节点、手动拖拽连线、任意组合单/多子图</li>
+              <li>每条连线独立配置单/双向、反拨穿墙、实时/轮询/Cron、脱敏/表改名</li>
+              <li>Tarjan 环路静态检测 + 草稿差分预览与原子热发布</li>
+            </ul>
+          </>
+        ),
+        confirmText: '确认无损升级',
+        tone: 'primary',
+      },
+      action: async () => {
+        setUpgradingToGraph(true)
+        try {
+          const res = await api.convertTreeToGraph(true)
+          setGraphState(res.state)
+          await refreshGraphData()
+          onRefresh()
+          notify('已无损升级为 GraphSync 自由多子图拓扑模式！', 'success')
+        } catch (e: unknown) {
+          notify(`升级失败：${(e as Error).message}`, 'error')
+        } finally {
+          setUpgradingToGraph(false)
+        }
+      },
+    })
+  }
 
   const [guideOpen, setGuideOpen] = useState(() => {
     try {
@@ -102,7 +228,16 @@ export const OverviewPage: React.FC<Props> = React.memo(
   })
 
   useEffect(() => {
-    api.networkMatrix().then(setMatrix).catch(() => {})
+    let active = true
+    api
+      .networkMatrix()
+      .then((res) => {
+        if (active) setMatrix(res)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
   }, [overview?.config_version])
 
   const openGapCount = overview?.open_history_gaps ?? 0
@@ -112,10 +247,12 @@ export const OverviewPage: React.FC<Props> = React.memo(
       setGapJobs({})
       return
     }
+    let active = true
     Promise.all([
       api.listHistoryGaps().catch(() => ({ gaps: [], open_count: 0 })),
       api.listGapRecoveryJobs().catch(() => ({ jobs: [] })),
     ]).then(([gRes, jRes]) => {
+      if (!active) return
       setHistoryGaps((gRes.gaps || []).filter((g) => g.status === 'OPEN'))
       const jm: Record<string, GapRecoveryJob> = {}
       for (const job of jRes.jobs || []) {
@@ -123,52 +260,93 @@ export const OverviewPage: React.FC<Props> = React.memo(
       }
       setGapJobs(jm)
     })
+    return () => {
+      active = false
+    }
   }, [openGapCount, overview?.config_version])
 
-  const handleRebuildGap = async (g: HistoryGapRecord) => {
-    setRebuildingGapId(g.gap_id)
-    try {
-      const res = await api.rebuildHistoryGap(g.node_id, g.gap_id, {
-        repair_mode: 'MERGE_KEEP_SOURCE',
-      })
-      const job = res.job
-      if (job) {
-        setGapJobs((prev) => ({ ...prev, [`${g.node_id}:${g.gap_id}`]: job }))
-      }
-      if (job?.status === 'VERIFIED') {
-        setHistoryGaps((prev) => prev.filter((item) => item.gap_id !== g.gap_id))
-        notify(
-          `断点重建已完成（应用 ${job.rows_repaired} 行）：当前状态已 100% 核对一致（注：历史事件区间不完整）`,
-          'success',
-        )
-        onRefresh()
-      } else {
-        const done = job?.completed_tables?.length ?? 0
-        const total = job?.tables?.length ?? 0
-        notify(
-          `断点重建已保存进度（已完成 ${done}/${total} 表，可随时续跑）：${res.error || job?.error || '存在待核对项'}`,
-          'warning',
-        )
-      }
-    } catch (e: unknown) {
-      notify(`断点重建失败：${(e as Error).message}`, 'error')
-    } finally {
-      setRebuildingGapId(null)
-    }
+  const requestRebuildGap = (g: HistoryGapRecord) => {
+    setConfirmState({
+      options: {
+        title: `确认执行断点重建：${g.node_id}`,
+        message: (
+          <div style={{ display: 'grid', gap: 6 }}>
+            <div>
+              将对节点 <strong>{g.node_id}</strong> 的历史缺口（<code>{g.expected_pos} → {g.actual_pos}</code>）按外键顺序逐表执行 Merkle v2 安全双向重建（<code>MERGE_KEEP_SOURCE</code>）。
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+              每完成一张表都会持久化进度，中断后可随时断点续跑；全部核对一致后自动核销缺口。
+            </div>
+          </div>
+        ),
+        confirmText: '确认开始断点重建',
+        tone: 'primary',
+      },
+      action: async () => {
+        setRebuildingGapId(g.gap_id)
+        try {
+          const res = await api.rebuildHistoryGap(g.node_id, g.gap_id, {
+            repair_mode: 'MERGE_KEEP_SOURCE',
+          })
+          const job = res.job
+          if (job) {
+            setGapJobs((prev) => ({ ...prev, [`${g.node_id}:${g.gap_id}`]: job }))
+          }
+          if (job?.status === 'VERIFIED') {
+            setHistoryGaps((prev) => prev.filter((item) => item.gap_id !== g.gap_id))
+            notify(
+              `断点重建已完成（应用 ${job.rows_repaired} 行）：当前状态已 100% 核对一致（注：历史事件区间不完整）`,
+              'success',
+            )
+            onRefresh()
+          } else {
+            const done = job?.completed_tables?.length ?? 0
+            const total = job?.tables?.length ?? 0
+            notify(
+              `断点重建已保存进度（已完成 ${done}/${total} 表，可随时续跑）：${res.error || job?.error || '存在待核对项'}`,
+              'warning',
+            )
+          }
+        } catch (e: unknown) {
+          notify(`断点重建失败：${(e as Error).message}`, 'error')
+        } finally {
+          setRebuildingGapId(null)
+        }
+      },
+    })
   }
 
-  const handleResolveGap = async (g: HistoryGapRecord) => {
-    setResolvingGapId(g.gap_id)
-    try {
-      await api.resolveHistoryGap(g.node_id, g.gap_id)
-      setHistoryGaps((prev) => prev.filter((item) => item.gap_id !== g.gap_id))
-      notify(`已将节点「${g.node_id}」的历史缺口标记为已核对解决`, 'success')
-      onRefresh()
-    } catch (e: unknown) {
-      notify(`标记历史缺口失败：${(e as Error).message}`, 'error')
-    } finally {
-      setResolvingGapId(null)
-    }
+  const requestResolveGap = (g: HistoryGapRecord) => {
+    setConfirmState({
+      options: {
+        title: `确认标记历史缺口为已解决？`,
+        message: (
+          <div style={{ display: 'grid', gap: 6 }}>
+            <div>
+              节点 <strong>{g.node_id}</strong> 的缺口（<code>{g.expected_pos} → {g.actual_pos}</code>）将被人工核销为 <strong>RESOLVED</strong>。
+            </div>
+            <div style={{ fontSize: 12.5, color: '#fda4af' }}>
+              请确认您已完成全量快照或 Merkle 对账核验，直接标记不会自动修复缺失的数据。
+            </div>
+          </div>
+        ),
+        confirmText: '确认标记已解决',
+        tone: 'warning',
+      },
+      action: async () => {
+        setResolvingGapId(g.gap_id)
+        try {
+          await api.resolveHistoryGap(g.node_id, g.gap_id)
+          setHistoryGaps((prev) => prev.filter((item) => item.gap_id !== g.gap_id))
+          notify(`已将节点「${g.node_id}」的历史缺口标记为已核对解决`, 'success')
+          onRefresh()
+        } catch (e: unknown) {
+          notify(`标记历史缺口失败：${(e as Error).message}`, 'error')
+        } finally {
+          setResolvingGapId(null)
+        }
+      },
+    })
   }
 
   const toggleGuide = () => {
@@ -313,7 +491,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
 
   const cellMap = useMemo(() => {
     const m = new Map<string, NetworkCell>()
-    matrix?.matrix.forEach((c) => m.set(`${c.from_id}|${c.to_id}`, c))
+    ;(matrix?.matrix || []).forEach((c) => m.set(`${c.from_id}|${c.to_id}`, c))
     return m
   }, [matrix])
 
@@ -325,12 +503,13 @@ export const OverviewPage: React.FC<Props> = React.memo(
   const bypassRoutes = useMemo(() => {
     if (!overview?.failover_active) return []
 
-    const nodesById = new Map(overview.nodes.map((node) => [node.node_id, node]))
+    const links = overview.links || []
+    const nodesById = new Map((overview.nodes || []).map((node) => [node.node_id, node]))
     const interruptedTargets = new Set(
-      overview.links.filter((link) => !link.is_failover && !link.active).map((link) => link.to_id),
+      links.filter((link) => !link.is_failover && !link.active).map((link) => link.to_id),
     )
 
-    return overview.links.filter((link) => link.is_failover && link.active).map((link) => {
+    return links.filter((link) => link.is_failover && link.active).map((link) => {
       const target = nodesById.get(link.to_id)
       const sourceName = nodesById.get(link.from_id)?.name || link.from_id
       const targetName = target?.name || link.to_id
@@ -358,6 +537,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
       const [ov, nextMatrix] = await Promise.all([
         Promise.resolve(onRefresh()),
         api.networkMatrix().catch(() => null),
+        refreshGraphData(),
         minSpin,
       ])
       if (nextMatrix) setMatrix(nextMatrix)
@@ -384,19 +564,46 @@ export const OverviewPage: React.FC<Props> = React.memo(
     }
   }
 
+  const maxTreeLevel = useMemo(
+    () => (overview?.nodes || []).reduce((m, n) => Math.max(m, n.level), 0),
+    [overview?.nodes],
+  )
+  const topoTailDelayMs = 360 + Math.min(maxTreeLevel, 4) * 340
+
+  const isGraphMode =
+    overview?.mode === 'graph' ||
+    graphState?.mode === 'graph' ||
+    graphOverview?.mode === 'graph'
+
   return (
     <div>
       {/* Topology Canvas & Inspector */}
-      <div className={`card topo-card ${refreshing ? 'is-refreshing' : ''}`.trim()}>
+      <div className={`card topo-card ${isGraphMode ? 'is-graph-mode' : ''} ${refreshing ? 'is-refreshing' : ''}`.trim()}>
         <div className="card-header">
           <div className="card-title">
             <Network size={17} color="var(--cyan)" />
-            <span>多级树形实时同步拓扑图</span>
-            <span className="badge badge-slate" style={{ fontWeight: 500 }}>
-              点击节点查详情 · 悬停链路查策略
-            </span>
+            <span>{isGraphMode ? '自由多子图同步拓扑画布（GraphSync Studio）' : '多级树形实时同步拓扑图'}</span>
+            {isGraphMode ? (
+              <span className="badge badge-blue" style={{ fontWeight: 500 }}>
+                {graphOverview?.total_subgraphs ?? 0} 个子图 · {graphOverview?.total_nodes ?? 0} 节点 · {graphOverview?.total_edges ?? 0} 条连线
+              </span>
+            ) : (
+              <span className="badge badge-slate" style={{ fontWeight: 500 }}>
+                点击节点查详情 · 悬停链路查策略
+              </span>
+            )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {!isGraphMode && canWrite && graphState?.can_convert_from_tree && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={upgradingToGraph}
+                onClick={handleUpgradeToGraph}
+              >
+                <Sparkles size={13} /> {upgradingToGraph ? '升级中...' : '升级为自由多子图拓扑'}
+              </button>
+            )}
             {lastRefreshedAt ? (
               <span className="topo-updated-at" title="最近一次拉取拓扑与运行态的时间">
                 已更新 {formatClockHMS(lastRefreshedAt)}
@@ -459,7 +666,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
             </button>
           </div>
         </div>
-        <div className="card-body" style={{ position: 'relative' }}>
+        <div className={`card-body ${isGraphMode ? 'gs-card-body-flush' : ''}`.trim()} style={{ position: 'relative' }}>
           {refreshing && (
             <div className="topo-refresh-progress" aria-hidden="true">
               <span />
@@ -487,20 +694,37 @@ export const OverviewPage: React.FC<Props> = React.memo(
               </span>
             </div>
           )}
-          {!overview ? (
+          {isGraphMode ? (
+            <Suspense fallback={<LoadingBanner text="正在加载自由多子图编排画布 (GraphSync Studio)..." />}>
+              <GraphCanvas
+                graphOverview={graphOverview}
+                graphState={graphState}
+                canWrite={canWrite}
+                refreshing={refreshing}
+                onRefreshGraph={refreshGraphData}
+                onGraphStateChange={handleGraphStateChange}
+                onRefreshCluster={handleRefreshClusterFromGraph}
+                onUnsavedStateChange={onUnsavedStateChange}
+                onNavigate={onNavigate}
+                notify={notify}
+              />
+            </Suspense>
+          ) : !overview ? (
             <LoadingBanner text="正在加载多级树形拓扑与各节点运行指标..." />
           ) : (
-            <TopologyGraph
-              nodes={overview.nodes}
-              links={overview.links}
-              selectedId={selectedNode?.node_id ?? null}
-              onSelect={handleSelectTopologyNode}
-              clusterConfigVersion={overview.config_version}
-              failoverActive={overview.failover_active}
-            />
+            <Suspense fallback={<LoadingBanner text="正在加载多级树形拓扑画布..." />}>
+              <TopologyGraph
+                nodes={overview.nodes}
+                links={overview.links}
+                selectedId={selectedNode?.node_id ?? null}
+                onSelect={handleSelectTopologyNode}
+                clusterConfigVersion={overview.config_version}
+                failoverActive={overview.failover_active}
+              />
+            </Suspense>
           )}
 
-          {selectedNode && (() => {
+          {!isGraphMode && selectedNode && (() => {
             const selectedStatus = resolveNodeStatus(selectedNode)
             const selectedConfiguredOnline = isNodeConfiguredOnline(selectedNode)
             const isProbing = probingId === selectedNode.node_id
@@ -510,7 +734,10 @@ export const OverviewPage: React.FC<Props> = React.memo(
               selectedNode.config_version > 0 &&
               selectedNode.config_version !== overview.config_version
             return (
-              <div className="topo-inspector">
+              <div
+                className="topo-inspector overview-enter-inspector"
+                style={{ '--topo-tail-delay': `${topoTailDelayMs}ms` } as React.CSSProperties}
+              >
                 <div style={{ flex: 1, minWidth: 280 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: 14 }}>{selectedNode.name}</strong>
@@ -523,7 +750,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
                     )}
                     {selectedNode.failover_active &&
                       (overview?.failover_active ||
-                        overview?.links.some(
+                        (overview?.links || []).some(
                           (lk) =>
                             lk.is_failover &&
                             lk.active &&
@@ -640,7 +867,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
                     </div>
                   )}
                 </div>
-                {selectedNode.level > 0 && (
+                {selectedNode.level > 0 && canWrite && (
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     {selectedStatus === 'unreachable' && (
                       <button
@@ -685,7 +912,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
       )}
 
       {openGapCount > 0 && (
-        <div className="banner banner-danger" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div className="banner banner-danger data-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <AlertTriangle size={18} />
@@ -714,10 +941,10 @@ export const OverviewPage: React.FC<Props> = React.memo(
                       justifyContent: 'space-between',
                       gap: 10,
                       flexWrap: 'wrap',
-                      padding: '8px 10px',
-                      borderRadius: 6,
-                      background: 'rgba(255, 255, 255, 0.72)',
-                      border: '1px solid rgba(220, 38, 38, 0.25)',
+                      padding: '8px 12px',
+                      borderRadius: 10,
+                      background: 'rgba(127, 29, 29, 0.24)',
+                      border: '1px solid rgba(251, 113, 133, 0.34)',
                       fontSize: 12.2,
                     }}
                   >
@@ -746,12 +973,13 @@ export const OverviewPage: React.FC<Props> = React.memo(
                         <div style={{ color: '#fde68a', fontSize: 11.5 }}>最近重建提示：{job.error}</div>
                       )}
                     </div>
+                    {canWrite && (
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                       <button
                         className="btn btn-sm btn-primary"
                         type="button"
                         disabled={isRebuilding || resolvingGapId === g.gap_id}
-                        onClick={() => handleRebuildGap(g)}
+                        onClick={() => requestRebuildGap(g)}
                         title="按外键顺序逐表断点对账重建（安全双向模式 + 删除墓碑防复活），全部核对一致后自动核销"
                       >
                         {isRebuilding ? <Spinner size={12} color="#fff" /> : <RefreshCw size={12} />}{' '}
@@ -761,13 +989,14 @@ export const OverviewPage: React.FC<Props> = React.memo(
                         className="btn btn-sm"
                         type="button"
                         disabled={isRebuilding || resolvingGapId === g.gap_id}
-                        onClick={() => handleResolveGap(g)}
+                        onClick={() => requestResolveGap(g)}
                         title="完成人工核对或快照重建后点击标记为已解决"
                       >
                         {resolvingGapId === g.gap_id ? <Spinner size={12} /> : <CheckCircle2 size={12} />}{' '}
                         标记已解决
                       </button>}
                     </div>
+                    )}
                   </div>
                 )
               })}
@@ -781,7 +1010,11 @@ export const OverviewPage: React.FC<Props> = React.memo(
         <div className="card-header" style={{ cursor: 'pointer' }} onClick={toggleGuide}>
           <div className="card-title">
             <Compass size={17} color="var(--cyan)" />
-            <span>快速上手：4 步接入新服务器与配置单表 / 整库同步</span>
+            <span>
+              {overview?.mode === 'graph' || graphState?.mode === 'graph'
+                ? '快速上手：4 步编排多子图拓扑与边级同步'
+                : '快速上手：4 步接入新服务器与配置单表 / 整库同步'}
+            </span>
             <span className="badge badge-blue">操作指南</span>
           </div>
           <button
@@ -805,6 +1038,72 @@ export const OverviewPage: React.FC<Props> = React.memo(
         </div>
         {guideOpen && (
           <div className="card-body">
+            {overview?.mode === 'graph' || graphState?.mode === 'graph' ? (
+            <div className="guide-grid">
+              <div className="guide-step">
+                <div>
+                  <div className="guide-step-title">
+                    <span className="guide-step-num">1</span>
+                    <span>部署同步节点服务</span>
+                  </div>
+                  <div className="guide-step-desc" style={{ marginTop: 6 }}>
+                    在目标服务器上启动 <code>treesync serve</code>，配置本机 MySQL / PostgreSQL / MariaDB / SQLite 连接与相同集群密钥。
+                  </div>
+                </div>
+                <a className="btn btn-sm" href={getOnboardingDocsUrl()} target="_blank" rel="noreferrer">
+                  上线步骤与建库 SQL <ArrowRight size={12} />
+                </a>
+              </div>
+              <div className="guide-step">
+                <div>
+                  <div className="guide-step-title">
+                    <span className="guide-step-num">2</span>
+                    <span>画布编排节点与同步边</span>
+                  </div>
+                  <div className="guide-step-desc" style={{ marginTop: 6 }}>
+                    在上方 GraphSync 画布切换「编排模式」，新增节点、四侧拖拽建边并配置反拨穿墙、SSH 跳板机、实时/Cron 调度与脱敏规则。
+                  </div>
+                </div>
+              </div>
+              <div className="guide-step">
+                <div>
+                  <div className="guide-step-title">
+                    <span className="guide-step-num">3</span>
+                    <span>静态校验与原子热发布</span>
+                  </div>
+                  <div className="guide-step-desc" style={{ marginTop: 6 }}>
+                    点击「发布变更」执行 Tarjan 环路与投影校验，原子热发布至全图节点，并可按需对新增边执行存量 Bootstrap。
+                  </div>
+                </div>
+                {onNavigate && (
+                  <button className="btn btn-sm" type="button" onClick={() => onNavigate('rules')}>
+                    查看边规则 <ArrowRight size={12} />
+                  </button>
+                )}
+              </div>
+              <div className="guide-step">
+                <div>
+                  <div className="guide-step-title">
+                    <span className="guide-step-num">4</span>
+                    <span>实时验证与按边对账修复</span>
+                  </div>
+                  <div className="guide-step-desc" style={{ marginTop: 6 }}>
+                    在多节点数据台比对异构库实时数据，或在一致性对账页按同步边执行 16 分桶 Merkle v2 投影对账与修复。
+                  </div>
+                </div>
+                {onNavigate && (
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button className="btn btn-sm" type="button" onClick={() => onNavigate('workbench')}>
+                      数据台 <ArrowRight size={12} />
+                    </button>
+                    <button className="btn btn-sm" type="button" onClick={() => onNavigate('reconcile')}>
+                      边对账 <ArrowRight size={12} />
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+            ) : (
             <div className="guide-grid">
               <div className="guide-step">
                 <div>
@@ -813,7 +1112,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
                     <span>部署下级同步服务</span>
                   </div>
                   <div className="guide-step-desc" style={{ marginTop: 6 }}>
-                    在目标下级服务器上启动 <code>treesync-node</code>，配置本机 MySQL / PostgreSQL / SQLite 连接与相同集群密钥。
+                    在目标下级服务器上启动 <code>treesync serve</code>（systemd 服务名 <code>treesync-node</code>），配置本机 MySQL / PostgreSQL / SQLite 连接与相同集群密钥。
                   </div>
                 </div>
                 <a className="btn btn-sm" href={getOnboardingDocsUrl()} target="_blank" rel="noreferrer">
@@ -877,15 +1176,27 @@ export const OverviewPage: React.FC<Props> = React.memo(
                 )}
               </div>
             </div>
+            )}
           </div>
         )}
       </div>
 
       {/* Clickable KPI Cards */}
-      <div className="kpi-grid">
+      <div
+        className="kpi-grid data-stagger-grid overview-kpi-cascade"
+        style={{ '--topo-tail-delay': `${topoTailDelayMs}ms` } as React.CSSProperties}
+      >
         <div
           className="kpi-card kpi-card-clickable"
+          role="button"
+          tabIndex={0}
           onClick={() => onNavigate?.('nodes')}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              onNavigate?.('nodes')
+            }
+          }}
           title="点击前往节点与网络配置"
         >
           <div className="kpi-label">
@@ -900,14 +1211,24 @@ export const OverviewPage: React.FC<Props> = React.memo(
           </div>
           <div className="kpi-sub">
             {(overview?.policy_restricted_nodes ?? 0) > 0
-              ? `全树共 ${overview?.total_nodes ?? 0} 台 · ${overview?.policy_restricted_nodes} 台策略受限 →`
-              : '支持无限多级树形动态扩展 →'}
+              ? `共 ${overview?.total_nodes ?? 0} 台 · ${overview?.policy_restricted_nodes} 台策略受限 →`
+              : overview?.mode === 'graph' || graphState?.mode === 'graph'
+                ? '支持自由多子图节点与连线扩展 →'
+                : '支持无限多级树形动态扩展 →'}
           </div>
         </div>
 
         <div
           className="kpi-card kpi-card-clickable"
+          role="button"
+          tabIndex={0}
           onClick={() => onNavigate?.('events')}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              onNavigate?.('events')
+            }
+          }}
           title="点击查看实时同步流水"
         >
           <div className="kpi-label">
@@ -920,7 +1241,15 @@ export const OverviewPage: React.FC<Props> = React.memo(
 
         <div
           className="kpi-card kpi-card-clickable"
+          role="button"
+          tabIndex={0}
           onClick={() => onNavigate?.('rules')}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              onNavigate?.('rules')
+            }
+          }}
           title="点击前往同步规则与整库管理"
         >
           <div className="kpi-label">
@@ -935,7 +1264,15 @@ export const OverviewPage: React.FC<Props> = React.memo(
 
         <div
           className="kpi-card kpi-card-clickable"
+          role="button"
+          tabIndex={0}
           onClick={() => onNavigate?.('conflicts')}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              onNavigate?.('conflicts')
+            }
+          }}
           title="点击前往冲突仲裁中心"
         >
           <div className="kpi-label">
@@ -950,7 +1287,15 @@ export const OverviewPage: React.FC<Props> = React.memo(
 
         <div
           className="kpi-card kpi-card-clickable"
+          role="button"
+          tabIndex={0}
           onClick={() => onNavigate?.('events')}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              onNavigate?.('events')
+            }
+          }}
           title="点击前往异常重试队列"
         >
           <div className="kpi-label">
@@ -966,7 +1311,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
 
       {/* Runtime Health, Active-Standby HA & Bounded 9-Table Sidecar GC Panel */}
       {runtime && (
-        <div className="card">
+        <div className={hadInitialRuntimeRef.current ? 'card' : 'card data-fade-in'}>
           <div className="card-header">
             <div className="card-title">
               <HardDrive size={17} color="var(--success)" />
@@ -978,6 +1323,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
                 <span className="badge badge-red">熔断节点：{runtime.open_peers.join(', ')}</span>
               )}
             </div>
+            {canWrite && (
             <HoverTip
               preferPlacement="top"
               maxWidth={420}
@@ -1013,6 +1359,7 @@ export const OverviewPage: React.FC<Props> = React.memo(
                 {gcBusy ? '正在清理边车...' : '立即执行有界 GC'}
               </button>
             </HoverTip>
+            )}
           </div>
           <div className="card-body">
             <div className="runtime-strip">
@@ -1079,15 +1426,16 @@ export const OverviewPage: React.FC<Props> = React.memo(
 
       {/* Asymmetric Network Reachability Matrix */}
       {matrix && (() => {
-        const nodeCount = matrix.nodes.length
-        const isLargeMatrix = nodeCount > 12
+        const matrixNodes = matrix.nodes || []
+        const nodeCount = matrixNodes.length
+        const isLargeMatrix = nodeCount > 6
         const expanded = matrixOpen !== null ? matrixOpen : !isLargeMatrix
         const q = matrixSearch.trim().toLowerCase()
         const filteredRows = q
-          ? matrix.nodes.filter(
+          ? matrixNodes.filter(
               (n) => n.name.toLowerCase().includes(q) || n.id.toLowerCase().includes(q),
             )
-          : matrix.nodes
+          : matrixNodes
         const safeMatrixPage = Math.min(
           matrixPage,
           Math.max(1, Math.ceil(filteredRows.length / matrixPageSize)),
@@ -1105,9 +1453,9 @@ export const OverviewPage: React.FC<Props> = React.memo(
                   跨级网络连通性策略矩阵（{nodeCount} × {nodeCount}，传输层自动适配）
                 </span>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div className="card-toolbar">
                 {expanded && isLargeMatrix && (
-                  <div className="search-box" style={{ minWidth: 190 }}>
+                  <div className="search-box" style={{ width: 196 }}>
                     <Search size={13} />
                     <input
                       placeholder="筛选发起节点..."
@@ -1138,22 +1486,24 @@ export const OverviewPage: React.FC<Props> = React.memo(
             </div>
             {expanded ? (
               <>
-                <div style={{ padding: '8px 16px', fontSize: 12, color: 'var(--text-muted)', borderBottom: '1px solid var(--border)' }}>
-                  行 = 发起连接方，列 = 被连接目标方 — 通过“上级反拨隧道 / 上级定时拉推”自动绕开下级无法直连上级的网络限制
+                <div style={{ padding: '7px 16px', fontSize: 12, color: 'var(--text-muted)', borderBottom: '1px solid var(--border)' }}>
+                  {overview?.mode === 'graph' || graphState?.mode === 'graph'
+                    ? '行 = 发起连接方，列 = 被连接目标方 — 基于图拓扑网络区域策略（ZonePolicy）与边级建连方向 / SSH 跳板机自动适配'
+                    : '行 = 发起连接方，列 = 被连接目标方 — 通过“上级反拨隧道 / 上级定时拉推”自动绕开下级无法直连上级的网络限制'}
                 </div>
-                <div className="table-wrap">
+                <div className="table-wrap matrix-table">
                   <table>
                     <thead>
                       <tr>
                         <th>发起方 \ 目标方</th>
-                        {matrix.nodes.map((n) => (
-                          <th key={n.id} title={n.id}>
+                        {matrixNodes.map((n) => (
+                          <th key={n.id} title={`${n.name} (${n.id})`}>
                             {n.name}
                           </th>
                         ))}
                       </tr>
                     </thead>
-                    <tbody>
+                    <tbody key={`matrix-p${safeMatrixPage}`} className="data-fade-in-flat">
                       {visibleRows.length === 0 ? (
                         <tr>
                           <td colSpan={nodeCount + 1} style={{ textAlign: 'center', color: 'var(--text-muted)', padding: 18 }}>
@@ -1163,10 +1513,10 @@ export const OverviewPage: React.FC<Props> = React.memo(
                       ) : (
                         visibleRows.map((from) => (
                           <tr key={from.id}>
-                            <td>
-                              <strong title={from.id}>{from.name}</strong>
+                            <td title={`${from.name} (${from.id})`}>
+                              <strong>{from.name}</strong>
                             </td>
-                            {matrix.nodes.map((to) => {
+                            {matrixNodes.map((to) => {
                               const c = cellMap.get(`${from.id}|${to.id}`)
                               if (!c) return <td key={to.id}>-</td>
                               if (from.id === to.id) {
@@ -1180,12 +1530,12 @@ export const OverviewPage: React.FC<Props> = React.memo(
                                 <td key={to.id} title={c.reason}>
                                   {c.allowed ? (
                                     c.require_bastion ? (
-                                      <span className="badge badge-cyan">SSH 跳板隧道</span>
+                                      <span className="badge badge-cyan">SSH 跳板</span>
                                     ) : (
-                                      <span className="badge badge-green">允许直连</span>
+                                      <span className="badge badge-green">直连</span>
                                     )
                                   ) : (
-                                    <span className="badge badge-red">禁止直连</span>
+                                    <span className="badge badge-red">禁连</span>
                                   )}
                                 </td>
                               )
@@ -1212,8 +1562,8 @@ export const OverviewPage: React.FC<Props> = React.memo(
                 )}
               </>
             ) : (
-              <div style={{ padding: '12px 16px', fontSize: 12.5, color: 'var(--text-muted)' }}>
-                当前集群共 {nodeCount} 个节点（{nodeCount * nodeCount} 组连通策略），为保证监控大屏流畅已默认折叠，点击右上角「展开矩阵」可按需分页检索。
+              <div style={{ padding: '10px 16px', fontSize: 12, color: 'var(--text-muted)' }}>
+                当前集群共 {nodeCount} 台节点（{nodeCount * nodeCount} 组连通策略），默认折叠以保持监控大屏清爽，点击右上角「展开矩阵」可按需检索。
               </div>
             )}
           </div>
@@ -1223,8 +1573,12 @@ export const OverviewPage: React.FC<Props> = React.memo(
       <ConfirmDialog
         open={!!confirmState}
         options={confirmState?.options || null}
-        busy={busy}
-        onCancel={() => setConfirmState(null)}
+        busy={busy || upgradingToGraph || rebuildingGapId !== null || resolvingGapId !== null}
+        onCancel={() => {
+          if (!busy && !upgradingToGraph && rebuildingGapId === null && resolvingGapId === null) {
+            setConfirmState(null)
+          }
+        }}
         onConfirm={async () => {
           if (!confirmState) return
           await confirmState.action()

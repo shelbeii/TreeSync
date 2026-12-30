@@ -38,18 +38,32 @@ export function BootstrapDialog({ sources, targets, preferredSource, rule, onClo
   const [consent, setConsent] = useState(false)
   const [busy, setBusy] = useState<'checking' | 'running'>()
   const pending = useRef(false)
-  const selected = targets.filter((n) => n.id !== source && (target === '*' || n.id === target))
-  const key = JSON.stringify([source, selected.map((n) => n.id).sort(), ddl, rule?.id])
-  const currentChecks = checks?.key === key ? checks.targets : []
-  const narrowing = currentChecks.some((item) => item.preview?.has_narrowing_risks)
-  const canRun = currentChecks.length > 0 && currentChecks.every((item) => !item.error && selected.some((n) => n.id === item.targetId)) && (!narrowing || consent)
-  const checkedVersions = new Set(currentChecks.map((item) => item.preview?.config_version))
-  const validSource = sources.some((n) => n.id === source)
   const hasAttempts = Object.keys(attempts).length > 0
   const retryTargets = Object.entries(attempts).flatMap(([targetId, attempt]) => {
     const tables = attempt.tables.filter((table) => !attempt.results.has(table) || attempt.results.get(table)?.error)
     return tables.length ? [{ targetId, tables }] : []
   })
+  const retryTargetIdSet = new Set(retryTargets.map((item) => item.targetId))
+  const availableTargetNodes = hasAttempts
+    ? targets.filter((n) => n.id !== source && retryTargetIdSet.has(n.id))
+    : targets.filter((n) => n.id !== source)
+  const effectiveTarget =
+    hasAttempts && retryTargets.length === 1
+      ? retryTargets[0].targetId
+      : !hasAttempts && availableTargetNodes.length === 1 && !target
+        ? availableTargetNodes[0].id
+        : target
+  const selected = targets.filter((n) => n.id !== source && (effectiveTarget === '*' || n.id === effectiveTarget))
+  const key = JSON.stringify([source, selected.map((n) => n.id).sort(), ddl, rule?.id])
+  const currentChecks = checks?.key === key ? checks.targets : []
+  const narrowing = currentChecks.some((item) => item.preview?.has_narrowing_risks)
+  const canRun = currentChecks.length > 0 && currentChecks.every((item) => !item.error && selected.some((n) => n.id === item.targetId)) && (!narrowing || consent)
+  const checkedVersions = new Set(
+    currentChecks
+      .map((item) => item.preview?.config_version)
+      .filter((v): v is number => typeof v === 'number' && v > 0),
+  )
+  const validSource = sources.some((n) => n.id === source)
   const selectedRetries = retryTargets.filter((item) => selected.some((n) => n.id === item.targetId))
 
   const resetCheck = () => {
@@ -82,7 +96,7 @@ export function BootstrapDialog({ sources, targets, preferredSource, rule, onClo
             error = '待重试表的范围已改变，请重新核对。'
           } else if (preview.tables.some((t) => !previewsByTable.has(t) || previewsByTable.get(t)?.precheck_error)) {
             error = '目标库存在未通过的表结构检查，请查看逐表结果。'
-          } else if (preview.table_previews.some((t) => t.missing_table && !(t.will_sync_ddl ?? ddl))) {
+          } else if (preview.table_previews?.some((t) => t.missing_table && !(t.will_sync_ddl ?? ddl))) {
             error = rule ? '目标库缺表。请先补表，或更新规则的结构同步设置后重新预检查。' : '目标库缺表。请先补表，或开启结构同步并重新预检查。'
           }
           return { targetId, preview, error }
@@ -153,6 +167,7 @@ export function BootstrapDialog({ sources, targets, preferredSource, rule, onClo
       title={rule ? `存量初始化 · ${rule.name || rule.table_name}` : '整库初始化'}
       subtitle="先确认目标和表结构，再执行存量同步。"
       width={720}
+      closeDisabled={!!busy}
       onClose={() => { if (!pending.current) onClose() }}
       footer={(
         <>
@@ -168,17 +183,36 @@ export function BootstrapDialog({ sources, targets, preferredSource, rule, onClo
     >
       <div className="operation-fields">
         <label>源节点
-          <ThemeSelect className="select" value={source} disabled={!!busy || hasAttempts || sources.length <= 1} onChange={(e) => { setSource(e.target.value); resetCheck() }}>
+          <ThemeSelect
+            className="select"
+            value={source}
+            disabled={!!busy || hasAttempts || (sources.length === 1 && source === sources[0].id)}
+            onChange={(e) => { setSource(e.target.value); resetCheck() }}
+          >
             <option value="" disabled>请选择源节点</option>
-            {sources.filter((n) => n.id !== target).map((n) => <option key={n.id} value={n.id}>{n.name}（{n.id}）</option>)}
+            {sources.filter((n) => n.id !== effectiveTarget).map((n) => <option key={n.id} value={n.id}>{n.name}（{n.id}）</option>)}
           </ThemeSelect>
         </label>
         <label>目标节点
-          <ThemeSelect className="select" value={target} disabled={!!busy || targets.length <= 1 || (hasAttempts && !retryTargets.length)} onChange={(e) => { setTarget(e.target.value); resetCheck() }}>
-            <option value="" disabled>{targets.length ? '请选择目标节点' : '没有可用目标节点'}</option>
-            {(targets.length > 1 || target === '*') && <option value="*">全部在线下级节点</option>}
-            {target && target !== '*' && !targets.some((n) => n.id === target) && <option value={target} disabled>{target}（当前不可用）</option>}
-            {targets.filter((n) => n.id !== source).map((n) => <option key={n.id} value={n.id}>{n.name}（{n.id}）</option>)}
+          <ThemeSelect
+            className="select"
+            value={effectiveTarget}
+            disabled={
+              !!busy ||
+              availableTargetNodes.length === 0 ||
+              (availableTargetNodes.length === 1 && effectiveTarget === availableTargetNodes[0].id && (!hasAttempts || retryTargets.length <= 1)) ||
+              (hasAttempts && !retryTargets.length)
+            }
+            onChange={(e) => { setTarget(e.target.value); resetCheck() }}
+          >
+            <option value="" disabled>{availableTargetNodes.length ? '请选择目标节点' : '没有可用目标节点'}</option>
+            {(availableTargetNodes.length > 1 || (!hasAttempts && effectiveTarget === '*')) && (
+              <option value="*">{hasAttempts ? '全部待重试节点' : '全部在线下级节点'}</option>
+            )}
+            {!hasAttempts && effectiveTarget && effectiveTarget !== '*' && !targets.some((n) => n.id === effectiveTarget) && (
+              <option value={effectiveTarget} disabled>{effectiveTarget}（当前不可用）</option>
+            )}
+            {availableTargetNodes.map((n) => <option key={n.id} value={n.id}>{n.name}（{n.id}）</option>)}
           </ThemeSelect>
         </label>
       </div>

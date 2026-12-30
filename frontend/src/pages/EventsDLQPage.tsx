@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Code2,
   FileClock,
+  HelpCircle,
   RefreshCw,
   RotateCcw,
   Search,
@@ -10,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { api, DLQItem, EventItem, QueryCoverage, TopologyNode } from '../api/client'
+import { HoverTip } from '../components/HoverTip'
 import { TableSkeleton } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions, JsonViewerModal } from '../components/Modal'
 import { Pagination } from '../components/Pagination'
@@ -22,12 +24,16 @@ import {
   eventOpBadgeClass,
   eventOpLabel,
   formatTimestampMs,
+  GRAPH_NODE_ROLE_LABELS,
   levelLabel,
   ToastType,
 } from '../utils/labels'
 
 interface Props {
   context: NavigationContext
+  mode?: 'tree' | 'graph'
+  hasPendingDlq?: boolean
+  canWrite?: boolean
   onNavigate: Navigate
   onRefresh: () => void
   notify: (msg: string, type?: ToastType) => void
@@ -36,8 +42,11 @@ interface Props {
 const DLQ_TABS = ['ALL', 'PENDING', 'RETRIED', 'DISMISSED'] as const
 const FEDERATED_WINDOW_CAP = 1000
 
-export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, context, onNavigate }) => {
+export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, context, mode, hasPendingDlq = false, canWrite = true, onNavigate }) => {
+  const isGraphMode = mode === 'graph'
   const [nodes, setNodes] = useState<TopologyNode[]>([])
+  const [activeTab, setActiveTab] = useState<'events' | 'dlq'>(hasPendingDlq ? 'dlq' : 'events')
+  const userSwitchedTabRef = useRef(false)
 
   // Independent DLQ server-side pagination & filter state
   const [dlqFilter, setDlqFilter] = useState<string>('ALL')
@@ -63,6 +72,8 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
   const [eventTotal, setEventTotal] = useState(0)
   const [eventCoverage, setEventCoverage] = useState<QueryCoverage | null>(null)
   const [eventsLoading, setEventsLoading] = useState(true)
+  const [dlqDataSeq, setDlqDataSeq] = useState(0)
+  const [eventsDataSeq, setEventsDataSeq] = useState(0)
 
   const [detailLoadingKey, setDetailLoadingKey] = useState<string | null>(null)
   const [inspectJson, setInspectJson] = useState<{ title: string; subtitle?: string; data: unknown } | null>(null)
@@ -74,16 +85,42 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
 
   const dlqSeqRef = useRef(0)
   const eventSeqRef = useRef(0)
+  const detailSeqRef = useRef(0)
+  const initialTableSearch = (context?.table || '').trim()
+  const prevDlqSearchRef = useRef(initialTableSearch)
+  const prevEventSearchRef = useRef(initialTableSearch)
+
+  useEffect(() => {
+    return () => {
+      dlqSeqRef.current += 1
+      eventSeqRef.current += 1
+      detailSeqRef.current += 1
+    }
+  }, [])
 
   const nodeNameMap = useMemo(() => buildNodeNameMap(nodes), [nodes])
 
   useEffect(() => {
-    const t = window.setTimeout(() => setDebouncedDlqSearch(dlqSearchInput.trim()), 280)
+    const t = window.setTimeout(() => {
+      const trimmed = dlqSearchInput.trim()
+      if (trimmed !== prevDlqSearchRef.current) {
+        prevDlqSearchRef.current = trimmed
+        setDebouncedDlqSearch(trimmed)
+        setDlqPage(1)
+      }
+    }, 280)
     return () => window.clearTimeout(t)
   }, [dlqSearchInput])
 
   useEffect(() => {
-    const t = window.setTimeout(() => setDebouncedEventSearch(eventSearchInput.trim()), 280)
+    const t = window.setTimeout(() => {
+      const trimmed = eventSearchInput.trim()
+      if (trimmed !== prevEventSearchRef.current) {
+        prevEventSearchRef.current = trimmed
+        setDebouncedEventSearch(trimmed)
+        setEventPage(1)
+      }
+    }, 280)
     return () => window.clearTimeout(t)
   }, [eventSearchInput])
 
@@ -115,9 +152,21 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
         })
         if (seq !== dlqSeqRef.current) return
         const items = res.items || []
+        const nextTotal = typeof res.total === 'number' ? res.total : items.length
+        const effectiveTotal = nf === 'ALL' ? Math.min(nextTotal, FEDERATED_WINDOW_CAP) : nextTotal
+        if (items.length === 0 && pg > 1) {
+          const maxPg = effectiveTotal > 0 ? Math.max(1, Math.ceil(effectiveTotal / ps)) : 1
+          setDlqPage(Math.min(pg - 1, maxPg))
+          return
+        }
         setDlq(items)
-        setDlqTotal(typeof res.total === 'number' ? res.total : items.length)
-        setPendingDlqTotal(typeof res.pending_total === 'number' ? res.pending_total : 0)
+        setDlqDataSeq((n) => n + 1)
+        setDlqTotal(nextTotal)
+        const pendingCnt = typeof res.pending_total === 'number' ? res.pending_total : 0
+        setPendingDlqTotal(pendingCnt)
+        if (pendingCnt > 0 && !userSwitchedTabRef.current) {
+          setActiveTab('dlq')
+        }
         setDlqCoverage(res.coverage || null)
       } catch (e: unknown) {
         if (seq === dlqSeqRef.current) {
@@ -153,8 +202,16 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
         })
         if (seq !== eventSeqRef.current) return
         const list = res.events || []
+        const nextTotal = typeof res.total === 'number' ? res.total : list.length
+        const effectiveTotal = nf === 'ALL' ? Math.min(nextTotal, FEDERATED_WINDOW_CAP) : nextTotal
+        if (list.length === 0 && pg > 1) {
+          const maxPg = effectiveTotal > 0 ? Math.max(1, Math.ceil(effectiveTotal / ps)) : 1
+          setEventPage(Math.min(pg - 1, maxPg))
+          return
+        }
         setEvents(list)
-        setEventTotal(typeof res.total === 'number' ? res.total : list.length)
+        setEventsDataSeq((n) => n + 1)
+        setEventTotal(nextTotal)
         setEventCoverage(res.coverage || null)
       } catch (e: unknown) {
         if (seq === eventSeqRef.current) {
@@ -178,16 +235,19 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
   }, [nodeFilter, opFilter, debouncedEventSearch, eventPage, eventPageSize, loadEvents])
 
   const inspectDLQPayload = async (item: DLQItem) => {
+    const seq = ++detailSeqRef.current
     const key = `dlq:${item.node_id}:${item.dlq_id}`
     setDetailLoadingKey(key)
     try {
       const res = await api.getDLQDetail(item.node_id, item.dlq_id)
+      if (seq !== detailSeqRef.current) return
       setInspectJson({
         title: `死信载荷：${item.table_name}[${item.pk_value}]`,
         subtitle: `节点：${displayNodeName(nodeNameMap, item.node_id)} · DLQ ID：${item.dlq_id}`,
         data: res.item || item,
       })
     } catch (e: unknown) {
+      if (seq !== detailSeqRef.current) return
       notify(`加载完整死信载荷失败，已展示摘要：${(e as Error).message}`, 'warning')
       setInspectJson({
         title: `死信摘要：${item.table_name}[${item.pk_value}]`,
@@ -195,21 +255,24 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
         data: item,
       })
     } finally {
-      setDetailLoadingKey(null)
+      if (seq === detailSeqRef.current) setDetailLoadingKey(null)
     }
   }
 
   const inspectEventDetail = async (ev: EventItem) => {
+    const seq = ++detailSeqRef.current
     const key = `evt:${ev.observed_on}:${ev.event_id}`
     setDetailLoadingKey(key)
     try {
       const res = await api.getEventDetail(ev.observed_on, ev.event_id)
+      if (seq !== detailSeqRef.current) return
       setInspectJson({
         title: `同步事件详情：${ev.table_name}[${ev.pk_value}]`,
         subtitle: `事件 ID：${ev.event_id} · 操作：${eventOpLabel(ev.op)} · 节点：${displayNodeName(nodeNameMap, ev.observed_on)}`,
         data: res.event || ev,
       })
     } catch (e: unknown) {
+      if (seq !== detailSeqRef.current) return
       notify(`加载完整事件载荷失败，已展示摘要：${(e as Error).message}`, 'warning')
       setInspectJson({
         title: `同步事件摘要：${ev.table_name}[${ev.pk_value}]`,
@@ -217,7 +280,7 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
         data: ev,
       })
     } finally {
-      setDetailLoadingKey(null)
+      if (seq === detailSeqRef.current) setDetailLoadingKey(null)
     }
   }
 
@@ -236,11 +299,16 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
   }
 
   const requestRetryAll = () => {
+    const filteredSingleNode = dlqNodeFilter !== 'ALL'
     setConfirmState({
       options: {
-        title: `批量重试全部 ${pendingDlqTotal} 条待处理死信`,
-        message: '系统将依次重放所有处于「待处理」状态的异常记录。请确保导致失败的底层原因（如目标表缺列或权限问题）已修复。',
-        confirmText: '确认批量重试',
+        title: filteredSingleNode
+          ? '全集群批量重试所有待处理死信'
+          : `批量重试全部 ${pendingDlqTotal} 条待处理死信`,
+        message: filteredSingleNode
+          ? `注意：批量重试接口将按全集群范围依次重放所有节点的待处理异常记录（不限于当前筛选的节点 ${displayNodeName(nodeNameMap, dlqNodeFilter)}）。请确认底层失败原因已修复。`
+          : '系统将依次重放所有处于「待处理」状态的异常记录。请确保导致失败的底层原因（如目标表缺列或权限问题）已修复。',
+        confirmText: filteredSingleNode ? '确认全集群重试' : '确认批量重试',
         tone: 'primary',
       },
       action: async () => {
@@ -301,353 +369,412 @@ export const EventsDLQPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
 
   return (
     <div>
-      <div className="page-tip">
-        <strong>使用说明：</strong>
-        上方「异常重试队列（死信）」与下方「全网同步流水」均已采用<strong>服务端分页、服务端检索与按需加载完整载荷</strong>：列表仅传输轻量摘要字段，点击「载荷 / 详情」时才按需拉取完整变更 JSON，大数据量下依然流畅。
-      </div>
-
-      {/* DLQ Section */}
+      {/* Unified Focus-First Tabbed Card: Event Ledger + Exception DLQ */}
       <div className="card">
         <div className="card-header">
           <div className="card-title">
-            <ShieldAlert size={17} color="var(--danger)" />
-            <span>
-              异常重试队列（死信，
-              {dlqCoverage && !dlqCoverage.complete
-                ? `已查询 ${dlqCoverage.queried_nodes}/${dlqCoverage.requested_nodes} 个节点，可达节点共 ${dlqTotal.toLocaleString()} 条`
-                : `共 ${dlqTotal.toLocaleString()} 条`}
-              ）
-            </span>
-          </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <div className="search-box" style={{ minWidth: 210 }}>
-              <Search size={14} />
-              <input
-                placeholder="搜索表名 / 主键 / 报错信息..."
-                value={dlqSearchInput}
-                onChange={(e) => {
-                  setDlqSearchInput(e.target.value)
-                  setDlqPage(1)
-                }}
-              />
-            </div>
-            <ThemeSelect
-              className="select"
-              style={{ width: 155 }}
-              value={dlqNodeFilter}
-              onChange={(e) => {
-                setDlqNodeFilter(e.target.value)
-                setDlqPage(1)
-              }}
-            >
-              <option value="ALL">全部节点死信</option>
-              {nodes.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {levelLabel(n.level)} · {n.name}
-                </option>
-              ))}
-            </ThemeSelect>
-            {DLQ_TABS.map((st) => (
+            {activeTab === 'events' ? (
+              <FileClock size={17} color="var(--cyan)" />
+            ) : (
+              <ShieldAlert size={17} color="var(--danger)" />
+            )}
+            <div className="segmented" role="tablist" aria-label="同步流水与异常队列切换">
               <button
-                key={st}
-                className={`btn btn-sm ${dlqFilter === st ? 'btn-primary' : ''}`}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'events'}
+                className={`segmented-btn ${activeTab === 'events' ? 'active' : ''}`}
                 onClick={() => {
-                  setDlqFilter(st)
+                  userSwitchedTabRef.current = true
+                  setActiveTab('events')
+                }}
+              >
+                <FileClock size={13} />
+                全网同步流水 ({eventTotal.toLocaleString()})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'dlq'}
+                className={`segmented-btn ${activeTab === 'dlq' ? 'active' : ''}`}
+                onClick={() => {
+                  userSwitchedTabRef.current = true
+                  setActiveTab('dlq')
+                }}
+              >
+                <ShieldAlert size={13} />
+                异常重试队列 DLQ
+                {pendingDlqTotal > 0 ? (
+                  <span className="seg-alert-dot">{pendingDlqTotal}</span>
+                ) : (
+                  <span style={{ opacity: 0.7 }}>({dlqTotal})</span>
+                )}
+              </button>
+            </div>
+            <HoverTip
+              preferPlacement="bottom"
+              maxWidth={360}
+              content={
+                <div className="tip-card">
+                  <div className="tip-card-title">服务端分页与按需载荷加载</div>
+                  <p className="tip-card-desc">
+                    同步流水与异常死信均采用服务端分页与服务端检索，列表仅传输轻量摘要字段；点击右侧「详情 / 载荷」时按需拉取完整变更 JSON，大数据量下依然流畅。
+                  </p>
+                </div>
+              }
+            >
+              <span className="title-help-btn" aria-label="流水与异常队列说明">
+                <HelpCircle size={12} />
+              </span>
+            </HoverTip>
+          </div>
+
+          {activeTab === 'events' ? (
+            <div className="card-toolbar">
+              <div className="search-box">
+                <Search size={14} />
+                <input
+                  placeholder="搜索表名 / 主键 / 列名..."
+                  value={eventSearchInput}
+                  onChange={(e) => setEventSearchInput(e.target.value)}
+                />
+              </div>
+              <ThemeSelect
+                className="select"
+                style={{ width: 142 }}
+                value={opFilter}
+                onChange={(e) => {
+                  setOpFilter(e.target.value)
+                  setEventPage(1)
+                }}
+              >
+                <option value="ALL">全部操作类型</option>
+                <option value="INSERT">新增 (INSERT)</option>
+                <option value="UPDATE">修改 (UPDATE)</option>
+                <option value="DELETE">删除 (DELETE)</option>
+                <option value="REVOKE_DELETE">作用域撤回</option>
+                <option value="DDL">表结构变更 (DDL)</option>
+                <option value="REPAIR_UPSERT">对账修复</option>
+              </ThemeSelect>
+              <ThemeSelect
+                className="select"
+                style={{ width: 158 }}
+                value={nodeFilter}
+                onChange={(e) => {
+                  setNodeFilter(e.target.value)
+                  setEventPage(1)
+                }}
+              >
+                <option value="ALL">全部节点流水</option>
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {isGraphMode ? GRAPH_NODE_ROLE_LABELS[n.role] || n.id : levelLabel(n.level)} · {n.name}
+                  </option>
+                ))}
+              </ThemeSelect>
+              <button className="btn btn-sm" disabled={eventsLoading} onClick={() => loadEvents()}>
+                <RefreshCw size={13} className={eventsLoading ? 'spin' : ''} /> 刷新
+              </button>
+            </div>
+          ) : (
+            <div className="card-toolbar">
+              <div className="search-box">
+                <Search size={14} />
+                <input
+                  placeholder="搜索表名 / 主键 / 报错..."
+                  value={dlqSearchInput}
+                  onChange={(e) => setDlqSearchInput(e.target.value)}
+                />
+              </div>
+              <ThemeSelect
+                className="select"
+                style={{ width: 152 }}
+                value={dlqNodeFilter}
+                onChange={(e) => {
+                  setDlqNodeFilter(e.target.value)
                   setDlqPage(1)
                 }}
               >
-                {DLQ_STATUS_LABELS[st] || st}
-                {st === 'PENDING' && pendingDlqTotal > 0 ? ` (${pendingDlqTotal})` : ''}
-              </button>
-            ))}
-            {pendingDlqTotal > 0 && (
-              <button className="btn btn-sm btn-success" disabled={busy} onClick={requestRetryAll}>
-                <RotateCcw size={12} /> 批量重试全部待处理
-              </button>
-            )}
-            <button className="btn btn-sm" disabled={dlqLoading} onClick={() => loadDLQ()}>
-              <RefreshCw size={13} className={dlqLoading ? 'spin' : ''} /> 刷新
-            </button>
-          </div>
-        </div>
-        <QueryCoverageBanner
-          coverage={dlqCoverage}
-          totalCount={dlqTotal}
-          pendingCount={pendingDlqTotal}
-          showPending
-          metricLabel="死信"
-          nodeNameMap={nodeNameMap}
-        />
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>处理状态</th>
-                <th>所在节点</th>
-                <th>业务表与主键</th>
-                <th>失败原因</th>
-                <th>重试次数</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {dlqLoading && dlq.length === 0 ? (
-                <TableSkeleton rows={3} cols={6} />
-              ) : dlq.length === 0 ? (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', color: dlqCoverage && !dlqCoverage.complete ? 'var(--warning)' : 'var(--text-muted)', padding: 20 }}>
-                    {dlqCoverage && !dlqCoverage.complete
-                      ? dlqCoverage.queried_nodes === 0
-                        ? '目标节点当前不可达，未能获取异常死信记录'
-                        : `已查询 ${dlqCoverage.queried_nodes}/${dlqCoverage.requested_nodes} 个节点，可达节点无异常死信记录（缺失节点可能仍有积压）`
-                      : '当前筛选条件下无异常死信记录，全链路运行健康'}
-                  </td>
-                </tr>
-              ) : (
-                dlq.map((item) => {
-                  const isLoadingDetail = detailLoadingKey === `dlq:${item.node_id}:${item.dlq_id}`
-                  return (
-                    <tr key={`${item.node_id}-${item.dlq_id}`}>
-                      <td>
-                        <span
-                          className={`badge ${
-                            item.status === 'PENDING'
-                              ? 'badge-red'
-                              : item.status === 'DISMISSED'
-                                ? 'badge-slate'
-                                : 'badge-green'
-                          }`}
-                        >
-                          {DLQ_STATUS_LABELS[item.status] || item.status}
-                        </span>
-                      </td>
-                      <td>{displayNodeName(nodeNameMap, item.node_id)}</td>
-                      <td className="mono">
-                        {item.table_name}[{item.pk_value}]
-                      </td>
-                      <td style={{ color: '#fda4af', fontSize: 12, maxWidth: 360 }}>{item.error_msg}</td>
-                      <td>{item.retry_count} 次</td>
-                      <td>
-                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                          <button
-                            className="btn btn-sm"
-                            disabled={isLoadingDetail}
-                            onClick={() => inspectDLQPayload(item)}
-                          >
-                            {isLoadingDetail ? (
-                              <RefreshCw size={12} className="spin" />
-                            ) : (
-                              <Code2 size={12} />
-                            )}{' '}
-                            载荷
-                          </button>
-                          {item.table_name && (
-                            <button className="btn btn-sm" disabled={busy} onClick={() => onNavigate('reconcile', { nodeId: item.node_id, table: item.table_name })}>
-                              对账
-                            </button>
-                          )}
-                          {item.status === 'PENDING' && (
-                            <>
-                              <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => retry(item)}>
-                                <RotateCcw size={12} /> 重试
-                              </button>
-                              <button className="btn btn-sm" disabled={busy} onClick={() => requestDismiss(item)}>
-                                <XCircle size={12} /> 忽略
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  )
-                })
+                <option value="ALL">全部节点死信</option>
+                {nodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {isGraphMode ? GRAPH_NODE_ROLE_LABELS[n.role] || n.id : levelLabel(n.level)} · {n.name}
+                  </option>
+                ))}
+              </ThemeSelect>
+              <div className="segmented" role="tablist" aria-label="死信状态筛选">
+                {DLQ_TABS.map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    role="tab"
+                    aria-selected={dlqFilter === st}
+                    className={`segmented-btn ${dlqFilter === st ? 'active' : ''}`}
+                    onClick={() => {
+                      setDlqFilter(st)
+                      setDlqPage(1)
+                    }}
+                  >
+                    {DLQ_STATUS_LABELS[st] || st}
+                    {st === 'PENDING' && pendingDlqTotal > 0 ? ` (${pendingDlqTotal})` : ''}
+                  </button>
+                ))}
+              </div>
+              {pendingDlqTotal > 0 && canWrite && (
+                <button className="btn btn-sm btn-success" disabled={busy} onClick={requestRetryAll}>
+                  <RotateCcw size={12} /> {dlqNodeFilter !== 'ALL' ? '全集群批量重试' : '批量重试'}
+                </button>
               )}
-            </tbody>
-          </table>
-        </div>
-        <Pagination
-          page={dlqPage}
-          pageSize={dlqPageSize}
-          total={dlqTotal}
-          loading={dlqLoading}
-          pageSizeOptions={[10, 20, 50]}
-          maxBrowsableTotal={dlqNodeFilter === 'ALL' ? FEDERATED_WINDOW_CAP : undefined}
-          note={dlqFederatedNote}
-          onPageChange={setDlqPage}
-          onPageSizeChange={(sz) => {
-            setDlqPageSize(sz)
-            setDlqPage(1)
-          }}
-        />
-      </div>
-
-      {/* Event Ledger */}
-      <div className="card">
-        <div className="card-header">
-          <div className="card-title">
-            <FileClock size={17} color="var(--cyan)" />
-            <span>
-              全网数据同步流水记录（
-              {eventCoverage && !eventCoverage.complete
-                ? `已查询 ${eventCoverage.queried_nodes}/${eventCoverage.requested_nodes} 个节点，可达节点共 ${eventTotal.toLocaleString()} 条`
-                : `共 ${eventTotal.toLocaleString()} 条`}
-              ）
-            </span>
-          </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-            <div className="search-box">
-              <Search size={14} />
-              <input
-                placeholder="服务端搜索表名 / 主键 / 列名 / 事件ID..."
-                value={eventSearchInput}
-                onChange={(e) => {
-                  setEventSearchInput(e.target.value)
-                  setEventPage(1)
-                }}
-              />
+              <button className="btn btn-sm" disabled={dlqLoading} onClick={() => loadDLQ()}>
+                <RefreshCw size={13} className={dlqLoading ? 'spin' : ''} /> 刷新
+              </button>
             </div>
-            <ThemeSelect
-              className="select"
-              style={{ width: 148 }}
-              value={opFilter}
-              onChange={(e) => {
-                setOpFilter(e.target.value)
-                setEventPage(1)
-              }}
-            >
-              <option value="ALL">全部操作类型</option>
-              <option value="INSERT">新增 (INSERT)</option>
-              <option value="UPDATE">修改 (UPDATE)</option>
-              <option value="DELETE">删除 (DELETE)</option>
-              <option value="REVOKE_DELETE">作用域撤回</option>
-              <option value="DDL">表结构变更 (DDL)</option>
-              <option value="REPAIR_UPSERT">对账修复</option>
-            </ThemeSelect>
-            <ThemeSelect
-              className="select"
-              style={{ width: 170 }}
-              value={nodeFilter}
-              onChange={(e) => {
-                setNodeFilter(e.target.value)
-                setEventPage(1)
-              }}
-            >
-              <option value="ALL">全部节点流水</option>
-              {nodes.map((n) => (
-                <option key={n.id} value={n.id}>
-                  {levelLabel(n.level)} · {n.name}
-                </option>
-              ))}
-            </ThemeSelect>
-            <button className="btn btn-sm" disabled={eventsLoading} onClick={() => loadEvents()}>
-              <RefreshCw size={13} className={eventsLoading ? 'spin' : ''} /> 刷新
-            </button>
-          </div>
+          )}
         </div>
-        <QueryCoverageBanner
-          coverage={eventCoverage}
-          totalCount={eventTotal}
-          metricLabel="同步流水"
-          nodeNameMap={nodeNameMap}
-        />
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>记录节点 / 序号</th>
-                <th>操作类型</th>
-                <th>业务表 / 主键 / 归属</th>
-                <th>传播链路路径</th>
-                <th>发生时间</th>
-                <th>变更字段</th>
-                <th>载荷</th>
-              </tr>
-            </thead>
-            <tbody>
-              {eventsLoading && events.length === 0 ? (
-                <TableSkeleton rows={5} cols={7} />
-              ) : events.length === 0 ? (
-                <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', color: eventCoverage && !eventCoverage.complete ? 'var(--warning)' : 'var(--text-muted)', padding: 20 }}>
-                    {eventCoverage && !eventCoverage.complete
-                      ? eventCoverage.queried_nodes === 0
-                        ? '目标节点当前不可达，未能获取同步流水记录'
-                        : `已查询 ${eventCoverage.queried_nodes}/${eventCoverage.requested_nodes} 个节点，可达节点暂无匹配同步流水`
-                      : '暂无匹配的同步流水记录'}
-                  </td>
-                </tr>
-              ) : (
-                events.map((ev, i) => {
-                  const hopIds = ev.hops && ev.hops.length > 0 ? ev.hops : [ev.origin_node_id]
-                  const hopsDisplay = hopIds.map((id) => displayNodeName(nodeNameMap, id)).join(' → ')
-                  const isLoadingDetail = detailLoadingKey === `evt:${ev.observed_on}:${ev.event_id}`
-                  return (
-                    <tr key={`${ev.observed_on}-${ev.event_id}-${i}`}>
-                      <td>
-                        <div style={{ fontWeight: 500 }}>{displayNodeName(nodeNameMap, ev.observed_on)}</div>
-                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          序号 #{ev.seq_id}
-                        </div>
-                      </td>
-                      <td>
-                        <span className={`badge ${eventOpBadgeClass(ev.op)}`}>{eventOpLabel(ev.op)}</span>
-                      </td>
-                      <td>
-                        <div className="mono">
-                          {ev.table_name}[{ev.pk_value}]
-                        </div>
-                        {ev.owner_node_id && (
-                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                            归属：{displayNodeName(nodeNameMap, ev.owner_node_id)}
-                          </div>
-                        )}
-                      </td>
-                      <td style={{ fontSize: 12 }}>{hopsDisplay}</td>
-                      <td
-                        className="mono"
-                        style={{ fontSize: 12, color: 'var(--text-secondary)' }}
-                        title={`逻辑时钟：${ev.hlc.physical_ms}:${ev.hlc.logical}@${ev.hlc.node_id}`}
-                      >
-                        {formatTimestampMs(ev.hlc.physical_ms)}
-                      </td>
-                      <td className="mono" style={{ fontSize: 11.5 }}>
-                        {ev.changed_cols?.join('、') || (ev.op === 'DDL' ? '表结构定义' : '全字段')}
-                      </td>
-                      <td>
-                        <button
-                          className="btn btn-sm"
-                          disabled={isLoadingDetail}
-                          onClick={() => inspectEventDetail(ev)}
-                        >
-                          {isLoadingDetail ? (
-                            <RefreshCw size={12} className="spin" />
-                          ) : (
-                            <Code2 size={12} />
-                          )}{' '}
-                          详情
-                        </button>
+
+        {activeTab === 'events' ? (
+          <>
+            <QueryCoverageBanner
+              coverage={eventCoverage}
+              totalCount={eventTotal}
+              metricLabel="同步流水"
+              nodeNameMap={nodeNameMap}
+            />
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>记录节点 / 序号</th>
+                    <th style={{ width: 88 }}>操作类型</th>
+                    <th>业务表 / 主键 / 归属</th>
+                    <th>传播链路路径</th>
+                    <th style={{ width: 154 }}>发生时间</th>
+                    <th>变更字段</th>
+                    <th className="col-actions">载荷</th>
+                  </tr>
+                </thead>
+                <tbody
+                  key={eventsLoading && events.length === 0 ? 'skeleton' : `events-${eventsDataSeq}`}
+                  className={eventsLoading && events.length > 0 ? 'data-loading-dim' : eventsLoading ? undefined : 'data-fade-in-flat'}
+                >
+                  {eventsLoading && events.length === 0 ? (
+                    <TableSkeleton rows={6} cols={7} />
+                  ) : events.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} style={{ textAlign: 'center', color: eventCoverage && !eventCoverage.complete ? 'var(--warning)' : 'var(--text-muted)', padding: 36 }}>
+                        {eventCoverage && !eventCoverage.complete
+                          ? eventCoverage.queried_nodes === 0
+                            ? '目标节点当前不可达，未能获取同步流水记录'
+                            : `已查询 ${eventCoverage.queried_nodes}/${eventCoverage.requested_nodes} 个节点，可达节点暂无匹配同步流水`
+                          : '暂无匹配的同步流水记录'}
                       </td>
                     </tr>
-                  )
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-        <Pagination
-          page={eventPage}
-          pageSize={eventPageSize}
-          total={eventTotal}
-          loading={eventsLoading}
-          pageSizeOptions={[20, 50, 100]}
-          maxBrowsableTotal={nodeFilter === 'ALL' ? FEDERATED_WINDOW_CAP : undefined}
-          note={eventFederatedNote}
-          onPageChange={setEventPage}
-          onPageSizeChange={(sz) => {
-            setEventPageSize(sz)
-            setEventPage(1)
-          }}
-        />
+                  ) : (
+                    events.map((ev, i) => {
+                      const hopIds = ev.hops && ev.hops.length > 0 ? ev.hops : [ev.origin_node_id]
+                      const hopsDisplay = hopIds.map((id) => displayNodeName(nodeNameMap, id)).join(' → ')
+                      const observedName = displayNodeName(nodeNameMap, ev.observed_on)
+                      const tablePk = `${ev.table_name}[${ev.pk_value}]`
+                      const changedColsText = ev.changed_cols?.join('、') || (ev.op === 'DDL' ? '表结构定义' : '全字段')
+                      const isLoadingDetail = detailLoadingKey === `evt:${ev.observed_on}:${ev.event_id}`
+                      return (
+                        <tr key={`${ev.observed_on}-${ev.event_id}-${i}`}>
+                          <td>
+                            <div className="cell-ellipsis" style={{ fontWeight: 500, maxWidth: 186, color: 'var(--text-primary)' }} title={observedName}>
+                              {observedName}
+                            </div>
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              #{ev.seq_id}
+                            </div>
+                          </td>
+                          <td className="cell-nowrap">
+                            <span className={`badge ${eventOpBadgeClass(ev.op)}`}>{eventOpLabel(ev.op)}</span>
+                          </td>
+                          <td>
+                            <div className="mono cell-ellipsis" style={{ maxWidth: 210, color: 'var(--text-primary)' }} title={tablePk}>
+                              {tablePk}
+                            </div>
+                            {ev.owner_node_id && (
+                              <div className="cell-ellipsis" style={{ fontSize: 11, color: 'var(--text-muted)', maxWidth: 210 }} title={displayNodeName(nodeNameMap, ev.owner_node_id)}>
+                                归属：{displayNodeName(nodeNameMap, ev.owner_node_id)}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <span className="cell-ellipsis" style={{ fontSize: 12, maxWidth: 240 }} title={hopsDisplay}>
+                              {hopsDisplay}
+                            </span>
+                          </td>
+                          <td
+                            className="mono cell-nowrap"
+                            style={{ fontSize: 12, color: 'var(--text-secondary)' }}
+                            title={`逻辑时钟：${ev.hlc.physical_ms}:${ev.hlc.logical}@${ev.hlc.node_id}`}
+                          >
+                            {formatTimestampMs(ev.hlc.physical_ms)}
+                          </td>
+                          <td>
+                            <span className="mono cell-ellipsis" style={{ fontSize: 11.5, maxWidth: 190 }} title={changedColsText}>
+                              {changedColsText}
+                            </span>
+                          </td>
+                          <td className="col-actions">
+                            <div className="row-actions">
+                              <button
+                                className="btn btn-sm"
+                                disabled={isLoadingDetail}
+                                onClick={() => inspectEventDetail(ev)}
+                              >
+                                {isLoadingDetail ? (
+                                  <RefreshCw size={12} className="spin" />
+                                ) : (
+                                  <Code2 size={12} />
+                                )}{' '}
+                                详情
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <Pagination
+              page={eventPage}
+              pageSize={eventPageSize}
+              total={eventTotal}
+              loading={eventsLoading}
+              pageSizeOptions={[20, 50, 100]}
+              maxBrowsableTotal={nodeFilter === 'ALL' ? FEDERATED_WINDOW_CAP : undefined}
+              note={eventFederatedNote}
+              onPageChange={setEventPage}
+              onPageSizeChange={(sz) => {
+                setEventPageSize(sz)
+                setEventPage(1)
+              }}
+            />
+          </>
+        ) : (
+          <>
+            <QueryCoverageBanner
+              coverage={dlqCoverage}
+              totalCount={dlqTotal}
+              pendingCount={pendingDlqTotal}
+              showPending
+              metricLabel="死信"
+              nodeNameMap={nodeNameMap}
+            />
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: 96 }}>处理状态</th>
+                    <th>所在节点</th>
+                    <th>业务表与主键</th>
+                    <th>失败原因</th>
+                    <th style={{ width: 84 }}>重试次数</th>
+                    <th className="col-actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody
+                  key={dlqLoading && dlq.length === 0 ? 'skeleton' : `dlq-${dlqDataSeq}`}
+                  className={dlqLoading && dlq.length > 0 ? 'data-loading-dim' : dlqLoading ? undefined : 'data-fade-in-flat'}
+                >
+                  {dlqLoading && dlq.length === 0 ? (
+                    <TableSkeleton rows={4} cols={6} />
+                  ) : dlq.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} style={{ textAlign: 'center', color: dlqCoverage && !dlqCoverage.complete ? 'var(--warning)' : 'var(--text-muted)', padding: 40 }}>
+                        {dlqCoverage && !dlqCoverage.complete
+                          ? dlqCoverage.queried_nodes === 0
+                            ? '目标节点当前不可达，未能获取异常死信记录'
+                            : `已查询 ${dlqCoverage.queried_nodes}/${dlqCoverage.requested_nodes} 个节点，可达节点无异常死信记录（缺失节点可能仍有积压）`
+                          : '当前筛选条件下无异常死信记录，全链路运行健康'}
+                      </td>
+                    </tr>
+                  ) : (
+                    dlq.map((item) => {
+                      const isLoadingDetail = detailLoadingKey === `dlq:${item.node_id}:${item.dlq_id}`
+                      return (
+                        <tr key={`${item.node_id}-${item.dlq_id}`}>
+                          <td className="cell-nowrap">
+                            <span
+                              className={`badge ${
+                                item.status === 'PENDING'
+                                  ? 'badge-red'
+                                  : item.status === 'DISMISSED'
+                                    ? 'badge-slate'
+                                    : 'badge-green'
+                              }`}
+                            >
+                              {DLQ_STATUS_LABELS[item.status] || item.status}
+                            </span>
+                          </td>
+                          <td>
+                            <span className="cell-ellipsis" style={{ maxWidth: 180 }} title={displayNodeName(nodeNameMap, item.node_id)}>
+                              {displayNodeName(nodeNameMap, item.node_id)}
+                            </span>
+                          </td>
+                          <td className="mono cell-nowrap">
+                            {item.table_name}[{item.pk_value}]
+                          </td>
+                          <td style={{ color: '#fda4af', fontSize: 12, maxWidth: 360 }}>{item.error_msg}</td>
+                          <td className="cell-nowrap">{item.retry_count} 次</td>
+                          <td className="col-actions">
+                            <div className="row-actions">
+                              <button
+                                className="btn btn-sm"
+                                disabled={isLoadingDetail}
+                                onClick={() => inspectDLQPayload(item)}
+                              >
+                                {isLoadingDetail ? (
+                                  <RefreshCw size={12} className="spin" />
+                                ) : (
+                                  <Code2 size={12} />
+                                )}{' '}
+                                载荷
+                              </button>
+                              {item.table_name && canWrite && (
+                                <button className="btn btn-sm" disabled={busy} onClick={() => onNavigate('reconcile', { nodeId: item.node_id, table: item.table_name })}>
+                                  对账
+                                </button>
+                              )}
+                              {item.status === 'PENDING' && canWrite && (
+                                <>
+                                  <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => retry(item)}>
+                                    <RotateCcw size={12} /> 重试
+                                  </button>
+                                  <button className="btn btn-sm" disabled={busy} onClick={() => requestDismiss(item)}>
+                                    <XCircle size={12} /> 忽略
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      )
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <Pagination
+              page={dlqPage}
+              pageSize={dlqPageSize}
+              total={dlqTotal}
+              loading={dlqLoading}
+              pageSizeOptions={[10, 20, 50]}
+              maxBrowsableTotal={dlqNodeFilter === 'ALL' ? FEDERATED_WINDOW_CAP : undefined}
+              note={dlqFederatedNote}
+              onPageChange={setDlqPage}
+              onPageSizeChange={(sz) => {
+                setDlqPageSize(sz)
+                setDlqPage(1)
+              }}
+            />
+          </>
+        )}
       </div>
 
       <JsonViewerModal

@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   DatabaseZap,
   Edit3,
+  Network,
   Plus,
   Power,
+  Radar,
   RefreshCw,
   Rocket,
   Save,
@@ -17,20 +19,27 @@ import {
   ClusterRuntimeInfo,
   ConfigPublishResult,
   getOnboardingDocsUrl,
+  GraphStateResponse,
   TopologyNode,
   NodeProbeResult,
 } from '../api/client'
+import { Navigate } from '../utils/navigation'
 import { ConfigPublishBanner, formatPublishToast } from '../components/ConfigPublishBanner'
-import { FieldHelp, NODE_FIELD_HELP } from '../components/FieldHelp'
+import { FieldHelp } from '../components/FieldHelp'
+import { NODE_FIELD_HELP } from '../components/NodeFieldHelp'
 import { LoadingBanner, Spinner, TableSkeleton } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions, Drawer } from '../components/Modal'
-import { BootstrapDialog } from '../components/BootstrapDialog'
 import { Pagination } from '../components/Pagination'
 import { ThemeSelect } from '../components/ThemeSelect'
+
+const BootstrapDialog = React.lazy(() =>
+  import('../components/BootstrapDialog').then((m) => ({ default: m.BootstrapDialog })),
+)
 import {
   captureLabel,
   driverLabel,
   formatProbeError,
+  GRAPH_NODE_ROLE_LABELS,
   isNodeConfiguredOnline,
   levelBadgeClass,
   levelLabel,
@@ -44,7 +53,9 @@ import {
 interface Props {
   overview: ClusterOverview | null
   runtime: ClusterRuntimeInfo | null
+  canWrite?: boolean
   onRefresh: () => void
+  onNavigate?: Navigate
   notify: (msg: string, type?: ToastType) => void
 }
 
@@ -61,9 +72,10 @@ interface NodeDraft {
   meta_db: string
   capture_mode: 'trigger_outbox' | 'mysql_binlog' | 'watermark_poll'
   bastion_host: string
-  bastion_port: number
+  bastion_port: string
   bastion_username: string
-  bastion_private_key_path: string
+  bastion_private_key_pem: string
+  bastion_host_key_fingerprint: string
   bastion_password: string
   biz_codes: string
 }
@@ -93,9 +105,10 @@ const DEFAULT_DRAFT: NodeDraft = {
   meta_db: '',
   capture_mode: 'trigger_outbox',
   bastion_host: '',
-  bastion_port: 22,
+  bastion_port: '22',
   bastion_username: 'root',
-  bastion_private_key_path: '',
+  bastion_private_key_pem: '',
+  bastion_host_key_fingerprint: '',
   bastion_password: '',
   biz_codes: '',
 }
@@ -103,7 +116,11 @@ const DEFAULT_DRAFT: NodeDraft = {
 function areNodesPagePropsEqual(prev: Props, next: Props): boolean {
   if (
     prev.onRefresh !== next.onRefresh ||
+    prev.onNavigate !== next.onNavigate ||
     prev.notify !== next.notify ||
+    prev.canWrite !== next.canWrite ||
+    prev.overview?.mode !== next.overview?.mode ||
+    prev.overview?.config_version !== next.overview?.config_version ||
     prev.runtime?.node_id !== next.runtime?.node_id
   ) {
     return false
@@ -129,9 +146,12 @@ function areNodesPagePropsEqual(prev: Props, next: Props): boolean {
   return true
 }
 
-export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRefresh, notify }) => {
+export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, canWrite = true, onRefresh, onNavigate, notify }) => {
   const [nodes, setNodes] = useState<TopologyNode[]>([])
+  const [graphState, setGraphState] = useState<GraphStateResponse | null>(null)
+  const isGraphMode = overview?.mode === 'graph' || graphState?.mode === 'graph'
   const [loading, setLoading] = useState(true)
+  const [dataSeq, setDataSeq] = useState(0)
   const [search, setSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'online' | 'unreachable' | 'policy_restricted' | 'paused'>('ALL')
   const [page, setPage] = useState(1)
@@ -140,6 +160,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
   const [draft, setDraft] = useState<NodeDraft>(DEFAULT_DRAFT)
   const [editing, setEditing] = useState<TopologyNode | null>(null)
   const [editBizCodesText, setEditBizCodesText] = useState('')
+  const [editBastionPortText, setEditBastionPortText] = useState('22')
   const [bootstrapTarget, setBootstrapTarget] = useState<TopologyNode | null>(null)
   const [onboarding, setOnboarding] = useState<{ node: TopologyNode; probe?: NodeProbeResult; initialized?: boolean } | null>(null)
   const [confirmState, setConfirmState] = useState<{
@@ -157,28 +178,45 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
     notify(outcome.msg, outcome.type)
   }
 
+  const loadSeqRef = useRef(0)
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1
+    }
+  }, [])
+
   const load = async () => {
+    const seq = ++loadSeqRef.current
     setLoading(true)
     try {
-      const [res, pubRes] = await Promise.all([
+      const [res, pubRes, gs] = await Promise.all([
         api.listNodes(),
         api.configPublishStatus().catch(() => ({ publish: null })),
+        overview?.mode === 'tree' ? Promise.resolve(null) : api.graphState().catch(() => null),
       ])
+      if (seq !== loadSeqRef.current) return
       const list = res.nodes || []
       setNodes(list)
+      if (gs) setGraphState(gs)
+      setDataSeq((n) => n + 1)
       if (pubRes.publish) setPublishReport(pubRes.publish)
       setDraft((prev) => {
         if (prev.parent_id && list.some((n) => n.id === prev.parent_id)) return prev
         return { ...prev, parent_id: list[0]?.id || '' }
       })
+    } catch (err: unknown) {
+      if (seq === loadSeqRef.current) {
+        notify(`加载节点清单失败：${(err as Error).message}`, 'error')
+      }
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) setLoading(false)
     }
   }
 
   useEffect(() => {
-    load().catch(() => {})
-  }, [])
+    void load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [overview?.config_version])
 
   // Merge live probed status from the auto-refreshing overview so node states stay synced in real time.
   const enrichedNodes = useMemo(() => {
@@ -250,8 +288,19 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
     })
   }
 
+  const isValidHttpEndpoint = (raw: string): boolean => {
+    if (!raw || /\s/.test(raw)) return false
+    try {
+      const u = new URL(raw)
+      return (u.protocol === 'http:' || u.protocol === 'https:') && Boolean(u.hostname)
+    } catch {
+      return false
+    }
+  }
+
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (busy) return
     const cleanId = draft.id.trim()
     const cleanEndpoint = draft.endpoint.trim()
     if (!cleanId || !draft.name.trim() || !cleanEndpoint) {
@@ -262,13 +311,22 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
       notify('节点标识不能包含斜杠（/、\\）、竖线（|）或空格', 'warning')
       return
     }
-    if (!/^https?:\/\//i.test(cleanEndpoint)) {
-      notify('访问地址必须以 http:// 或 https:// 开头', 'warning')
+    if (!isValidHttpEndpoint(cleanEndpoint)) {
+      notify('访问地址必须是合法的 http:// 或 https:// 地址（含主机名且不含空格）', 'warning')
+      return
+    }
+    const useBastion = draft.transport_mode === 'ssh_bastion'
+    if (useBastion && !draft.bastion_host.trim()) {
+      notify('启用 SSH 跳板机隧道时必须填写跳板机地址', 'warning')
+      return
+    }
+    const parsedBastionPort = draft.bastion_port.trim() === '' ? 22 : Number(draft.bastion_port.trim())
+    if (useBastion && (!Number.isInteger(parsedBastionPort) || parsedBastionPort < 1 || parsedBastionPort > 65535)) {
+      notify('SSH 跳板机端口必须为 1 ~ 65535 之间的整数', 'warning')
       return
     }
     setBusy(true)
     try {
-      const useBastion = draft.transport_mode === 'ssh_bastion'
       const created = await api.addNode({
         id: draft.id.trim(),
         name: draft.name.trim(),
@@ -282,15 +340,16 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
           ? {
               enabled: true,
               host: draft.bastion_host.trim(),
-              port: draft.bastion_port || 22,
+              port: parsedBastionPort,
               username: draft.bastion_username.trim() || 'root',
-              private_key_path: draft.bastion_private_key_path.trim() || undefined,
+              private_key_pem: draft.bastion_private_key_pem.trim() || undefined,
+              host_key_fingerprint: draft.bastion_host_key_fingerprint.trim() || undefined,
               password: draft.bastion_password || undefined,
             }
           : { enabled: false, host: '', port: 22, username: '' },
         db: {
           driver: draft.driver,
-          schema: draft.schema.trim() || undefined,
+          schema: draft.driver === 'postgres' ? draft.schema.trim() || undefined : undefined,
           meta_db: draft.meta_db.trim() || undefined,
           capture_mode: draft.capture_mode,
         },
@@ -308,19 +367,52 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
   }
 
   const handleSaveEdit = async () => {
-    if (!editing) return
+    if (!editing || busy) return
+    const cleanName = (editing.name || '').trim()
+    if (!cleanName) {
+      notify('节点显示名称不能为空', 'warning')
+      return
+    }
+    const cleanEndpoint = (editing.endpoint || '').trim()
+    if (!isValidHttpEndpoint(cleanEndpoint)) {
+      notify('访问地址必须是非空且合法的 http:// 或 https:// 地址（含主机名且不含空格）', 'warning')
+      return
+    }
+    if (editing.transport_mode === 'ssh_bastion' && !(editing.bastion?.host || '').trim()) {
+      notify('启用 SSH 跳板机隧道时必须填写跳板机地址', 'warning')
+      return
+    }
+    const parsedEditPort = editBastionPortText.trim() === '' ? 22 : Number(editBastionPortText.trim())
+    if (
+      editing.transport_mode === 'ssh_bastion' &&
+      (!Number.isInteger(parsedEditPort) || parsedEditPort < 1 || parsedEditPort > 65535)
+    ) {
+      notify('SSH 跳板机端口必须为 1 ~ 65535 之间的整数', 'warning')
+      return
+    }
     setBusy(true)
     try {
+      const cleanBastion =
+        editing.transport_mode === 'ssh_bastion'
+          ? {
+              enabled: true,
+              host: (editing.bastion?.host || '').trim(),
+              port: parsedEditPort,
+              username: (editing.bastion?.username || '').trim() || 'root',
+              password: editing.bastion?.password || undefined,
+              private_key_pem: editing.bastion?.private_key_pem?.trim() || undefined,
+              host_key_fingerprint: editing.bastion?.host_key_fingerprint?.trim() || undefined,
+            }
+          : { enabled: false, host: '', port: 22, username: '' }
       const payload: TopologyNode = {
         ...editing,
+        name: cleanName,
+        endpoint: cleanEndpoint,
         biz_codes: parseBizCodes(editBizCodesText),
-        bastion:
-          editing.transport_mode === 'ssh_bastion'
-            ? { ...(editing.bastion || { host: '', port: 22, username: 'root' }), enabled: true }
-            : { ...(editing.bastion || { host: '', port: 22, username: '' }), enabled: false },
+        bastion: cleanBastion,
       }
       const res = await api.updateNode(editing.id, payload)
-      notifyPublishOutcome(`节点「${editing.name}」配置已保存`, res.publish)
+      notifyPublishOutcome(`节点「${cleanName}」配置已保存`, res.publish)
       setEditing(null)
       await load()
       onRefresh()
@@ -377,6 +469,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
         setBusy(true)
         try {
           const res = await api.deleteNode(n.id)
+          setOnboarding((prev) => (prev?.node.id === n.id ? null : prev))
           notifyPublishOutcome(`节点「${n.name}」已从拓扑中移除`, res.publish)
           await load()
           onRefresh()
@@ -460,7 +553,23 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
 
   return (
     <div>
-      {onboarding && onboardingNode && (
+      {isGraphMode && (
+        <div className="page-mode-bar">
+          <div className="page-mode-bar-main">
+            <span className="badge badge-cyan">GraphSync</span>
+            <span className="page-mode-bar-text" title="新增/编辑/移除节点及自由拖拽连线请在「拓扑与监控大屏」的画布编排模式中原子发布；本页提供全部节点的集中巡检、连通性探测与暂停/恢复控制。">
+              节点增删与拖拽连线请在拓扑画布编排并原子发布；本页提供全网节点巡检、探测与启停控制
+            </span>
+          </div>
+          {onNavigate && (
+            <button type="button" className="btn btn-sm btn-primary page-mode-bar-cta" onClick={() => onNavigate('overview')}>
+              <Network size={13} /> 前往拓扑画布编排
+            </button>
+          )}
+        </div>
+      )}
+
+      {!isGraphMode && onboarding && onboardingNode && (
         <section className="card operation-onboarding" aria-label="节点接入进度">
           <div className="card-header">
             <strong>接入进度 · {onboardingNode.name}</strong>
@@ -495,6 +604,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
       <ConfigPublishBanner
         publishReport={publishReport}
         retrying={retryingPublish}
+        canWrite={canWrite}
         onRetry={handleSyncConfigAll}
         onDismiss={() => setPublishReport(null)}
       />
@@ -505,11 +615,11 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
             <Server size={17} color="var(--primary-bright)" />
             <span>已接入节点清单 ({filteredNodes.length} / {nodes.length} 台)</span>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="card-toolbar">
             <div className="search-box">
               <Search size={14} />
               <input
-                placeholder="搜索节点名 / ID / IP / 数据库..."
+                placeholder="搜索名称 / ID / 地址..."
                 value={search}
                 onChange={(e) => {
                   setSearch(e.target.value)
@@ -535,28 +645,35 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
             <a className="btn btn-sm" href={getOnboardingDocsUrl()} target="_blank" rel="noreferrer">
               <Rocket size={13} /> 上线步骤与 SQL
             </a>
-            <button className="btn btn-sm" disabled={busy} onClick={handleSyncConfigAll}>
-              <RefreshCw size={13} className={busy ? 'spin' : ''} /> 推送配置至全网
-            </button>
-            <button className="btn btn-primary btn-sm" onClick={openAddDrawer}>
-              <Plus size={14} /> 新增下级节点
-            </button>
+            {canWrite && (
+              <button className="btn btn-sm" disabled={busy} onClick={handleSyncConfigAll}>
+                <RefreshCw size={13} className={busy ? 'spin' : ''} /> 推送配置至全网
+              </button>
+            )}
+            {!isGraphMode && canWrite && (
+              <button className="btn btn-primary btn-sm" onClick={openAddDrawer}>
+                <Plus size={14} /> 新增下级节点
+              </button>
+            )}
           </div>
         </div>
         <div className="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>层级与名称</th>
+                <th>{isGraphMode ? '节点与业务角色' : '层级与名称'}</th>
                 <th>节点访问地址</th>
-                <th>与上级通信方式</th>
+                <th>{isGraphMode ? '隔离区与子图分组' : '与上级通信方式'}</th>
                 <th>数据库与捕获方式</th>
-                <th>容灾旁路</th>
+                <th>{isGraphMode ? '仲裁权重' : '容灾旁路'}</th>
                 <th>运行状态</th>
-                <th>操作</th>
+                <th className="col-actions">操作</th>
               </tr>
             </thead>
-            <tbody>
+            <tbody
+              key={loading && nodes.length === 0 ? 'skeleton' : `nodes-${dataSeq}-p${safePage}`}
+              className={loading && nodes.length > 0 ? 'data-loading-dim' : loading ? undefined : 'data-fade-in-flat'}
+            >
               {loading && nodes.length === 0 ? (
                 <TableSkeleton rows={4} cols={7} />
               ) : filteredNodes.length === 0 ? (
@@ -568,14 +685,33 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                   </td>
                 </tr>
               ) : (
-                pagedNodes.map((n) => (
+                pagedNodes.map((n) => {
+                  const gNode = isGraphMode ? graphState?.live?.graph?.nodes?.[n.id] : undefined
+                  const gGroup = gNode?.group_id ? graphState?.live?.graph?.groups?.[gNode.group_id] : undefined
+                  const isControlPlane = isGraphMode && graphState?.live?.graph?.control_plane_node_id === n.id
+                  return (
                   <tr key={n.id}>
                     <td>
-                      <div style={{ paddingLeft: n.level * 18, display: 'flex', alignItems: 'center', gap: 8 }}>
-                        {n.level > 0 && <span style={{ color: 'var(--text-muted)' }}>└</span>}
-                        <span className={`badge ${levelBadgeClass(n.level)}`}>{levelLabel(n.level)}</span>
-                        <div>
-                          <div style={{ fontWeight: 600 }}>{n.name}</div>
+                      <div style={{ paddingLeft: isGraphMode ? 0 : n.level * 18, display: 'flex', alignItems: 'center', gap: 8 }}>
+                        {!isGraphMode && n.level > 0 && <span style={{ color: 'var(--text-muted)' }}>└</span>}
+                        {isGraphMode ? (
+                          <span className={`badge ${isControlPlane ? 'badge-blue' : 'badge-purple'}`}>
+                            {GRAPH_NODE_ROLE_LABELS[gNode?.role || n.role] || gNode?.role || n.role || '节点'}
+                          </span>
+                        ) : (
+                          <span className={`badge ${levelBadgeClass(n.level)}`}>{levelLabel(n.level)}</span>
+                        )}
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span className="cell-ellipsis" style={{ maxWidth: 185 }} title={n.name}>
+                              {n.name}
+                            </span>
+                            {isControlPlane && (
+                              <span className="badge badge-cyan" style={{ fontSize: 10 }}>
+                                控制面
+                              </span>
+                            )}
+                          </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 1 }}>
                             <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                               {n.id}
@@ -594,39 +730,60 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                         </div>
                       </div>
                     </td>
-                    <td className="mono" style={{ fontSize: 12, color: 'var(--text-primary)' }}>
-                      {n.endpoint || '-'}
+                    <td className="mono cell-nowrap" style={{ fontSize: 12, color: 'var(--text-primary)' }}>
+                      <span className="cell-ellipsis" style={{ maxWidth: 192 }} title={n.endpoint || '-'}>
+                        {n.endpoint || '-'}
+                      </span>
                     </td>
                     <td>
-                      <span className="badge badge-purple">{transportLabel(n.transport_mode, true)}</span>
-                      {n.bastion?.enabled && (
-                        <div className="mono" style={{ fontSize: 11, color: 'var(--cyan)', marginTop: 2 }}>
-                          跳板机：{n.bastion.username}@{n.bastion.host}:{n.bastion.port}
+                      {isGraphMode ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3, alignItems: 'flex-start' }}>
+                          <span className="badge badge-slate">Zone: {gNode?.network_zone || 'default'}</span>
+                          {gGroup && (
+                            <span
+                              className="badge badge-purple badge-ellipsis"
+                              style={{ fontSize: 10.5, maxWidth: 168 }}
+                              title={gGroup.name}
+                            >
+                              <span>{gGroup.name}</span>
+                            </span>
+                          )}
                         </div>
+                      ) : (
+                        <>
+                          <span className="badge badge-purple">{transportLabel(n.transport_mode, true)}</span>
+                          {n.bastion?.enabled && (
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--cyan)', marginTop: 2 }}>
+                              跳板机：{n.bastion.username}@{n.bastion.host}:{n.bastion.port}
+                            </div>
+                          )}
+                        </>
                       )}
                     </td>
-                    <td style={{ fontSize: 12.5 }}>
+                    <td className="cell-nowrap" style={{ fontSize: 12.5 }}>
                       <div>
-                        {driverLabel(n.db.driver)}
-                        {n.db.schema && (
+                        {driverLabel(n.db?.driver)}
+                        {n.db?.schema && (
                           <span className="badge badge-slate" style={{ marginLeft: 5, fontSize: 10.5 }}>
                             schema: {n.db.schema}
                           </span>
                         )}
                       </div>
                       <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {captureLabel(n.db.capture_mode)}
-                        {n.db.meta_db && ` · 独立边车库: ${n.db.meta_db}`}
+                        {captureLabel(n.db?.capture_mode)}
+                        {n.db?.meta_db && ` · 独立边车库: ${n.db.meta_db}`}
                       </div>
                     </td>
-                    <td>
-                      {n.allow_direct_failover ? (
+                    <td className="cell-nowrap">
+                      {isGraphMode ? (
+                        <span className="badge badge-blue mono">P{gNode?.priority ?? 50}</span>
+                      ) : n.allow_direct_failover ? (
                         <span className="badge badge-green">已开启</span>
                       ) : (
                         <span className="badge badge-slate">未开启</span>
                       )}
                     </td>
-                    <td>
+                    <td className="cell-nowrap">
                       {(() => {
                         const st = resolveNodeStatus(n)
                         return (
@@ -639,7 +796,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                             </span>
                             {st === 'unreachable' && (
                               <div
-                                style={{ fontSize: 11, color: '#fda4af', marginTop: 3, maxWidth: 210 }}
+                                style={{ fontSize: 11, color: '#fda4af', marginTop: 3, maxWidth: 210, whiteSpace: 'normal' }}
                                 title={n.probe_error || ''}
                               >
                                 {formatProbeError(n.probe_error)}
@@ -647,7 +804,7 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                             )}
                             {st === 'policy_restricted' && (
                               <div
-                                style={{ fontSize: 11, color: '#c4b5fd', marginTop: 3, maxWidth: 220 }}
+                                style={{ fontSize: 11, color: '#c4b5fd', marginTop: 3, maxWidth: 220, whiteSpace: 'normal' }}
                                 title={n.probe_error || ''}
                               >
                                 受跨级网络策略限制未探测（不代表故障）
@@ -657,27 +814,56 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                         )
                       })()}
                     </td>
-                    <td>
+                    <td className="col-actions">
                       {(() => {
                         const st = resolveNodeStatus(n)
                         const configuredOnline = isNodeConfiguredOnline(n)
                         const isProbing = probingId === n.id
+                        if (!canWrite) {
+                          return <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>只读</span>
+                        }
+                        if (isGraphMode) {
+                          return (
+                            <div className="row-actions">
+                              <button
+                                className="btn btn-sm"
+                                disabled={busy || !!probingId}
+                                onClick={() => handleProbe(n)}
+                              >
+                                <Radar size={12} className={isProbing ? 'spin' : ''} /> {isProbing ? '探测中...' : '探测'}
+                              </button>
+                              {!isControlPlane && (
+                                <button
+                                  className={`btn btn-sm ${configuredOnline ? 'btn-warning' : 'btn-success'}`}
+                                  disabled={busy || isProbing}
+                                  onClick={() => requestToggle(n)}
+                                >
+                                  <Power size={12} /> {configuredOnline ? '暂停' : '恢复'}
+                                </button>
+                              )}
+                            </div>
+                          )
+                        }
                         return (
-                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <div className="row-actions">
                             <button
                               className="btn btn-sm"
                               onClick={() => {
                                 setEditBizCodesText((n.biz_codes || []).join(', '))
+                                setEditBastionPortText(String(n.bastion?.port ?? 22))
                                 setEditing({
                                   ...n,
                                   db: { ...n.db },
                                   bastion: {
+                                    ...n.bastion,
                                     enabled: n.bastion?.enabled ?? false,
                                     host: n.bastion?.host ?? '',
                                     port: n.bastion?.port ?? 22,
                                     username: n.bastion?.username ?? 'root',
-                                    password: n.bastion?.password,
-                                    private_key_path: n.bastion?.private_key_path,
+                                    password: '',
+                                    private_key_pem: '',
+                                    private_key_path: undefined,
+                                    known_hosts_path: undefined,
                                   },
                                 })
                               }}
@@ -727,7 +913,8 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                       })()}
                     </td>
                   </tr>
-                ))
+                  )
+                })
               )}
             </tbody>
           </table>
@@ -749,7 +936,10 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
       {/* Add Node Drawer */}
       <Drawer
         open={addOpen}
-        onClose={() => setAddOpen(false)}
+        onClose={() => {
+          if (!busy) setAddOpen(false)
+        }}
+        closeDisabled={busy}
         title="新增下级节点"
         subtitle="支持一级、二级及任意多级子节点动态挂载，保存后自动热同步至全网"
         width={680}
@@ -955,10 +1145,12 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                 <div className="field">
                   <label>SSH 端口</label>
                   <input
-                    className="input"
-                    type="number"
+                    className="input mono"
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="22"
                     value={draft.bastion_port}
-                    onChange={(e) => setDraft({ ...draft, bastion_port: Number(e.target.value) || 22 })}
+                    onChange={(e) => setDraft({ ...draft, bastion_port: e.target.value })}
                   />
                 </div>
                 <div className="field">
@@ -969,13 +1161,23 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                     onChange={(e) => setDraft({ ...draft, bastion_username: e.target.value })}
                   />
                 </div>
+                <div className="field" style={{ gridColumn: '1 / -1' }}>
+                  <label>SSH 私钥内容（PEM 内联·仅写入不回显；本地路径请在节点 YAML 配置）</label>
+                  <textarea
+                    className="input mono"
+                    rows={2}
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                    value={draft.bastion_private_key_pem}
+                    onChange={(e) => setDraft({ ...draft, bastion_private_key_pem: e.target.value })}
+                  />
+                </div>
                 <div className="field">
-                  <label>私钥文件路径（推荐）</label>
+                  <label>主机公钥指纹 SHA256（可选·防 MITM）</label>
                   <input
-                    className="input"
-                    placeholder="/root/.ssh/id_ed25519"
-                    value={draft.bastion_private_key_path}
-                    onChange={(e) => setDraft({ ...draft, bastion_private_key_path: e.target.value })}
+                    className="input mono"
+                    placeholder="SHA256:..."
+                    value={draft.bastion_host_key_fingerprint}
+                    onChange={(e) => setDraft({ ...draft, bastion_host_key_fingerprint: e.target.value })}
                   />
                 </div>
                 <div className="field">
@@ -1009,7 +1211,10 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
       {/* Edit Node Drawer */}
       <Drawer
         open={!!editing}
-        onClose={() => setEditing(null)}
+        onClose={() => {
+          if (!busy) setEditing(null)
+        }}
+        closeDisabled={busy}
         title={editing ? `编辑节点配置：${editing.name}` : '编辑节点'}
         subtitle={editing ? `节点标识：${editing.id} · ${levelLabel(editing.level)}` : undefined}
         width={680}
@@ -1175,15 +1380,12 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                   <div className="field">
                     <label>SSH 端口</label>
                     <input
-                      className="input"
-                      type="number"
-                      value={editing.bastion?.port || 22}
-                      onChange={(e) =>
-                        setEditing({
-                          ...editing,
-                          bastion: { ...editing.bastion, enabled: true, port: Number(e.target.value) || 22 },
-                        })
-                      }
+                      className="input mono"
+                      type="text"
+                      inputMode="numeric"
+                      placeholder="22"
+                      value={editBastionPortText}
+                      onChange={(e) => setEditBastionPortText(e.target.value)}
                     />
                   </div>
                   <div className="field">
@@ -1199,16 +1401,42 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>私钥路径</label>
-                    <input
-                      className="input"
-                      placeholder="/root/.ssh/id_ed25519"
-                      value={editing.bastion?.private_key_path || ''}
+                  <div className="field" style={{ gridColumn: '1 / -1' }}>
+                    <label>
+                      SSH 私钥内容（PEM 内联·留空保留原值）
+                      {editing.bastion?.has_private_key && (
+                        <span className="badge badge-green" style={{ marginLeft: 6, fontSize: 10 }}>
+                          已配置私钥
+                        </span>
+                      )}
+                    </label>
+                    <textarea
+                      className="input mono"
+                      rows={2}
+                      placeholder={
+                        editing.bastion?.has_private_key
+                          ? '留空将保留已保存的跳板机私钥（本地路径请在节点 YAML 配置）'
+                          : '-----BEGIN OPENSSH PRIVATE KEY-----'
+                      }
+                      value={editing.bastion?.private_key_pem || ''}
                       onChange={(e) =>
                         setEditing({
                           ...editing,
-                          bastion: { ...editing.bastion, enabled: true, private_key_path: e.target.value },
+                          bastion: { ...editing.bastion, enabled: true, private_key_pem: e.target.value },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>主机公钥指纹 SHA256（可选·防 MITM）</label>
+                    <input
+                      className="input mono"
+                      placeholder="SHA256:..."
+                      value={editing.bastion?.host_key_fingerprint || ''}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          bastion: { ...editing.bastion, enabled: true, host_key_fingerprint: e.target.value },
                         })
                       }
                     />
@@ -1257,14 +1485,16 @@ export const NodesPage: React.FC<Props> = React.memo(({ overview, runtime, onRef
       </Drawer>
 
       {bootstrapTarget && (
-        <BootstrapDialog
-          sources={enrichedNodes.filter((n) => n.id !== bootstrapTarget.id && resolveNodeStatus(n) === 'online')}
-          targets={enrichedNodes.filter((n) => n.id === bootstrapTarget.id && resolveNodeStatus(n) === 'online')}
-          preferredSource={runtime?.node_id || enrichedNodes.find((n) => n.level === 0)?.id}
-          onClose={() => setBootstrapTarget(null)}
-          onRefresh={onRefresh}
-          onComplete={() => setOnboarding((prev) => prev?.node.id === bootstrapTarget.id ? { ...prev, initialized: true } : prev)}
-        />
+        <React.Suspense fallback={null}>
+          <BootstrapDialog
+            sources={enrichedNodes.filter((n) => n.id !== bootstrapTarget.id && resolveNodeStatus(n) === 'online')}
+            targets={enrichedNodes.filter((n) => n.id === bootstrapTarget.id && resolveNodeStatus(n) === 'online')}
+            preferredSource={runtime?.node_id || enrichedNodes.find((n) => n.level === 0)?.id}
+            onClose={() => setBootstrapTarget(null)}
+            onRefresh={onRefresh}
+            onComplete={() => setOnboarding((prev) => prev?.node.id === bootstrapTarget.id ? { ...prev, initialized: true } : prev)}
+          />
+        </React.Suspense>
       )}
 
       <ConfirmDialog

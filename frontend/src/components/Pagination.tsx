@@ -51,12 +51,13 @@ export const Pagination: React.FC<PaginationProps> = ({
 }) => {
   if (total <= 0) return null
 
+  const safePageSize = Math.max(1, pageSize)
   const effectiveTotal =
     typeof maxBrowsableTotal === 'number' && maxBrowsableTotal > 0 ? Math.min(total, maxBrowsableTotal) : total
-  const totalPages = Math.max(1, Math.ceil(effectiveTotal / Math.max(1, pageSize)))
+  const totalPages = Math.max(1, Math.ceil(effectiveTotal / safePageSize))
   const safePage = Math.min(Math.max(1, page), totalPages)
-  const startIdx = (safePage - 1) * pageSize + 1
-  const endIdx = Math.min(safePage * pageSize, total)
+  const startIdx = (safePage - 1) * safePageSize + 1
+  const endIdx = Math.min(safePage * safePageSize, effectiveTotal)
   const pageButtons = buildPageNumbers(safePage, totalPages)
 
   return (
@@ -85,6 +86,7 @@ export const Pagination: React.FC<PaginationProps> = ({
               className="select pagination-select"
               value={pageSize}
               disabled={loading}
+              aria-label="每页显示条数"
               onChange={(e) => onPageSizeChange(Number(e.target.value))}
             >
               {pageSizeOptions.map((opt) => (
@@ -118,6 +120,7 @@ export const Pagination: React.FC<PaginationProps> = ({
                 type="button"
                 className={`btn btn-sm pagination-num ${item === safePage ? 'btn-primary' : ''}`}
                 disabled={loading || item === safePage}
+                aria-current={item === safePage ? 'page' : undefined}
                 onClick={() => onPageChange(item)}
               >
                 {item}

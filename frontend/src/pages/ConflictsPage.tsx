@@ -6,10 +6,12 @@ import {
   ChevronDown,
   ChevronRight,
   GitMerge,
+  HelpCircle,
   RefreshCw,
   Search,
 } from 'lucide-react'
 import { api, ConflictItem, QueryCoverage, TopologyNode } from '../api/client'
+import { HoverTip } from '../components/HoverTip'
 import { LoadingBanner } from '../components/Loading'
 import { ConfirmDialog, ConfirmOptions } from '../components/Modal'
 import { Pagination } from '../components/Pagination'
@@ -21,6 +23,7 @@ import {
   conflictStrategyLabel,
   displayNodeName,
   formatHLCString,
+  GRAPH_NODE_ROLE_LABELS,
   levelLabel,
   resolutionLabel,
   ToastType,
@@ -28,6 +31,8 @@ import {
 
 interface Props {
   context: NavigationContext
+  mode?: 'tree' | 'graph'
+  canWrite?: boolean
   onRefresh: () => void
   notify: (msg: string, type?: ToastType) => void
 }
@@ -35,25 +40,53 @@ interface Props {
 const STATUS_TABS = ['ALL', 'PENDING', 'AUTO_RESOLVED', 'RESOLVED'] as const
 const FEDERATED_WINDOW_CAP = 1000
 
-function buildInitialMergeDraft(c: ConflictItem): Record<string, string> {
+interface MergeFieldDraft {
+  value: string
+  isNull: boolean
+}
+
+function serializeSnapshotValue(val: unknown): string {
+  if (val === null || val === undefined) return ''
+  return typeof val === 'object' ? JSON.stringify(val) : String(val)
+}
+
+function buildInitialMergeDraft(c: ConflictItem): Record<string, MergeFieldDraft> {
   const keys = Array.from(
     new Set([...Object.keys(c.local_data || {}), ...Object.keys(c.remote_data || {})]),
   )
-  const out: Record<string, string> = {}
+  const out: Record<string, MergeFieldDraft> = {}
   for (const k of keys) {
     const val = c.local_data?.[k] !== undefined ? c.local_data[k] : c.remote_data?.[k]
-    out[k] = val === null || val === undefined ? '' : String(val)
+    out[k] = {
+      value: serializeSnapshotValue(val),
+      isNull: val === null || val === undefined,
+    }
   }
   return out
 }
 
-export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, context }) => {
+function formatSnapshotCell(val: unknown): string {
+  if (val === null || val === undefined) return 'NULL'
+  return serializeSnapshotValue(val)
+}
+
+function valuesDiffer(a: unknown, b: unknown): boolean {
+  const aNull = a === null || a === undefined
+  const bNull = b === null || b === undefined
+  if (aNull !== bNull) return true
+  if (aNull && bNull) return false
+  return serializeSnapshotValue(a) !== serializeSnapshotValue(b)
+}
+
+export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, context, mode, canWrite = true }) => {
+  const isGraphMode = mode === 'graph'
   const [items, setItems] = useState<ConflictItem[]>([])
   const [total, setTotal] = useState(0)
   const [pendingTotal, setPendingTotal] = useState(0)
   const [coverage, setCoverage] = useState<QueryCoverage | null>(null)
   const [nodes, setNodes] = useState<TopologyNode[]>([])
   const [loading, setLoading] = useState(true)
+  const [dataSeq, setDataSeq] = useState(0)
 
   const [filter, setFilter] = useState<string>('ALL')
   const [nodeFilter, setNodeFilter] = useState(context.nodeId || 'ALL')
@@ -64,7 +97,7 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
 
   const [onlyDiffFields, setOnlyDiffFields] = useState(false)
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({})
-  const [mergeDrafts, setMergeDrafts] = useState<Record<string, Record<string, string>>>({})
+  const [mergeDrafts, setMergeDrafts] = useState<Record<string, Record<string, MergeFieldDraft>>>({})
   const mergeBaselines = useRef(new Map<string, string>())
   const [confirmState, setConfirmState] = useState<{
     options: ConfirmOptions
@@ -73,21 +106,34 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
   const [busy, setBusy] = useState(false)
 
   const reqSeqRef = useRef(0)
+  const prevSearchRef = useRef('')
   const nodeNameMap = useMemo(() => buildNodeNameMap(nodes), [nodes])
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setDebouncedSearch(searchInput.trim())
+      const trimmed = searchInput.trim()
+      if (trimmed !== prevSearchRef.current) {
+        prevSearchRef.current = trimmed
+        setDebouncedSearch(trimmed)
+        setPage(1)
+      }
     }, 280)
     return () => window.clearTimeout(timer)
   }, [searchInput])
 
-  // Load topology nodes once on mount
+  // Load topology nodes once on mount and invalidate in-flight conflict loads on unmount
   useEffect(() => {
+    let active = true
     api
       .listNodes()
-      .then((res) => setNodes(res.nodes || []))
+      .then((res) => {
+        if (active) setNodes(res.nodes || [])
+      })
       .catch(() => {})
+    return () => {
+      active = false
+      reqSeqRef.current++
+    }
   }, [])
 
   const loadConflicts = useCallback(
@@ -114,8 +160,15 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
         ])
         if (seq !== reqSeqRef.current) return
         const list = cRes.conflicts || []
+        const nextTotal = typeof cRes.total === 'number' ? cRes.total : list.length
+        if (list.length === 0 && pg > 1) {
+          const maxPg = nextTotal > 0 ? Math.max(1, Math.ceil(nextTotal / ps)) : 1
+          setPage(Math.min(pg - 1, maxPg))
+          return
+        }
         setItems(list)
-        setTotal(typeof cRes.total === 'number' ? cRes.total : list.length)
+        setDataSeq((n) => n + 1)
+        setTotal(nextTotal)
         setPendingTotal(typeof cRes.pending_total === 'number' ? cRes.pending_total : 0)
         setCoverage(cRes.coverage || null)
         if (nRes) setNodes(nRes.nodes || [])
@@ -169,7 +222,6 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
 
   const handleSearchChange = (val: string) => {
     setSearchInput(val)
-    setPage(1)
   }
 
   const handlePageSizeChange = (nextSize: number) => {
@@ -206,21 +258,40 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
     })
   }
 
-  const setMergeField = (conflictKey: string, field: string, value: string) => {
+  const setMergeField = (conflictKey: string, field: string, value: string, isNull = false) => {
     setMergeDrafts((prev) => ({
       ...prev,
-      [conflictKey]: { ...(prev[conflictKey] || {}), [field]: value },
+      [conflictKey]: { ...(prev[conflictKey] || {}), [field]: { value, isNull } },
     }))
   }
 
-  const coerceMergedData = (c: ConflictItem, draft: Record<string, string>): Record<string, unknown> => {
+  const coerceMergedData = (c: ConflictItem, draft: Record<string, MergeFieldDraft>): Record<string, unknown> => {
     const out: Record<string, unknown> = {}
-    for (const [k, raw] of Object.entries(draft)) {
+    for (const [k, entry] of Object.entries(draft)) {
+      if (entry.isNull) {
+        out[k] = null
+        continue
+      }
+      const raw = entry.value
+      const trimmed = raw.trim()
       const ref = c.local_data?.[k] ?? c.remote_data?.[k]
-      if (typeof ref === 'number' && raw !== '' && !Number.isNaN(Number(raw))) {
-        out[k] = Number(raw)
+      if (typeof ref === 'number' && trimmed !== '') {
+        const num = Number(trimmed)
+        const digits = trimmed.match(/\d/g)?.length ?? 0
+        if (Number.isFinite(num) && (Number.isSafeInteger(num) || (!Number.isInteger(num) && digits <= 15))) {
+          out[k] = num
+        } else {
+          out[k] = trimmed
+        }
       } else if (typeof ref === 'boolean') {
-        out[k] = raw === 'true' || raw === '1'
+        const lower = trimmed.toLowerCase()
+        out[k] = lower === 'true' || lower === '1'
+      } else if (typeof ref === 'object' && ref !== null) {
+        try {
+          out[k] = JSON.parse(raw)
+        } catch {
+          throw new Error(`字段「${k}」需要合法的 JSON 格式，请检查语法后再提交`)
+        }
       } else {
         out[k] = raw
       }
@@ -277,11 +348,6 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
 
   return (
     <div>
-      <div className="page-tip">
-        <strong>逐字段交互合并说明：</strong>
-        对待人工处理的冲突，您既可以一键选择「保留本节点」或「采纳远端」，也可以<strong>直接点击对比表格中的“本地值”或“远端值”单元格</strong>，或直接在右侧「最终合并值」输入框中手动修订后，点击「提交自定义合并」广播全网收敛。已收敛的历史记录默认折叠为摘要行，点击卡片标题即可随时展开字段对比。
-      </div>
-
       <div className="card">
         <div className="card-header">
           <div className="card-title">
@@ -289,56 +355,79 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
             <span>
               冲突审计记录与人工仲裁（
               {coverage && !coverage.complete
-                ? `已查询 ${coverage.queried_nodes}/${coverage.requested_nodes} 个节点，可达节点共 ${total.toLocaleString()} 条`
+                ? `已查询 ${coverage.queried_nodes}/${coverage.requested_nodes} 节点，共 ${total.toLocaleString()} 条`
                 : `共 ${total.toLocaleString()} 条`}
               ）
             </span>
+            <HoverTip
+              preferPlacement="bottom"
+              maxWidth={380}
+              content={
+                <div className="tip-card">
+                  <div className="tip-card-title">逐字段交互合并说明</div>
+                  <p className="tip-card-desc">
+                    对待人工处理的冲突，可一键「保留本节点」或「采纳远端」，也可<strong>直接点击“本地值”或“远端值”单元格</strong>或在右侧手动编辑后点击「提交自定义合并」广播全网收敛。历史记录默认折叠为摘要行，点击标题即可展开。
+                  </p>
+                </div>
+              }
+            >
+              <span className="title-help-btn" aria-label="冲突仲裁说明">
+                <HelpCircle size={12} />
+              </span>
+            </HoverTip>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="card-toolbar">
             <div className="search-box">
               <Search size={14} />
               <input
-                placeholder="服务端搜索表名 / 主键 / 冲突ID..."
+                placeholder="搜索表名 / 主键 / ID..."
                 value={searchInput}
                 onChange={(e) => handleSearchChange(e.target.value)}
               />
             </div>
             <ThemeSelect
               className="select"
-              style={{ width: 165 }}
+              style={{ width: 158 }}
               value={nodeFilter}
               onChange={(e) => handleNodeChange(e.target.value)}
             >
               <option value="ALL">全部节点冲突</option>
               {nodes.map((n) => (
                 <option key={n.id} value={n.id}>
-                  {levelLabel(n.level)} · {n.name}
+                  {isGraphMode ? GRAPH_NODE_ROLE_LABELS[n.role] || n.id : levelLabel(n.level)} · {n.name}
                 </option>
               ))}
             </ThemeSelect>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              <input
-                type="checkbox"
-                checked={onlyDiffFields}
-                onChange={(e) => setOnlyDiffFields(e.target.checked)}
-              />
-              仅看差异字段
-            </label>
+            <div className="segmented" role="tablist" aria-label="冲突状态筛选">
+              {STATUS_TABS.map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === st}
+                  className={`segmented-btn ${filter === st ? 'active' : ''}`}
+                  onClick={() => handleFilterChange(st)}
+                >
+                  {CONFLICT_STATUS_LABELS[st]}
+                  {st === 'PENDING' && pendingTotal > 0 ? ` (${pendingTotal})` : ''}
+                </button>
+              ))}
+            </div>
             {items.length > 0 && (
-              <button className="btn btn-sm" onClick={toggleAllOnPage}>
-                {hasCollapsedOnPage ? '展开本页全部' : '折叠已处理'}
-              </button>
+              <>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--text-secondary)' }}>
+                  <input
+                    type="checkbox"
+                    checked={onlyDiffFields}
+                    onChange={(e) => setOnlyDiffFields(e.target.checked)}
+                  />
+                  仅看差异
+                </label>
+                <button className="btn btn-sm" onClick={toggleAllOnPage}>
+                  {hasCollapsedOnPage ? '展开全部' : '折叠已处理'}
+                </button>
+              </>
             )}
-            {STATUS_TABS.map((st) => (
-              <button
-                key={st}
-                className={`btn btn-sm ${filter === st ? 'btn-primary' : ''}`}
-                onClick={() => handleFilterChange(st)}
-              >
-                {CONFLICT_STATUS_LABELS[st]}
-                {st === 'PENDING' && pendingTotal > 0 ? ` (${pendingTotal})` : ''}
-              </button>
-            ))}
             <button
               className="btn btn-sm"
               disabled={loading}
@@ -359,8 +448,10 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
         <div className="card-body">
           {loading ? (
             <LoadingBanner text="正在按条件分页拉取冲突审计记录与待仲裁队列..." />
-          ) : items.length === 0 ? (
-            <div className="empty-state">
+          ) : (
+            <div key={`conflicts-${dataSeq}`} className="data-stagger-list">
+              {items.length === 0 ? (
+                <div className="empty-state">
               {coverage && !coverage.complete ? (
                 <>
                   <AlertTriangle size={32} color="var(--warning)" />
@@ -391,11 +482,9 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                   ...Object.keys(c.merged_data || {}),
                 ]),
               ).sort()
-              const diffCount = allKeys.filter(
-                (k) => String(c.local_data?.[k] ?? '') !== String(c.remote_data?.[k] ?? ''),
-              ).length
+              const diffCount = allKeys.filter((k) => valuesDiffer(c.local_data?.[k], c.remote_data?.[k])).length
               const visibleKeys = onlyDiffFields
-                ? allKeys.filter((k) => String(c.local_data?.[k] ?? '') !== String(c.remote_data?.[k] ?? ''))
+                ? allKeys.filter((k) => valuesDiffer(c.local_data?.[k], c.remote_data?.[k]))
                 : allKeys
 
               return (
@@ -422,11 +511,23 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      {expanded ? (
-                        <ChevronDown size={15} color="var(--text-muted)" />
-                      ) : (
-                        <ChevronRight size={15} color="var(--text-muted)" />
-                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ padding: '2px 5px', minWidth: 26 }}
+                        aria-expanded={expanded}
+                        aria-label={expanded ? `收起冲突 ${c.table_name}[${c.pk_value}] 详情` : `展开冲突 ${c.table_name}[${c.pk_value}] 详情`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          toggleExpanded(c)
+                        }}
+                      >
+                        {expanded ? (
+                          <ChevronDown size={15} color="var(--text-muted)" />
+                        ) : (
+                          <ChevronRight size={15} color="var(--text-muted)" />
+                        )}
+                      </button>
                       <span
                         className={`badge ${
                           c.status === 'PENDING'
@@ -453,28 +554,32 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                     </div>
 
                     {c.status === 'PENDING' ? (
-                      <div
-                        style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button className="btn btn-sm" disabled={busy} onClick={() => requestResolve(c, 'KEEP_LOCAL')}>
-                          全部保留本节点
-                        </button>
-                        <button
-                          className="btn btn-sm btn-primary"
-                          disabled={busy}
-                          onClick={() => requestResolve(c, 'ACCEPT_REMOTE')}
+                      canWrite ? (
+                        <div
+                          style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}
+                          onClick={(e) => e.stopPropagation()}
                         >
-                          全部采纳远端
-                        </button>
-                        <button
-                          className="btn btn-sm btn-success"
-                          disabled={busy}
-                          onClick={() => requestResolve(c, 'CUSTOM_MERGE')}
-                        >
-                          <GitMerge size={12} /> 提交自定义合并
-                        </button>
-                      </div>
+                          <button className="btn btn-sm" disabled={busy} onClick={() => requestResolve(c, 'KEEP_LOCAL')}>
+                            全部保留本节点
+                          </button>
+                          <button
+                            className="btn btn-sm btn-primary"
+                            disabled={busy}
+                            onClick={() => requestResolve(c, 'ACCEPT_REMOTE')}
+                          >
+                            全部采纳远端
+                          </button>
+                          <button
+                            className="btn btn-sm btn-success"
+                            disabled={busy}
+                            onClick={() => requestResolve(c, 'CUSTOM_MERGE')}
+                          >
+                            <GitMerge size={12} /> 提交自定义合并
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="badge badge-slate">只读权限（待运维裁决）</span>
+                      )
                     ) : (
                       <span style={{ fontSize: 12, color: 'var(--success)', fontWeight: 600 }}>
                         处理结论：{resolutionLabel(c.resolution, nodeNameMap) || c.summary || '已收敛'}
@@ -501,22 +606,34 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                               </div>
                             </th>
                             <th style={{ width: '28%' }}>
-                              {c.status === 'PENDING' ? '最终合并值（点击左侧快选或直接编辑）' : '最终收敛结果'}
+                              {c.status === 'PENDING'
+                                ? canWrite
+                                  ? '最终合并值（点击左侧快选或直接编辑）'
+                                  : '最终合并值（只读）'
+                                : '最终收敛结果'}
                             </th>
                           </tr>
                         </thead>
                         <tbody>
                           {visibleKeys.map((k) => {
-                            const lv = String(c.local_data?.[k] ?? '')
-                            const rv = String(c.remote_data?.[k] ?? '')
-                            const mv = c.merged_data ? String(c.merged_data[k] ?? '') : '-'
-                            const diff = lv !== rv
-                            const pickedVal = draft[k] ?? ''
-                            const isPending = c.status === 'PENDING'
+                            const lRaw = c.local_data?.[k]
+                            const rRaw = c.remote_data?.[k]
+                            const lNull = lRaw === null || lRaw === undefined
+                            const rNull = rRaw === null || rRaw === undefined
+                            const lv = formatSnapshotCell(lRaw)
+                            const rv = formatSnapshotCell(rRaw)
+                            const mv = c.merged_data ? formatSnapshotCell(c.merged_data[k]) : '-'
+                            const diff = valuesDiffer(lRaw, rRaw)
+                            const picked = draft[k] || { value: '', isNull: false }
+                            const isPending = c.status === 'PENDING' && canWrite
                             const isPKField = c.pk_column
                               .split(',')
                               .map((s) => s.trim())
                               .includes(k)
+                            const matchesLocal =
+                              picked.isNull === lNull && (lNull || picked.value === serializeSnapshotValue(lRaw))
+                            const matchesRemote =
+                              picked.isNull === rNull && (rNull || picked.value === serializeSnapshotValue(rRaw))
 
                             return (
                               <tr key={k} className={diff ? 'diff-changed' : ''}>
@@ -531,34 +648,65 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                                 <td
                                   className={
                                     isPending && !isPKField
-                                      ? `merge-pick-cell ${pickedVal === lv && diff ? 'merge-pick-active' : ''}`
+                                      ? `merge-pick-cell ${matchesLocal && diff ? 'merge-pick-active' : ''}`
                                       : ''
                                   }
                                   title={isPending && !isPKField ? '点击采用本节点值' : undefined}
-                                  onClick={() => isPending && !isPKField && setMergeField(conflictKey, k, lv)}
+                                  onClick={() =>
+                                    isPending &&
+                                    !isPKField &&
+                                    setMergeField(conflictKey, k, serializeSnapshotValue(lRaw), lNull)
+                                  }
                                 >
-                                  {lv}
+                                  {lNull ? <span className="badge badge-slate" style={{ fontSize: 10 }}>NULL</span> : lv}
                                 </td>
                                 <td
                                   className={
                                     isPending && !isPKField
-                                      ? `merge-pick-cell ${pickedVal === rv && diff ? 'merge-pick-active' : ''}`
+                                      ? `merge-pick-cell ${matchesRemote && diff ? 'merge-pick-active' : ''}`
                                       : ''
                                   }
                                   title={isPending && !isPKField ? '点击采用远端值' : undefined}
-                                  onClick={() => isPending && !isPKField && setMergeField(conflictKey, k, rv)}
+                                  onClick={() =>
+                                    isPending &&
+                                    !isPKField &&
+                                    setMergeField(conflictKey, k, serializeSnapshotValue(rRaw), rNull)
+                                  }
                                 >
-                                  {rv}
+                                  {rNull ? <span className="badge badge-slate" style={{ fontSize: 10 }}>NULL</span> : rv}
                                 </td>
                                 <td>
                                   {isPending ? (
-                                    <input
-                                      className="input"
-                                      style={{ padding: '4px 8px', fontSize: 12.5 }}
-                                      disabled={isPKField}
-                                      value={pickedVal}
-                                      onChange={(e) => setMergeField(conflictKey, k, e.target.value)}
-                                    />
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                      <input
+                                        className="input"
+                                        style={{ padding: '4px 8px', fontSize: 12.5, flex: 1 }}
+                                        disabled={isPKField || picked.isNull}
+                                        placeholder={picked.isNull ? 'NULL' : ''}
+                                        value={picked.isNull ? '' : picked.value}
+                                        onChange={(e) => setMergeField(conflictKey, k, e.target.value, false)}
+                                      />
+                                      {!isPKField && (
+                                        <label
+                                          style={{
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: 3,
+                                            fontSize: 11,
+                                            color: 'var(--text-muted)',
+                                            whiteSpace: 'nowrap',
+                                            cursor: 'pointer',
+                                          }}
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={picked.isNull}
+                                            onChange={(e) => setMergeField(conflictKey, k, picked.value, e.target.checked)}
+                                          />
+                                          NULL
+                                        </label>
+                                      )}
+                                    </div>
                                   ) : (
                                     <span style={{ fontWeight: 600, color: 'var(--success)' }}>{mv}</span>
                                   )}
@@ -573,6 +721,8 @@ export const ConflictsPage: React.FC<Props> = React.memo(({ onRefresh, notify, c
                 </div>
               )
             })
+              )}
+            </div>
           )}
         </div>
         <Pagination
