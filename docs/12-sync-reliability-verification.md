@@ -1,8 +1,9 @@
 # TreeSync 同步可靠性整改验收报告
 
-**2026-12-04 · 对照 TS-DOC-10 · 验收对象为当前工作区（Git 基线 `0b66f19`，含未提交改动）**
+**TS-DOC-12 · 历史阶段验收报告 · 2026-12-04 ~ 2026-12-05（对照 TS-DOC-10，已收口归档）**  
+> 历史快照说明：本文前段记录 2026-12-04（基线 `0b66f19`）发现的 6 项反例，文末“2026-12-05 复验与收口”记录了相关缺陷的闭环修复；源码与文档链接已去除随重构漂移的行号锚点，最新系统状态请参见 [`docs/07-implementation-guide.md`](./07-implementation-guide.md)。
 
-**整改有实质进展，但“7/7 验收闭环”不成立。** 事件先到、配置后到的 HTTP 重启链路通过了补充验收。其余六个场景都至少有一个可复现的反例。影响最大的三项是在线修复覆盖已经提交的业务写入、旧复合主键删除事件删错行，以及缺口重建在目标仍缺行时报告已核对。建议暂缓放行活跃业务库自动修复、含歧义旧键的积压回放，以及依赖重建结果的自动核销。[原验收标准](10-sync-reliability-improvements.md#4-验收用例) · [实现文档中的完成声明](07-implementation-guide.md#L313)
+**整改有实质进展，但“7/7 验收闭环”不成立。** 事件先到、配置后到的 HTTP 重启链路通过了补充验收。其余六个场景都至少有一个可复现的反例。影响最大的三项是在线修复覆盖已经提交的业务写入、旧复合主键删除事件删错行，以及缺口重建在目标仍缺行时报告已核对。建议暂缓放行活跃业务库自动修复、含歧义旧键的积压回放，以及依赖重建结果的自动核销。[原验收标准](10-sync-reliability-improvements.md#4-验收用例) · [实现文档](07-implementation-guide.md)
 
 ## 七个场景的结果
 
@@ -20,13 +21,13 @@
 
 ### P1 · 缺少回执的后代被记为已生效
 
-在发布汇总入口模拟两个发布交错。根节点已接受 v3，随后拒绝待传播的 v2，分支保持 v1。传播函数在根节点出错后直接返回，没有向分支发送配置。报告仍把该分支写为 `applied`、生效版本 v2，并填入生效时间。汇总代码用目标版本和控制面当前时间补齐缺失回执。值班人员据此放量时，目标节点可能仍在执行旧规则。[传播的提前返回](../backend/internal/server/node_server.go#L1576) · [报告填充版本](../backend/internal/cluster/manager.go#L1566) · [报告填充时间](../backend/internal/cluster/manager.go#L1582)
+在发布汇总入口模拟两个发布交错。根节点已接受 v3，随后拒绝待传播的 v2，分支保持 v1。传播函数在根节点出错后直接返回，没有向分支发送配置。报告仍把该分支写为 `applied`、生效版本 v2，并填入生效时间。汇总代码用目标版本和控制面当前时间补齐缺失回执。值班人员据此放量时，目标节点可能仍在执行旧规则。[传播的提前返回](../backend/internal/server/node_server.go) · [报告填充版本](../backend/internal/cluster/manager.go) · [报告填充时间](../backend/internal/cluster/manager.go)
 
 **复验标准。** 收不到有效回执的后代显示“未确认”或“受上游失败阻断”。有历史回执时保留最后一次确认的版本与时间。只在收到与本次目标匹配的实际生效回执后累计成功节点。
 
 ### P1 · 归属收紧无法迁移已确认且未再更新的行
 
-先在 v1 下把 `ORD-1` 同步到华东并确认。华东离线期间，同一张表继续产生其他订单，随后把该部门的归属切到华西。保持 `ORD-1` 的业务内容不变，恢复后多轮同步，华东仍能查到该行，华西查不到。现有回归额外更新了 `ORD-1`，为撤回和重投提供了积压事件。当前撤回逻辑以待处理事件为入口，已经越过游标的副本不会因此被重新检查。旧事件不再匹配新行过滤条件时，也会直接被过滤。[现有回归中的额外更新](../backend/internal/cluster/batch3_reliability_test.go#L202) · [积压事件重路由](../backend/internal/engine/engine.go#L1618) · [行过滤分支](../backend/internal/engine/engine.go#L1875)
+先在 v1 下把 `ORD-1` 同步到华东并确认。华东离线期间，同一张表继续产生其他订单，随后把该部门的归属切到华西。保持 `ORD-1` 的业务内容不变，恢复后多轮同步，华东仍能查到该行，华西查不到。现有回归额外更新了 `ORD-1`，为撤回和重投提供了积压事件。当前撤回逻辑以待处理事件为入口，已经越过游标的副本不会因此被重新检查。旧事件不再匹配新行过滤条件时，也会直接被过滤。[现有回归中的额外更新](../backend/internal/cluster/batch3_reliability_test.go) · [积压事件重路由](../backend/internal/engine/engine.go) · [行过滤分支](../backend/internal/engine/engine.go)
 
 **复验标准。** 发布收紧规则时能定位受影响的存量行，从旧范围撤回，并向新增范围补齐。用同一批订单分别覆盖有积压、无积压和已被新过滤条件排除的情况，最后独立查询新旧两端。
 
@@ -34,21 +35,21 @@
 
 ### P1 · 重建报告已核对时，目标仍可能缺行
 
-先登记一条涉及两张表的缺口，源、目标业务数据最初一致。第一张表核对后暂停任务，在权威源的这张表插入一行并完成 CDC 采集，再续跑第二张表。任务返回 `VERIFIED`、`current_state_verified=true`，此时从目标业务表仍查不到新增行。续跑会跳过所有已完成表。本例两表核对时均无需修复，末尾的同步也直接跳过。有修复时仅触发限时同步，完成条件同样没有检查增量是否追到指定位置。[任务进度字段](../backend/internal/model/events.go#L156) · [续跑跳过已完成表](../backend/internal/cluster/manager.go#L2887) · [任务完成条件](../backend/internal/cluster/manager.go#L2943)
+先登记一条涉及两张表的缺口，源、目标业务数据最初一致。第一张表核对后暂停任务，在权威源的这张表插入一行并完成 CDC 采集，再续跑第二张表。任务返回 `VERIFIED`、`current_state_verified=true`，此时从目标业务表仍查不到新增行。续跑会跳过所有已完成表。本例两表核对时均无需修复，末尾的同步也直接跳过。有修复时仅触发限时同步，完成条件同样没有检查增量是否追到指定位置。[任务进度字段](../backend/internal/model/events.go) · [续跑跳过已完成表](../backend/internal/cluster/manager.go) · [任务完成条件](../backend/internal/cluster/manager.go)
 
-当前任务按表保存进度，缺少同一数据库快照的标识、与之对应的增量起点、页游标和已确认的追平位点。任务检查点与核销写入的错误也被忽略。任务已记为完成而缺口核销失败时，重试会直接返回之前的完成结果。保留 `history_complete=false` 能准确表达逐事件历史欠缺，当前状态的核对仍需另外取证。[逐表修复入口](../backend/internal/cluster/manager.go#L2908) · [终态保存与缺口核销](../backend/internal/cluster/manager.go#L2957) · [已完成任务的重试](../backend/internal/cluster/manager.go#L2794)
+当前任务按表保存进度，缺少同一数据库快照的标识、与之对应的增量起点、页游标和已确认的追平位点。任务检查点与核销写入的错误也被忽略。任务已记为完成而缺口核销失败时，重试会直接返回之前的完成结果。保留 `history_complete=false` 能准确表达逐事件历史欠缺，当前状态的核对仍需另外取证。[逐表修复入口](../backend/internal/cluster/manager.go) · [终态保存与缺口核销](../backend/internal/cluster/manager.go) · [已完成任务的重试](../backend/internal/cluster/manager.go)
 
 **复验标准。** 在一致性快照与明确的增量位置上开始重建，持久化页进度，回放并确认到指定水位后才进行最终核对。演练应包含单表跨页重启、已完成表继续写入、核销持久化失败。对要求还原每次转换的表，须有连续归档并验证回放，或持续显示该历史区间不完整。
 
 ### P1 · Binlog 已过期时，缺口记录落盘失败仍允许跳转
 
-在独占的 MySQL 8.4 实例中轮换并实际清理已保存位点所在文件。正常情况下能登记旧位点，并选中当前文件。再次清理，仅对 `history_gaps` 元数据写入注入失败，起点解析仍返回无错误、允许保存新位点，本次缺口却没有记录。后续采集流连接成功后，启动代码会尝试保存这个新位点。这样会失去从旧位点跳过历史的持久证据。[缺口登记与返回值](../backend/internal/cdc/mysql_binlog.go#L878) · [新位点的持久化条件](../backend/internal/cdc/mysql_binlog.go#L758)
+在独占的 MySQL 8.4 实例中轮换并实际清理已保存位点所在文件。正常情况下能登记旧位点，并选中当前文件。再次清理，仅对 `history_gaps` 元数据写入注入失败，起点解析仍返回无错误、允许保存新位点，本次缺口却没有记录。后续采集流连接成功后，启动代码会尝试保存这个新位点。这样会失去从旧位点跳过历史的持久证据。[缺口登记与返回值](../backend/internal/cdc/mysql_binlog.go) · [新位点的持久化条件](../backend/internal/cdc/mysql_binlog.go)
 
 **复验标准。** 缺口证据持久化成功后才允许确认新起点，或者把两者作为一项可恢复操作提交。分别使缺口写入和位点写入失败，再重启，核对旧位点、缺口记录与恢复游标。
 
 ### P2 · Outbox 自增空号会误报历史丢失
 
-PostgreSQL 17 上，事件 1 已获对端确认。一个回滚事务消耗了序号 2。随后成功写入事件 3。启用强制保留上限后，GC 实际只删除了过期且已确认的事件 1，事件 3 仍可读取。系统却登记了 `seq:1 → seq:3` 的缺口。触发判断使用本次删除总数和清理后最小存活序号，没有证明被删记录中包含对端尚未确认的事件。[GC 后的判断入口](../backend/internal/engine/engine.go#L2604) · [缺口范围计算](../backend/internal/engine/engine.go#L2633)
+PostgreSQL 17 上，事件 1 已获对端确认。一个回滚事务消耗了序号 2。随后成功写入事件 3。启用强制保留上限后，GC 实际只删除了过期且已确认的事件 1，事件 3 仍可读取。系统却登记了 `seq:1 → seq:3` 的缺口。触发判断使用本次删除总数和清理后最小存活序号，没有证明被删记录中包含对端尚未确认的事件。[GC 后的判断入口](../backend/internal/engine/engine.go) · [缺口范围计算](../backend/internal/engine/engine.go)
 
 **复验标准。** 用实际删除记录的序号、表和对端确认水位确定缺口。对比“仅删已确认事件且存在序号空洞”与“确实删除未确认事件”，前者应继续正常续传，后者应登记受影响链路。
 
@@ -56,33 +57,33 @@ PostgreSQL 17 上，事件 1 已获对端确认。一个回滚事务消耗了序
 
 ### P1 · 目标条件检查与业务写入不在同一事务
 
-在 PostgreSQL 17 的真实业务表上，把一次独立 SQL 提交精确放在引擎已通过条件检查、存储适配器即将打开修复事务之间。分别对已有行更新、对原本不存在的主键插入。两次最终 SQL 查询都读到了修复值，两个响应均为 `Applied=1`、`ConcurrentSkipped=0`。现有并发回归将两次业务写入放在修复执行之前，覆盖了较早的时间窗口。[当前条件读取](../backend/internal/engine/batch_engine.go#L1255) · [随后才提交批事务](../backend/internal/engine/batch_engine.go#L1590) · [现有回归的写入时机](../backend/internal/cluster/batch2_reliability_test.go#L210)
+在 PostgreSQL 17 的真实业务表上，把一次独立 SQL 提交精确放在引擎已通过条件检查、存储适配器即将打开修复事务之间。分别对已有行更新、对原本不存在的主键插入。两次最终 SQL 查询都读到了修复值，两个响应均为 `Applied=1`、`ConcurrentSkipped=0`。现有并发回归将两次业务写入放在修复执行之前，覆盖了较早的时间窗口。[当前条件读取](../backend/internal/engine/batch_engine.go) · [随后才提交批事务](../backend/internal/engine/batch_engine.go) · [现有回归的写入时机](../backend/internal/cluster/batch2_reliability_test.go)
 
 **复验标准。** 在数据库写入事务中同时约束实际业务列或行版本、写业务行并登记应用结果。对“预期不存在”要能识别另一事务抢先插入。保留上述两个提交时序，断言独立 SQL 读到业务值，应用数为 0，并发跳过数为 1。
 
 ### P1 · 对账后来源已变化，仍会下发旧值
 
-对两端存在差异的行取得报告，将来源从 `src_old` 改为 `source_new`，目标保持原样，再用原报告执行来源优先修复。目标被写入 `src_old`，最终复核才返回 `DRIFT_REMAINING`。当前实现直接从报告取值并赋予新的 HLC。静态审查还发现，混合批次中只要目的端有一条实际应用，来源侧转发候选便从整个计划中筛选，且会清除目标条件。应按逐行结果确认哪些事件可以继续转发。[取用报告中的来源行](../backend/internal/server/node_server.go#L2343) · [生成修复时间戳](../backend/internal/server/node_server.go#L2161) · [整批决定转发](../backend/internal/server/node_server.go#L2399) · [清除转发条件](../backend/internal/server/node_server.go#L1904)
+对两端存在差异的行取得报告，将来源从 `src_old` 改为 `source_new`，目标保持原样，再用原报告执行来源优先修复。目标被写入 `src_old`，最终复核才返回 `DRIFT_REMAINING`。当前实现直接从报告取值并赋予新的 HLC。静态审查还发现，混合批次中只要目的端有一条实际应用，来源侧转发候选便从整个计划中筛选，且会清除目标条件。应按逐行结果确认哪些事件可以继续转发。[取用报告中的来源行](../backend/internal/server/node_server.go) · [生成修复时间戳](../backend/internal/server/node_server.go) · [整批决定转发](../backend/internal/server/node_server.go) · [清除转发条件](../backend/internal/server/node_server.go)
 
 **复验标准。** 执行前复查来源行及其比较依据，发生变化时重新比较。对一条成功、一条跳过的同批修复分别核对直接目标和兄弟分支，确保跳过行未作为成功事件传播。
 
 ### P2 · 业务写入幂等，但同一任务的累计结果在重试时丢失
 
-代理先把修复请求交给真实目标，待目标事务提交后截断成功响应，向调用方返回网关错误。目标已提交两行。携带相同 `repair_id` 重试，返回 `NOOP`、应用 0 行。另一次只阻断写入后的复核，首轮正确返回应用 2 行、`VERIFY_FAILED`，恢复后同一 ID 仍返回应用 0 行。重试从一次新对账开始，遇到当前一致便提前返回，接口也没有逐行复核一致计数。控制台单表按钮未在发请求前传入稳定任务 ID，首个响应丢失时用户还拿不到服务端生成的 ID。[重试入口](../backend/internal/server/node_server.go#L2274) · [一致时提前返回](../backend/internal/server/node_server.go#L2308) · [结果模型](../backend/internal/model/events.go#L393) · [控制台发起修复](../frontend/src/pages/ReconcilePage.tsx#L505)
+代理先把修复请求交给真实目标，待目标事务提交后截断成功响应，向调用方返回网关错误。目标已提交两行。携带相同 `repair_id` 重试，返回 `NOOP`、应用 0 行。另一次只阻断写入后的复核，首轮正确返回应用 2 行、`VERIFY_FAILED`，恢复后同一 ID 仍返回应用 0 行。重试从一次新对账开始，遇到当前一致便提前返回，接口也没有逐行复核一致计数。控制台单表按钮未在发请求前传入稳定任务 ID，首个响应丢失时用户还拿不到服务端生成的 ID。[重试入口](../backend/internal/server/node_server.go) · [一致时提前返回](../backend/internal/server/node_server.go) · [结果模型](../backend/internal/model/events.go) · [控制台发起修复](../frontend/src/pages/ReconcilePage.tsx)
 
 **复验标准。** 请求发出前确定任务 ID，持久保存计划、唯一行操作和结果。同一 ID 重试后仍能查到原任务累计应用 2 行，待复核与已验证行数可区分。发生并发跳过或死信时应能定位具体行。
 
 ### P1 · 旧编码删除会删错行，文本主键也会在对账中合并
 
-在 SQLite 目标表放入复合主键 `("a|b","c")` 和 `("a","b|c")`。回放旧格式删除事件，`PKValue` 为 `a|b|c`，删除前镜像明确指向第一行。应用结果为 1，独立查询却显示第一行仍在、第二行已被删除。旧格式回退按第一个分隔符切分。现有回归中的两条含分隔符记录均由新版创建，另测的普通旧键没有歧义。[旧格式解码](../backend/internal/storage/resilience.go#L175) · [现有测试数据](../backend/internal/cluster/batch3_reliability_test.go#L451)
+在 SQLite 目标表放入复合主键 `("a|b","c")` 和 `("a","b|c")`。回放旧格式删除事件，`PKValue` 为 `a|b|c`，删除前镜像明确指向第一行。应用结果为 1，独立查询却显示第一行仍在、第二行已被删除。旧格式回退按第一个分隔符切分。现有回归中的两条含分隔符记录均由新版创建，另测的普通旧键没有歧义。[旧格式解码](../backend/internal/storage/resilience.go) · [现有测试数据](../backend/internal/cluster/batch3_reliability_test.go)
 
-另建单列 TEXT 主键表，向来源写入 `"1.10"` 和 `"1.1"`，目标表为空。对账只返回一条缺失记录，主键为 `"1.1"`。原因是行摘要已经区分列类型，提取主键时仍对字符串做小数归一化，结果还被用作分页游标。[主键提取](../backend/internal/reconcile/reconcile.go#L151) · [字符串归一化](../backend/internal/reconcile/reconcile.go#L88) · [分页游标赋值](../backend/internal/reconcile/reconcile.go#L572)
+另建单列 TEXT 主键表，向来源写入 `"1.10"` 和 `"1.1"`，目标表为空。对账只返回一条缺失记录，主键为 `"1.1"`。原因是行摘要已经区分列类型，提取主键时仍对字符串做小数归一化，结果还被用作分页游标。[主键提取](../backend/internal/reconcile/reconcile.go) · [字符串归一化](../backend/internal/reconcile/reconcile.go) · [分页游标赋值](../backend/internal/reconcile/reconcile.go)
 
 **复验标准。** 用精确的主键列值重建旧事件键，并同步处理旧行元数据和游标。信息不足以消歧的删除应进入待裁决状态。分别从升级前的积压与新建数据开始，独立核对被删行、相邻行，以及数字外观文本键的缺失数量。
 
 ## 测试范围与放行顺序
 
-- **仓库回归。** 后端 Go 默认全套测试和前端 TypeScript 类型检查通过。单独启用 `dbmatrix` 后，`TestMatrix_CrossDB_CompositePK_StressAndSafeGC` 在 MySQL 8.4 与 PostgreSQL 17 上通过，覆盖 400 条复合键记录的跨库同步、选择性删除与 GC。[跨库矩阵用例](../backend/e2e/db_matrix_test.go#L808)
+- **仓库回归。** 后端 Go 默认全套测试和前端 TypeScript 类型检查通过。单独启用 `dbmatrix` 后，`TestMatrix_CrossDB_CompositePK_StressAndSafeGC` 在 MySQL 8.4 与 PostgreSQL 17 上通过，覆盖 400 条复合键记录的跨库同步、选择性删除与 GC。[跨库矩阵用例](../backend/e2e/db_matrix_test.go)
 - **补充验收。** 使用临时 Go overlay、独立 SQLite 节点和本次专用的真实数据库实例，核验上文列出的时序、业务行、游标、任务状态和发布回执。HTTP 重启用例重新打开了服务、引擎及数据库连接。缺口续跑反例在两次任务调用之间制造写入。MySQL 位点测试验证到启动位置选择，PostgreSQL 并发测试验证到事务提交后的业务 SQL。未执行全部受支持数据库版本、WebSocket 重启以及连续归档回放。
 - **放行顺序。** 优先修复可能覆盖或误删业务数据的事务条件、来源校验和主键定位。其次确保收紧规则能处理存量副本，恢复完成状态有位点和目标核对支撑。最后以逐节点回执、真实清理证据和可重试任务结果重新验收七个场景，再更新实现文档的完成声明。
 
@@ -102,12 +103,12 @@ PostgreSQL 17 上，事件 1 已获对端确认。一个回滚事务消耗了序
 
 ### 新增复现 · Outbox 删除未确认事件后漏报缺口
 
-在 PostgreSQL 17 写入事件 1、2、3，对端只确认到 1。将 1 和 3 的保留时间设为已过期，2 仍在保留期内。GC 删除 1 和 3 后，查询确认只剩 2，缺口记录数却为 0。当前判断只比较最小存活序号和已确认水位，本例最小存活序号正好等于确认水位加 1，后面清掉的 3 就被漏掉。回滚事务造成自增空号的原误报用例也再次复现。复验时应同时检查实际删除的序号、受影响链路及对应表。[强制清理按时间删除](../backend/internal/storage/postgres.go#L1657) · [按最小存活序号判断缺口](../backend/internal/engine/engine.go#L2627)
+在 PostgreSQL 17 写入事件 1、2、3，对端只确认到 1。将 1 和 3 的保留时间设为已过期，2 仍在保留期内。GC 删除 1 和 3 后，查询确认只剩 2，缺口记录数却为 0。当前判断只比较最小存活序号和已确认水位，本例最小存活序号正好等于确认水位加 1，后面清掉的 3 就被漏掉。回滚事务造成自增空号的原误报用例也再次复现。复验时应同时检查实际删除的序号、受影响链路及对应表。[强制清理按时间删除](../backend/internal/storage/postgres.go) · [按最小存活序号判断缺口](../backend/internal/engine/engine.go)
 
 ### 回归范围
 
 - 后端 `go test ./... -count=1` 与前端 TypeScript 类型检查通过。
-- MySQL 8.4.13 与 PostgreSQL 17.12 的 9 项选定数据库矩阵用例全部通过，覆盖 Binlog 采集、跨库复合键、异构类型、并发同步、主备租约、边车表迁移、GC 与整库修复。旧版复合键删除和修复事务提交窗口由独立用例验证。[数据库矩阵](../backend/e2e/db_matrix_test.go#L364) · [生产门禁用例](../backend/e2e/db_matrix_prod_gate_test.go#L28)
+- MySQL 8.4.13 与 PostgreSQL 17.12 的 9 项选定数据库矩阵用例全部通过，覆盖 Binlog 采集、跨库复合键、异构类型、并发同步、主备租约、边车表迁移、GC 与整库修复。旧版复合键删除和修复事务提交窗口由独立用例验证。[数据库矩阵](../backend/e2e/db_matrix_test.go) · [生产门禁用例](../backend/e2e/db_matrix_prod_gate_test.go)
 - 独立用例通过临时 Go overlay 执行。WebSocket 拒收后的事件通过周期同步补齐。重建反例验证表间续跑。本轮未完整演练单表分页重启、处理连续归档或运行其他数据库版本。
 
 ## 修复后的验收 · 2026-12-05

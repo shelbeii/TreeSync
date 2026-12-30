@@ -149,6 +149,7 @@
         <button class="role-btn active" data-role="branch" type="button">🏛️ 分公司 (L1)</button>
         <button class="role-btn" data-role="station" type="button">📡 站级 (L2)</button>
         <button class="role-btn" data-role="sub_station" type="button">🔗 子站 (L3+)</button>
+        <button class="role-btn" data-role="graph" type="button">🕸️ GraphSync 节点</button>
       </div>
     </section>
 
@@ -287,7 +288,7 @@
       </div>
       <div class="card-bd">
         <p style="font-size:13px;color:var(--text-2);margin-bottom:8px;">
-          在目标节点数据库以管理员（<code>root</code> / <code>postgres</code>）直接执行这份单一脚本即全部就绪，<strong>全程幂等、不改动任何现有业务表</strong>。仓库静态模板：<code>deploy/sql/init-sidecar-mysql.sql</code> 与 <code>deploy/sql/init-sidecar-postgres.sql</code>。
+          在目标节点数据库以管理员（<code>root</code> / <code>postgres</code>）直接执行这份单一脚本即全部就绪，<strong>全程幂等、不改动任何现有业务表</strong>。静态模板直链：<a href="/sql/init-sidecar-mysql.sql" download>init-sidecar-mysql.sql</a> · <a href="/sql/init-sidecar-postgres.sql" download>init-sidecar-postgres.sql</a>（离线本地打开位于仓库 <code>deploy/sql/</code>）。
         </p>
         <div class="callout" style="font-size:12.5px;">
           执行示例：<code id="sqlRunCmd"></code>
@@ -431,7 +432,7 @@
           </div>
           <div class="check-card">
             <strong>③ 对账一致 &amp; 监控接入</strong>
-            <p>「一致性对账与修复」全库一致，待处理冲突 = <code>0</code>、死信 = <code>0</code>、历史缺口 = <code>0</code>；Prometheus 经请求头携带 <code>console_metrics_token</code> 抓取 <code>/metrics</code>。</p>
+            <p>「一致性对账与修复」全库一致，待处理冲突 = <code>0</code>、死信 = <code>0</code>、历史缺口 = <code>0</code>；监控采集：数据面 <code>http://127.0.0.1:27310/metrics</code>（内网隔离），或控制面 <code>:27320/metrics</code> 经请求头携带 <code>Authorization: Bearer &lt;console_metrics_token&gt;</code>。</p>
           </div>
         </div>
 
@@ -446,11 +447,11 @@
           </thead>
           <tbody>
             <tr><td>推送配置 / 初始化报 <code>401</code></td><td>两侧 <code>cluster_secret</code> 不一致，或时钟偏差超过管理写窗口（<strong>默认 ±5 分钟</strong>，<code>REQUEST_EXPIRED</code>；日常 <code>/push</code>、<code>/pull</code> 同步容忍 ±24 小时）</td><td>统一环境变量 <code>TREESYNC_CLUSTER_SECRET</code> 并执行 NTP / <code>chronyc</code> 校时</td></tr>
-            <tr><td>推送配置 / 隧道报 <code>403 Forbidden</code></td><td>发起方（集团/上级）不在本节点本地 <code>node.yaml</code> 的祖先拓扑链内（如集团 ID 非 <code>group-hq</code> 或 L3 漏填中间分公司）</td><td>补全本地 YAML 从集团根节点到直属上级的完整祖先链后重启</td></tr>
+            <tr><td>推送配置 / 隧道报 <code>403 Forbidden</code></td><td>Tree 模式：发起方不在本地 <code>node.yaml</code> 的祖先链内（如集团 ID 非 <code>group-hq</code> 或 L3 漏填中间分公司）；GraphSync 模式：<code>graph.control_plane_node_id</code> 与控制面不一致或未列入 <code>graph.nodes</code></td><td>Tree 模式补全从集团根节点到直属上级的完整祖先链；GraphSync 模式核对 <code>graph.control_plane_node_id</code> 并列入 <code>graph.nodes</code> 后重启</td></tr>
             <tr><td>连接超时 / <code>connection refused</code></td><td>未放通 <code>TCP 27310</code> 或控制台误填 <code>27320</code> / <code>27330</code></td><td>核对节点地址为 <code>:27310</code>，在上级执行 <code>curl -i http://&lt;IP&gt;:27310/api/v1/sync/health</code>（返回 <code>401</code> 即连通）</td></tr>
             <tr><td><code>/readyz</code> 返回 <code>503</code></td><td>连库失败（<code>db_ok: false</code>）、主备处于备机态（<code>leader: false</code>）或 Binlog 采集未就绪（<code>capture.code</code>）</td><td>直接查看 <code>/readyz</code> 响应 JSON 中的 <code>db_error</code> 与 <code>capture</code> 字段定位</td></tr>
-            <tr><td>MySQL 报 <code>1419</code> 或 <code>1071</code></td><td><code>1419</code>：开 Binlog 未设 <code>log_bin_trust_function_creators=1</code>（或 <code>mysql_binlog</code> 因参数不全回退到了触发器）；<code>1071</code>：MySQL 5.6 索引超 767B</td><td><code>1419</code> 设全局变量并写入 <code>my.cnf</code>（或确认 ROW/FULL 启用 Binlog）；MySQL 5.6 改用 <code>treesync init-db --driver mysql56 --print-sql</code></td></tr>
-            <tr><td>PostgreSQL 报 <code>must be owner of table</code> 或连库解析错</td><td>边车表未移交表属主（缺 <code>ALTER TABLE ... OWNER TO</code>），或 URI 形式 DSN 密码含未编码 <code>@</code> 等保留字符</td><td>执行本页含 <code>OWNER TO</code> 的新版 SQL；采用本页键值形式 DSN（<code>host=... password='...'</code>）或对 URI 密码做 URL 编码</td></tr>
+            <tr><td>MySQL 报 <code>1419</code> 或 <code>1071</code></td><td><code>1419</code>：开 Binlog 未设 <code>log_bin_trust_function_creators=1</code>（或 <code>mysql_binlog</code> 因参数不全回退到了触发器）；<code>1071</code>：MySQL 5.6 索引超 767B</td><td><code>1419</code> 设全局变量并写入 <code>my.cnf</code>（云 RDS 在参数组开启，或确认 ROW/FULL 启用 Binlog）；MySQL 5.6 改用 <code>treesync init-db --driver mysql56 --print-sql</code></td></tr>
+            <tr><td>PostgreSQL 报 <code>must be owner of table</code> 或连库解析错</td><td>① 13 张边车表未移交属主（缺 <code>ALTER TABLE ... OWNER TO</code>）；② 业务表属主为其他角色（如 <code>postgres</code>/<code>app_owner</code>）且未执行 <code>GRANT &lt;app_owner_role&gt; TO treesync;</code>（<code>trigger_outbox</code> 首次装触发器与 <code>sync_ddl</code> 均必需）；③ URI 形式 DSN 密码含未编码 <code>@</code></td><td>执行本页含 <code>OWNER TO</code> 的 SQL，并对业务表属主角色执行 <code>GRANT &lt;app_owner_role&gt; TO treesync;</code>；DSN 采用本页键值形式 <code>host=... password='...'</code></td></tr>
             <tr><td>前端 <code>Failed to fetch</code> / <code>/metrics</code> 报 <code>401</code></td><td><code>config.js</code> 误填数据面 <code>:27310</code> 或跨域未放行；控制面 <code>:27320/metrics</code> 强制请求头鉴权</td><td>推荐 Nginx 同源反代（<code>apiBase: ''</code>）或改为 <code>:27320</code>；Prometheus 使用 <code>Authorization: Bearer &lt;console_metrics_token&gt;</code>（不支持 <code>?token=</code>）</td></tr>
           </tbody>
         </table>
@@ -491,6 +492,12 @@
         id: 'sub-station-e1a', name: '东区一号子站 A (10.10.4.40)', ip: '10.10.4.40',
         rootId: 'group-hq', rootIp: '10.10.1.10', branchId: 'branch-east', branchIp: '10.10.2.20', parentId: 'station-e1', parentIp: '10.10.3.30',
         transport: 'direct_push_pull', enableConsole: false
+      },
+      graph: {
+        badge: 'GraphSync 自由多子图节点 · mode: graph',
+        id: 'node-branch-a', name: '业务节点 A (10.10.2.20)', ip: '10.10.2.20',
+        rootId: 'hq-main', rootIp: '10.10.1.10', branchId: '', branchIp: '', parentId: '', parentIp: '',
+        transport: 'reverse_ws_tunnel', enableConsole: false
       }
     };
 
@@ -536,6 +543,9 @@
       if (role === 'group') {
         return '集团主动拨号下级 :27310（反拨隧道/拉推模式免开集团 :27310 入站）；仅向运维开放控制面 :27320（或经 Nginx 反代 :27330）。';
       }
+      if (role === 'graph') {
+        return '允许控制面节点向本节点 TCP 27310 推送图配置，并按同步边的 dial_direction（source_to_target / target_to_source / mutual）放通主动拨号侧到对端 TCP 27310（或经 SSH 跳板机）。';
+      }
       const selfLbl = role === 'branch' ? '分公司' : (role === 'station' ? '站级' : '子站');
       const upLbl = role === 'branch' ? '集团' : (role === 'station' ? '分公司' : '上级站');
       if (transport === 'reverse_ws_tunnel' || transport === 'parent_pull_push') {
@@ -552,7 +562,7 @@
     function validateInputs() {
       const warns = [];
       const badNodeId = (v) => !v || /[/|\\\s]/.test(v);
-      const badIdent = (v) => !v || /[^A-Za-z0-9_$]/.test(v);
+      const badIdent = (v) => !v || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(v);
 
       const id = $('pNodeId').value.trim();
       const driver = $('pDriver').value;
@@ -562,16 +572,22 @@
       const user = $('pDbUser').value.trim();
       const pass = $('pDbPass').value;
       const secret = $('pSecret').value.trim();
+      const rootId = $('pRootId').value.trim();
+      const branchId = $('pBranchId').value.trim();
+      const parentId = $('pParentId').value.trim();
 
       $('pNodeId').classList.toggle('input-err', badNodeId(id));
       if (badNodeId(id)) warns.push('节点唯一标识 (node_id) 不能为空，且禁止包含 /、|、\\ 或空白字符。');
-      if (badIdent(bizDb)) warns.push('业务数据库名建议仅使用字母、数字和下划线。');
-      if (driver === 'postgres' && badIdent(bizSchema)) warns.push('PostgreSQL 业务 Schema 名建议仅使用字母、数字和下划线。');
-      if (badIdent(meta)) warns.push('边车库 / Schema 名建议仅使用字母、数字和下划线。');
-      if (badIdent(user)) warns.push('同步数据库账号建议仅使用字母、数字和下划线。');
-      if (currentRole !== 'group' && badNodeId($('pRootId').value.trim())) warns.push('集团根节点标识无效。');
-      if (currentRole === 'sub_station' && badNodeId($('pBranchId').value.trim())) warns.push('所属分公司标识无效。');
-      if ((currentRole === 'station' || currentRole === 'sub_station') && badNodeId($('pParentId').value.trim())) warns.push('直属上级节点标识无效。');
+      if (badIdent(bizDb)) warns.push('业务数据库名须以字母或下划线开头，仅含字母、数字和下划线。');
+      if (driver === 'postgres' && badIdent(bizSchema)) warns.push('PostgreSQL 业务 Schema 名须以字母或下划线开头，仅含字母、数字和下划线。');
+      if (meta && badIdent(meta)) warns.push('边车库 / Schema 名须以字母或下划线开头，仅含字母、数字和下划线（留空则与业务库/Schema 共置）。');
+      if (badIdent(user)) warns.push('同步数据库账号须以字母或下划线开头，仅含字母、数字和下划线。');
+      if (currentRole !== 'group' && badNodeId(rootId)) warns.push(currentRole === 'graph' ? '控制面节点标识 (control_plane_node_id) 无效。' : '集团根节点标识无效。');
+      if (currentRole === 'sub_station' && badNodeId(branchId)) warns.push('所属分公司标识无效。');
+      if ((currentRole === 'station' || currentRole === 'sub_station') && badNodeId(parentId)) warns.push('直属上级节点标识无效。');
+      if (currentRole !== 'group' && id && rootId && id === rootId) warns.push('本节点 node_id 不能与集团/控制面节点 ID 重复。');
+      if (currentRole === 'sub_station' && id && branchId && id === branchId) warns.push('本节点 node_id 不能与所属分公司 ID 重复。');
+      if ((currentRole === 'station' || currentRole === 'sub_station') && id && parentId && id === parentId) warns.push('本节点 node_id 不能与直属上级节点 ID 重复。');
       if (driver === 'postgres' && /['\\]/.test(pass)) {
         warns.push("PostgreSQL 键值形式 DSN 中，若密码含单引号 (') 或反斜杠 (\\)，请在环境变量值中写为 \\' / \\\\ 或避免这两个字符。");
       }
@@ -593,7 +609,8 @@
       const driver = $('pDriver').value;
       const bizDb = ($('pBizDb').value || 'biz_db').trim();
       const bizSchema = ($('pBizSchema').value || 'public').trim();
-      const meta = ($('pMetaDb').value || 'treesync_meta').trim();
+      const metaRaw = $('pMetaDb').value.trim();
+      const meta = metaRaw || (driver === 'postgres' ? bizSchema : bizDb);
       const user = ($('pDbUser').value || 'treesync').trim();
       const passRaw = $('pDbPass').value || 'TreeSync@2026!';
       const host = $('pDbHost').value;
@@ -627,6 +644,7 @@ END
 $$;
 
 CREATE SCHEMA IF NOT EXISTS "${mIdent}" AUTHORIZATION "${uIdent}";
+${metaRaw ? `ALTER SCHEMA "${mIdent}" OWNER TO "${uIdent}";` : `-- 共置模式：边车表建在业务 Schema "${mIdent}" 内`}
 
 CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_tx_marker" (
   id SMALLINT PRIMARY KEY,
@@ -650,7 +668,8 @@ CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_outbox" (
   op VARCHAR(32) NOT NULL, pk_column VARCHAR(128) NOT NULL, pk_value VARCHAR(255) NOT NULL,
   owner_node_id VARCHAR(128) NOT NULL DEFAULT '', old_owner_node_id VARCHAR(128) NOT NULL DEFAULT '',
   target_nodes_json TEXT NOT NULL DEFAULT '', origin_node_id VARCHAR(128) NOT NULL,
-  origin_level INTEGER NOT NULL DEFAULT 0, received_from VARCHAR(128) NOT NULL DEFAULT '',
+  origin_level INTEGER NOT NULL DEFAULT 0, origin_priority INTEGER NOT NULL DEFAULT 0,
+  received_from VARCHAR(128) NOT NULL DEFAULT '', source_edge_id VARCHAR(128) NOT NULL DEFAULT '',
   hops_json TEXT NOT NULL DEFAULT '[]', hlc_ts BIGINT NOT NULL, hlc_logical BIGINT NOT NULL,
   hlc_node VARCHAR(128) NOT NULL, base_hlc VARCHAR(191) NOT NULL DEFAULT '',
   before_json TEXT NOT NULL DEFAULT '', after_json TEXT NOT NULL DEFAULT '',
@@ -659,6 +678,8 @@ CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_outbox" (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_table ON "${mIdent}"."_sync_outbox" (table_name);
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_created ON "${mIdent}"."_sync_outbox" (created_at);
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_created_seq ON "${mIdent}"."_sync_outbox" (created_at, seq_id);
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_op_seq ON "${mIdent}"."_sync_outbox" (op, seq_id DESC);
 
 CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_applied_events" (
   event_id VARCHAR(128) PRIMARY KEY, table_name VARCHAR(128) NOT NULL, pk_value VARCHAR(255) NOT NULL,
@@ -670,6 +691,7 @@ CREATE INDEX IF NOT EXISTS idx_sync_applied_at ON "${mIdent}"."_sync_applied_eve
 CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_row_meta" (
   table_name VARCHAR(128) NOT NULL, pk_value VARCHAR(255) NOT NULL, last_hlc VARCHAR(191) NOT NULL,
   last_origin_node VARCHAR(128) NOT NULL, last_origin_level INTEGER NOT NULL DEFAULT 0,
+  last_origin_priority INTEGER NOT NULL DEFAULT 0,
   last_event_id VARCHAR(128) NOT NULL, col_stamps_json TEXT NOT NULL DEFAULT '{}',
   is_deleted SMALLINT NOT NULL DEFAULT 0, owner_node_id VARCHAR(128) NOT NULL DEFAULT '',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (table_name, pk_value)
@@ -685,7 +707,8 @@ CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_checkpoints" (
 
 CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_conflicts" (
   conflict_id VARCHAR(128) PRIMARY KEY, event_id VARCHAR(128) NOT NULL, table_name VARCHAR(128) NOT NULL,
-  pk_column VARCHAR(128) NOT NULL, pk_value VARCHAR(255) NOT NULL, owner_node_id VARCHAR(128) NOT NULL DEFAULT '',
+  pk_column VARCHAR(128) NOT NULL, pk_value VARCHAR(255) NOT NULL, remote_op VARCHAR(32) NOT NULL DEFAULT '',
+  owner_node_id VARCHAR(128) NOT NULL DEFAULT '',
   strategy VARCHAR(64) NOT NULL, status VARCHAR(32) NOT NULL, local_json TEXT NOT NULL DEFAULT '',
   remote_json TEXT NOT NULL DEFAULT '', merged_json TEXT NOT NULL DEFAULT '',
   local_hlc VARCHAR(191) NOT NULL DEFAULT '', remote_hlc VARCHAR(191) NOT NULL DEFAULT '',
@@ -694,6 +717,7 @@ CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_conflicts" (
   summary TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), resolved_at TIMESTAMPTZ NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status_time ON "${mIdent}"."_sync_conflicts" (status, resolved_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status_created ON "${mIdent}"."_sync_conflicts" (status, created_at DESC, conflict_id DESC);
 
 CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_dlq" (
   dlq_id VARCHAR(128) PRIMARY KEY, event_id VARCHAR(128) NOT NULL, table_name VARCHAR(128) NOT NULL,
@@ -738,18 +762,21 @@ CREATE TABLE IF NOT EXISTS "${mIdent}"."_sync_sessions" (
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_user ON "${mIdent}"."_sync_sessions" (user_id);
 CREATE INDEX IF NOT EXISTS idx_sync_sessions_expires ON "${mIdent}"."_sync_sessions" (expires_at_ms);
 
--- 业务 Schema 授权（若业务表由非 postgres 账号创建，请追加 FOR ROLE <app_role>）
--- 若开启 sync_ddl 对存量业务表自动 ADD/MODIFY COLUMN，需将表属主角色授予 "${uIdent}"
+-- 业务 Schema 授权（若业务表由非 postgres 账号创建，请追加 FOR ROLE <app_owner_role>）
+-- 【重要】PostgreSQL 中 trigger_outbox 首次安装触发器即会执行 DROP TRIGGER IF EXISTS（含后续规则刷新/下线与 sync_ddl 扩表），
+-- 凡业务表属主为其他角色（如 postgres 或 app_owner），必须取消下一行注释并执行：
+-- GRANT <app_owner_role> TO "${uIdent}";
+GRANT CONNECT ON DATABASE "${escPGIdent(bizDb)}" TO "${uIdent}";
 GRANT USAGE, CREATE ON SCHEMA "${sIdent}" TO "${uIdent}";
-GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON ALL TABLES IN SCHEMA "${sIdent}" TO "${uIdent}";
+GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA "${sIdent}" TO "${uIdent}";
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "${sIdent}" TO "${uIdent}";
-ALTER DEFAULT PRIVILEGES IN SCHEMA "${sIdent}" GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON TABLES TO "${uIdent}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA "${sIdent}" GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES, TRIGGER ON TABLES TO "${uIdent}";
 ALTER DEFAULT PRIVILEGES IN SCHEMA "${sIdent}" GRANT USAGE, SELECT ON SEQUENCES TO "${uIdent}";
 
 -- 边车 Schema 授权并移交 13 张边车表属主（保障后续版本升级自动 ALTER TABLE 迁移）
-GRANT ALL PRIVILEGES ON SCHEMA "${mIdent}" TO "${uIdent}";
+${metaRaw ? `GRANT ALL PRIVILEGES ON SCHEMA "${mIdent}" TO "${uIdent}";
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA "${mIdent}" TO "${uIdent}";
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA "${mIdent}" TO "${uIdent}";
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA "${mIdent}" TO "${uIdent}";` : `-- 共置模式：上方已完成业务 Schema "${mIdent}" 最小授权，下方移交 13 张 _sync_* 边车表属主`}
 ${ownerLines}
 `;
       }
@@ -790,11 +817,13 @@ CREATE TABLE IF NOT EXISTS \`${mIdent}\`.\`_sync_outbox\` (
   seq_id BIGINT AUTO_INCREMENT PRIMARY KEY, event_id VARCHAR(128) NOT NULL UNIQUE, table_name VARCHAR(128) NOT NULL,
   op VARCHAR(32) NOT NULL, pk_column VARCHAR(128) NOT NULL, pk_value VARCHAR(255) NOT NULL,
   owner_node_id VARCHAR(128) DEFAULT '', old_owner_node_id VARCHAR(128) DEFAULT '', target_nodes_json TEXT,
-  origin_node_id VARCHAR(128) NOT NULL, origin_level INT NOT NULL DEFAULT 0, received_from VARCHAR(128) DEFAULT '',
+  origin_node_id VARCHAR(128) NOT NULL, origin_level INT NOT NULL DEFAULT 0, origin_priority INT NOT NULL DEFAULT 0,
+  received_from VARCHAR(128) DEFAULT '', source_edge_id VARCHAR(128) NOT NULL DEFAULT '',
   hops_json TEXT, hlc_ts BIGINT NOT NULL, hlc_logical INT UNSIGNED NOT NULL, hlc_node VARCHAR(128) NOT NULL,
   base_hlc VARCHAR(191) DEFAULT '', before_json LONGTEXT, after_json LONGTEXT, changed_cols_json TEXT,
   config_version BIGINT NOT NULL DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  INDEX idx_outbox_table (table_name), INDEX idx_outbox_created (created_at)
+  INDEX idx_outbox_table (table_name), INDEX idx_outbox_created (created_at),
+  INDEX idx_outbox_created_seq (created_at, seq_id), INDEX idx_outbox_op_seq (op, seq_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 数据同步流水与发件箱账本表';
 
 CREATE TABLE IF NOT EXISTS \`${mIdent}\`.\`_sync_applied_events\` (
@@ -805,7 +834,7 @@ CREATE TABLE IF NOT EXISTS \`${mIdent}\`.\`_sync_applied_events\` (
 
 CREATE TABLE IF NOT EXISTS \`${mIdent}\`.\`_sync_row_meta\` (
   table_name VARCHAR(128) NOT NULL, pk_value VARCHAR(255) NOT NULL, last_hlc VARCHAR(191) NOT NULL,
-  last_origin_node VARCHAR(128) NOT NULL, last_origin_level INT NOT NULL DEFAULT 0, last_event_id VARCHAR(128) NOT NULL,
+  last_origin_node VARCHAR(128) NOT NULL, last_origin_level INT NOT NULL DEFAULT 0, last_origin_priority INT NOT NULL DEFAULT 0, last_event_id VARCHAR(128) NOT NULL,
   col_stamps_json LONGTEXT, is_deleted TINYINT NOT NULL DEFAULT 0,
   owner_node_id VARCHAR(128) NOT NULL DEFAULT '',
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -821,12 +850,14 @@ CREATE TABLE IF NOT EXISTS \`${mIdent}\`.\`_sync_checkpoints\` (
 
 CREATE TABLE IF NOT EXISTS \`${mIdent}\`.\`_sync_conflicts\` (
   conflict_id VARCHAR(128) PRIMARY KEY, event_id VARCHAR(128) NOT NULL, table_name VARCHAR(128) NOT NULL,
-  pk_column VARCHAR(128) NOT NULL, pk_value VARCHAR(255) NOT NULL, owner_node_id VARCHAR(128) DEFAULT '',
+  pk_column VARCHAR(128) NOT NULL, pk_value VARCHAR(255) NOT NULL, remote_op VARCHAR(32) NOT NULL DEFAULT '',
+  owner_node_id VARCHAR(128) DEFAULT '',
   strategy VARCHAR(64) NOT NULL, status VARCHAR(32) NOT NULL, local_json LONGTEXT, remote_json LONGTEXT,
   merged_json LONGTEXT, local_hlc VARCHAR(191) DEFAULT '', remote_hlc VARCHAR(191) DEFAULT '',
   local_node VARCHAR(128) DEFAULT '', remote_node VARCHAR(128) DEFAULT '', remote_level INT NOT NULL DEFAULT 0,
   resolution VARCHAR(64) DEFAULT '', summary TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  resolved_at TIMESTAMP NULL, INDEX idx_conflicts_status_time (status, resolved_at, created_at)
+  resolved_at TIMESTAMP NULL, INDEX idx_conflicts_status_time (status, resolved_at, created_at),
+  INDEX idx_conflicts_status_created (status, created_at, conflict_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 数据并发冲突与人工仲裁队列表';
 
 CREATE TABLE IF NOT EXISTS \`${mIdent}\`.\`_sync_dlq\` (
@@ -872,14 +903,16 @@ CREATE TABLE IF NOT EXISTS \`${mIdent}\`.\`_sync_sessions\` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='TreeSync 控制面服务端持久化登录会话表';
 
 CREATE USER IF NOT EXISTS '${uStr}'@'${hStr}' IDENTIFIED BY '${pStr}';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, TRIGGER ON \`${bIdent}\`.* TO '${uStr}'@'${hStr}';
-GRANT ALL PRIVILEGES ON \`${mIdent}\`.* TO '${uStr}'@'${hStr}';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES, TRIGGER ON \`${bIdent}\`.* TO '${uStr}'@'${hStr}';
+${metaRaw ? `GRANT ALL PRIVILEGES ON \`${mIdent}\`.* TO '${uStr}'@'${hStr}';` : `-- 共置模式：13 张边车表建在业务库 \`${bIdent}\` 内，无需额外跨库授权`}
 ${binlog
   ? `GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '${uStr}'@'${hStr}';
+FLUSH PRIVILEGES;
 -- 请核对 Binlog 参数：log_bin=ON、binlog_format=ROW、binlog_row_image=FULL（推荐 binlog_row_metadata=FULL）
 -- SHOW VARIABLES WHERE Variable_name IN ('log_bin','binlog_format','binlog_row_image','binlog_row_metadata','server_id');`
-  : `SET GLOBAL log_bin_trust_function_creators = 1; -- 建议写入 my.cnf [mysqld] 防止重启失效`}
-FLUSH PRIVILEGES;
+  : `FLUSH PRIVILEGES;
+-- 【按需取消注释】自建 MySQL 使用 trigger_outbox 且开启 Binlog 时取消注释并写入 my.cnf [mysqld]（云托管 RDS 请在控制台参数组开启，避免报 ERROR 1227）：
+-- SET GLOBAL log_bin_trust_function_creators = 1;`}
 `;
     }
 
@@ -892,7 +925,7 @@ FLUSH PRIVILEGES;
       const transport = $('pTransport').value;
       const bizDb = escYaml($('pBizDb').value.trim() || 'biz_db');
       const bizSchema = escYaml($('pBizSchema').value.trim() || 'public');
-      const meta = escYaml($('pMetaDb').value.trim() || 'treesync_meta');
+      const meta = escYaml($('pMetaDb').value.trim());
       const user = escYaml($('pDbUser').value.trim() || 'treesync');
       const rootId = escYaml($('pRootId').value.trim() || 'group-hq');
       const rootIp = escYaml($('pRootIp').value.trim() || '10.10.1.10');
@@ -930,6 +963,47 @@ FLUSH PRIVILEGES;
       private_key_path: "/etc/treesync/id_ed25519"
       # host_key_fingerprint: "SHA256:..."  # 推荐配置主机指纹防 MITM`
         : '';
+
+      if (currentRole === 'graph') {
+        const graphSchemaLine = driver === 'postgres' ? `\n        schema: "${bizSchema}"` : '';
+        const graphBizCodesLine = bizCodes.length
+          ? `\n      biz_codes: [${bizCodes.map(c => `"${escYaml(c)}"`).join(', ')}]`
+          : '';
+        return `mode: "graph"
+node_id: "${id}"
+listen_addr: ":27310"
+${consoleBlock}
+cluster_secret: "\${TREESYNC_CLUSTER_SECRET}"
+config_version: 1
+sync_interval_ms: 1500
+# GraphSync 模式必须声明 control_plane_node_id 且列入 graph.nodes，否则控制面热下发将返回 403
+
+graph:
+  version: 1
+  control_plane_node_id: "${rootId}"
+  nodes:
+    ${rootId}:
+      id: "${rootId}"
+      name: "控制面节点 (${rootIp})"
+      priority: 100
+      network_zone: "core"
+      endpoint: "http://${rootIp}:27310"
+      online: true
+      db: { driver: "mysql", dsn: "", capture_mode: "trigger_outbox", meta_db: "${meta}" }
+    ${id}:
+      id: "${id}"
+      name: "${name}"
+      priority: 50
+      network_zone: "branch"
+      endpoint: "http://${ip}:27310"
+      online: true${graphBizCodesLine}
+      db:
+        driver: "${driver}"
+        dsn: "${dsn}"${graphSchemaLine}
+        capture_mode: "${capture}"
+        meta_db: "${meta}"
+  edges: {} # 无需手抄！启动后在控制面「拓扑与监控大屏 → 编排画布」新增节点、拖线并发布即可自动热下发`;
+      }
 
       if (currentRole === 'group') {
         return `node_id: "${id}"
@@ -1028,8 +1102,8 @@ rules: [] # 无需手抄！空规则启动时自动暂停排空 _sync_raw_captur
       const pass = $('pDbPass').value || 'TreeSync@2026!';
       const secret = $('pSecret').value.trim() || 'treesync-prod-secret-change-me';
       const enableConsole = currentRole === 'group' || $('pEnableConsole').checked;
-      return `TREESYNC_DB_PASSWORD=${pass}
-TREESYNC_CLUSTER_SECRET=${secret}${enableConsole ? '\n# TREESYNC_METRICS_TOKEN=替换为专用Prometheus采集令牌' : ''}`;
+      return `TREESYNC_DB_PASSWORD='${escShellSingle(pass)}'
+TREESYNC_CLUSTER_SECRET='${escShellSingle(secret)}'${enableConsole ? "\n# TREESYNC_METRICS_TOKEN='替换为专用Prometheus采集令牌'" : ''}`;
     }
 
     function buildSystemdUnit() {
@@ -1078,13 +1152,16 @@ WantedBy=multi-user.target`;
       $('fwNote').textContent = getFirewallNote(currentRole, transport);
       $('wrapBizSchema').classList.toggle('hidden', driver !== 'postgres');
       $('wrapHost').classList.toggle('hidden', driver === 'postgres');
-      $('wrapTransport').classList.toggle('hidden', currentRole === 'group');
+      $('wrapTransport').classList.toggle('hidden', currentRole === 'group' || currentRole === 'graph');
       $('wrapRootId').classList.toggle('hidden', currentRole === 'group');
       $('wrapRootIp').classList.toggle('hidden', currentRole === 'group');
       $('wrapBranchId').classList.toggle('hidden', currentRole !== 'sub_station');
       $('wrapBranchIp').classList.toggle('hidden', currentRole !== 'sub_station');
-      $('wrapParentId').classList.toggle('hidden', currentRole === 'group' || currentRole === 'branch');
-      $('wrapParentIp').classList.toggle('hidden', currentRole === 'group' || currentRole === 'branch');
+      $('wrapParentId').classList.toggle('hidden', currentRole === 'group' || currentRole === 'branch' || currentRole === 'graph');
+      $('wrapParentIp').classList.toggle('hidden', currentRole === 'group' || currentRole === 'branch' || currentRole === 'graph');
+
+      $('lblRootId').textContent = currentRole === 'graph' ? '控制面节点标识 (control_plane_node_id)' : '集团根节点标识 (group node_id)';
+      $('lblRootIp').textContent = currentRole === 'graph' ? '控制面节点 IP' : '集团根节点 IP';
 
       if (currentRole === 'station') {
         $('lblParentId').textContent = '直属上级分公司标识 (parent_id)';
@@ -1120,8 +1197,8 @@ WantedBy=multi-user.target`;
       }
 
       $('dbPreflightTip').innerHTML = driver === 'postgres'
-        ? '<strong>PostgreSQL 前置提醒：</strong>① 本页已补齐 13 张边车表 <code>ALTER TABLE ... OWNER TO</code> 与序列默认授权；② 若需对存量业务表开启 <code>sync_ddl</code> 自动加列/扩宽，需使同步账号成为业务表属主角色成员；③ 多点双向写入表请优先使用 UUID / 雪花 ID 或错开各节点序列步长。'
-        : '<strong>DBA 前置提醒：</strong>① MySQL 5.6（767B 索引限制）请执行 <code>./treesync init-db --driver mysql56 --meta-db ' + escHtml($('pMetaDb').value.trim() || 'treesync_meta') + ' --print-sql</code> 生成兼容脚本；② 参与多点双向写入的存量自增主键表，须在各节点配置互不重叠的 <code>auto_increment_increment</code> + <code>auto_increment_offset</code>；③ 旧版 MySQL/MariaDB 建议设 <code>time_zone=\'+00:00\'</code>。';
+        ? '<strong>PostgreSQL 前置提醒：</strong>① 本页已补齐 13 张边车表 <code>ALTER TABLE ... OWNER TO</code> 与序列默认授权；② <strong>关键：</strong>若业务表属主为其他角色（如 <code>postgres</code>/<code>app_owner</code>），PostgreSQL 的 <code>trigger_outbox</code>（首次建触发器含 <code>DROP TRIGGER IF EXISTS</code>）与 <code>sync_ddl</code> 均要求执行 <code>GRANT &lt;app_owner_role&gt; TO treesync;</code>；③ 多点双向写入表请优先使用 UUID / 雪花 ID 或错开各节点序列步长。'
+        : '<strong>DBA 前置提醒：</strong>① MySQL 5.6（767B 索引限制）请执行 <code>./treesync init-db --driver mysql56 --meta-db ' + escHtml($('pMetaDb').value.trim() || 'treesync_meta') + ' --print-sql</code> 生成 13 表兼容 DDL（<code>--print-sql</code> 仅输出建表 DDL 与注释版授权示例，DBA 仍须手工建用户、执行 <code>GRANT</code>/<code>FLUSH PRIVILEGES</code> 与 <code>log_bin_trust_function_creators=1</code>）；② 参与多点双向写入的存量自增主键表须错开 <code>auto_increment_increment</code>/<code>offset</code>；③ 旧版 MySQL/MariaDB 建议设 <code>time_zone=\'+00:00\'</code>。';
 
       $('sqlPreview').textContent = buildSQL();
       $('yamlPreview').textContent = buildYAML();
@@ -1135,19 +1212,24 @@ chmod +x /opt/treesync/treesync
 # 1. 启动前离线校验配置与环境变量（必须返回 valid）
 /opt/treesync/treesync serve --check-config --config /opt/treesync/node.yaml
 
-# 2. 启动节点（生产请展开下方 systemd / Ferry 模板托管）
+# 2. （可选）验证数据库连接并幂等核对 13 张边车表
+/opt/treesync/treesync init-db --config /opt/treesync/node.yaml
+
+# 3. 启动节点（前台运行；生产请展开下方 systemd / Ferry 模板托管）
 /opt/treesync/treesync serve --config /opt/treesync/node.yaml
 
-# 3. 本机就绪探针自检（返回 HTTP 200 且 ready=true 即正常）
+# 4. 本机就绪探针自检（另开终端执行，返回 HTTP 200 且 ready=true 即正常）
 curl -s http://127.0.0.1:${probePort}/readyz`;
 
       $('probeTip').innerHTML = currentRole === 'group'
         ? '集团 <code>/readyz</code> 返回 <code>200</code> 后，直接进入步骤 3 部署 Web 前端、修改初始密码并配置同步规则。'
-        : `在上级服务器执行 <code>curl -i http://${safeIp}:27310/api/v1/sync/health</code>，返回 <code>401</code> 即证明跨机端口畅通。`;
+        : `在${currentRole === 'graph' ? '控制面或拨号端' : '上级'}服务器执行 <code>curl -i http://${safeIp}:27310/api/v1/sync/health</code>，返回 <code>401</code> 即证明跨机端口畅通。`;
 
       $('step3Title').textContent = currentRole === 'group'
         ? '部署集团 Web 控制台、首次登录改密并发布同步规则'
-        : '在集团控制台热挂载节点、接入检查并对齐存量数据';
+        : (currentRole === 'graph'
+          ? '在 GraphSync 编排画布新增节点、拖拽连线发布并执行边级初始化'
+          : '在集团控制台热挂载节点、接入检查并对齐存量数据');
       $('step3Group').classList.toggle('hidden', currentRole !== 'group');
       $('step3Child').classList.toggle('hidden', currentRole === 'group');
 
@@ -1155,7 +1237,7 @@ curl -s http://127.0.0.1:${probePort}/readyz`;
   // 方式 1（推荐）：Nginx 同源反代 /api /metrics /healthz /readyz 至 :27320 时留空
   apiBase: '',
   // 方式 2（跨端口直连）：直接指向本节点控制面端口（勿填数据面 :27310）
-  // apiBase: 'http://${ip}:27320',
+  // apiBase: 'http://${escJsSingle(ip)}:27320',
   // 可选：通过代理域名访问无法自动匹配节点时填本节点 ID
   localNodeId: '${escJsSingle(id)}',
   docsUrl: '/docs/index.html',
@@ -1171,8 +1253,12 @@ curl -s http://127.0.0.1:${probePort}/readyz`;
       }[transport] || transport;
       const roleLabel = currentRole === 'branch' ? '一级节点（分公司）' : (currentRole === 'station' ? '二级节点（站级）' : '三级及以下节点（子站）');
       const bizHint = bizCodes.length ? `、业务归属编码 <code>${escHtml(bizCodes.join(', '))}</code>` : '';
+      const metaDisplay = $('pMetaDb').value.trim();
+      const dbMetaHint = `、数据库 <code>${escHtml(driver)}</code>${driver === 'postgres' ? `（业务 Schema <code>${escHtml($('pBizSchema').value.trim() || 'public')}</code>）` : ''}、采集模式 <code>${escHtml(capture)}</code>、边车库 <code>${escHtml(metaDisplay || '与业务库共置')}</code>`;
 
-      $('mountInstruction').innerHTML = `<strong>① 集团控制台登记节点（需 <code>admin</code> 或 <code>operator</code> 账号登录）：</strong>进入「节点与网络配置」→ 点 <strong>「+ 新增下级节点」</strong>，填写标识 <code>${safeId}</code>、角色 <code>${roleLabel}</code>、归属上级 <code>${safePId}</code>、访问地址 <code>http://${safeIp}:27310</code>、通信方式 <code>${transportLabel}</code>${currentRole !== 'branch' ? '（并勾选「允许上级越级直连容灾旁路」）' : ''}${bizHint}，点<strong>「挂载节点并同步配置」</strong>。`;
+      $('mountInstruction').innerHTML = currentRole === 'graph'
+        ? `<strong>① 在 GraphSync 编排画布新增节点并连线发布（需 <code>admin</code> 或 <code>operator</code> 账号登录）：</strong>进入控制面「拓扑与监控大屏」→ 点 <strong>「编排画布」</strong> → 点 <strong>「+ 新增节点」</strong>（填写 <code>${safeId}</code>、地址 <code>http://${safeIp}:27310</code>${dbMetaHint}${bizHint}）→ 拖拽锚点建立同步边并绑定规则模板/表规则 → 保存草稿并经 <strong>Tarjan 静态校验 → 发布预览 → 原子发布</strong>；随后在边抽屉或「一致性对账与修复 → 按同步边对账 (GraphSync)」执行边级快照初始化（<code>bootstrap</code>）与边级 Merkle v2 对账/修复。`
+        : `<strong>① 集团控制台登记节点（需 <code>admin</code> 或 <code>operator</code> 账号登录）：</strong>进入「节点与网络配置」→ 点 <strong>「+ 新增下级节点」</strong>，填写标识 <code>${safeId}</code>、角色 <code>${roleLabel}</code>、归属上级 <code>${safePId}</code>、访问地址 <code>http://${safeIp}:27310</code>、通信方式 <code>${transportLabel}</code>${currentRole !== 'branch' ? '（并勾选「允许上级越级直连容灾旁路」）' : ''}${dbMetaHint}${bizHint}，点<strong>「挂载节点并同步配置」</strong>。`;
 
       $('optionalUiTip').innerHTML = enableConsole
         ? `本地控制台：本节点已开启 <code>:27320</code>，部署 <code>frontend/dist</code> 后在 <code>config.js</code> 中配置同源反代或 <code>apiBase: 'http://${safeIp}:27320'</code>（同时可设 <code>localNodeId: '${safeId}'</code>），首次打开后务必修改本节点默认管理员 <code>admin / Admin@123</code> 密码。`

@@ -1,5 +1,7 @@
 # TS-DOC-15 TreeSync 分阶段整改与验收
 
+> **历史整改台账（2026-12-08 · 基线 `43b2b11` / v1.4.5，已完成归档）**：本文记录 2026-12-08 分阶段加固任务与验收标准；后续发布零丢数加固、GraphSync 架构以及 Rounds 1–10 深度审计请参见 [`docs/17`](./17-release-zero-loss-audit-and-hardening.md) ~ [`docs/28`](./28-round10-deep-audit-hardening.md) 与现行 [`docs/07-implementation-guide.md`](./07-implementation-guide.md)。
+
 审查日期为 2026-12-08。基线为 `43b2b11` 及当前 v1.4.5 工作区。保留树形拓扑、持久化 Outbox 和位点续传，按数据正确性、故障恢复、容量治理逐阶段验收。
 
 ## 第一阶段 · 数据正确性与发布阻断项

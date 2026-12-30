@@ -1,8 +1,9 @@
 # TreeSync 多级树形分布式数据库双向同步系统 — 系统架构与详细设计报告
 
 > **文档编号**：TS-DOC-02  
-> **版本**：v1.0.0  
-> **项目阶段**：阶段二 — 系统架构与详细设计（Architecture & Detailed Design）
+> **版本**：v1.0.0（初始架构基线，历史存档）  
+> **项目阶段**：阶段二 — 系统架构与详细设计（Architecture & Detailed Design）  
+> **现状说明**：本文记录 v1.0.0 初始树形架构设计；当前 `v1.4.5` 已演进为 TreeSync + GraphSync 双模式、13 表边车 schema 与全栈高可靠实现，请以现行 [`docs/07-implementation-guide.md`](./07-implementation-guide.md) 与 [`docs/18-graph-topology-architecture-design.md`](./18-graph-topology-architecture-design.md) 为准。
 
 ---
 

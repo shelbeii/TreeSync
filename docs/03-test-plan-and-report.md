@@ -1,9 +1,10 @@
 # TreeSync 多级树形分布式数据库双向同步系统 — 测试计划与回归测试报告
 
 > **文档编号**：TS-DOC-03  
-> **版本**：v1.0.0  
+> **版本**：v1.0.0（历史阶段测试快照）  
 > **项目阶段**：阶段五 & 六 — 测试计划、集成验证与回归测试报告（QA & Regression Report）  
-> **执行结论**：**PASS（21/21 自动化单元与进程内回归用例 100% 通过；14/14 真 Docker Desktop MySQL 8.4 + 真 SSH 跳板机 + 真非对称网络 E2E 用例 100% 通过；6/6 Web 控制台真实浏览器端到端场景 100% 通过）**
+> **执行结论**：**PASS（21/21 自动化单元与进程内回归用例 100% 通过；14/14 真 Docker Desktop MySQL 8.4 + 真 SSH 跳板机 + 真非对称网络 E2E 用例 100% 通过；6/6 Web 控制台真实浏览器端到端场景 100% 通过）**  
+> **现状说明**：本报告为 v1.0.0 历史基线快照；当前 `v1.4.5` 已扩充至 550+ Go 自动化测试用例、三套真容器 E2E 矩阵（含 GraphSync E2E 与 GTID 切换恢复验证），最新测试体系见 [`docs/04-operations-manual.md`](./04-operations-manual.md) 与 [`docs/28-round10-deep-audit-hardening.md`](./28-round10-deep-audit-hardening.md)。
 
 ---
 

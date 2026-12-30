@@ -1,9 +1,9 @@
 # TreeSync 定向节点同步（场景 A）与跨分支点对点直连通道（场景 B）详细设计与实现方案
 
 > **文档编号**：TS-DOC-09  
-> **目标版本**：v1.4.0（规划设计稿，暂未合入代码）  
-> **状态**：详细设计完成，待排期实现  
-> **适用范围**：在现有 N 级树形双向同步架构（v1.3.4）之上，补齐**表级/规则级指定节点集合定向同步**与**任意拓扑节点间点对点直连（支持双向互通与单向通）**两类核心能力，做到 100% 向后兼容、严格无环路、零数据丢失。
+> **目标版本**：v1.4.0（历史规划设计稿）  
+> **状态**：**已由 [TS-DOC-18（GraphSync 自由多子图拓扑与边级数据同步架构设计）](./18-graph-topology-architecture-design.md) 架构演进超集替代（Superseded）**——原场景 A（定向节点集合）与场景 B（跨分支任意点对点直连）诉求已统一落地为 GraphSync `mode: "graph"` 的自由节点与 `SyncEdge` 边级契约（代码中仅保留事件级 `TargetNodes` 用于定向撤回/修复，未落地旧提案中的 `ScopeNodeList` / `peer_links`）。  
+> **适用范围**：历史设计归档，现行实现请以 [TS-DOC-07](./07-implementation-guide.md) 与 [TS-DOC-18](./18-graph-topology-architecture-design.md) 为准。
 
 ---
 

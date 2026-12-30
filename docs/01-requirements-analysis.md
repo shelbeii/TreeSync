@@ -1,9 +1,10 @@
 # TreeSync 多级树形分布式数据库双向同步系统 — 立项与需求分析说明书
 
 > **文档编号**：TS-DOC-01  
-> **版本**：v1.0.0  
+> **版本**：v1.0.0（初始立项基线，历史存档）  
 > **项目阶段**：阶段一 — 立项与需求分析（Project Initiation & Requirements Analysis）  
-> **适用对象**：架构师、研发团队、测试团队、运维人员、开源社区贡献者
+> **适用对象**：架构师、研发团队、测试团队、运维人员、开源社区贡献者  
+> **现状说明**：本文保留 v1.0.0 阶段立项需求基线；当前 `v1.4.5` 已扩展至 TreeSync + GraphSync 双模式、13 表边车架构与 8 种冲突策略，最新实现请参见 [`docs/07-implementation-guide.md`](./07-implementation-guide.md) 与 [`docs/18-graph-topology-architecture-design.md`](./18-graph-topology-architecture-design.md)。
 
 ---
 

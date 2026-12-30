@@ -1,8 +1,8 @@
 # TreeSync 新分公司节点手动上线操作手册（SOP）
 
-> **适用版本**：TreeSync v1.4.5  
-> **适用场景**：集团级（L0）节点已稳定运行，需在线接入一台新的**分公司级（L1）**节点（支持同构 MySQL/MariaDB 或异构 PostgreSQL，支持全新空库初始化或已有存量库双向安全合并，全程零停机）。  
-> **交互式生成器**：如需上线任意层级节点（L0 集团 / L1 分公司 / L2 站级 / L3+ 子站）并一键下载定制 SQL 与 `node.yaml`，可直接打开 [docs/website/onboarding.html](./website/onboarding.html)（或控制台「节点与网络配置 → 上线步骤与 SQL」）。
+> **适用版本**：TreeSync v1.4.5（兼容 Tree 模式与 GraphSync 多子图自由编排模式）  
+> **适用场景**：集团级（L0）节点已稳定运行，需在线接入一台新的**分公司级（L1）**节点（支持同构 MySQL/MariaDB 或异构 PostgreSQL，支持全新空库初始化或已有存量库双向安全合并，全程零停机）；如集群运行在 **GraphSync 自由多子图模式（`mode: "graph"`）**，见下方各步骤中标注的「GraphSync 模式」指引。  
+> **交互式生成器**：如需上线任意层级节点（L0 集团 / L1 分公司 / L2 站级 / L3+ 子站 / GraphSync 独立节点）并一键下载定制 SQL 与 `node.yaml`，可直接打开 [docs/website/onboarding.html](./website/onboarding.html)（或控制台「节点与网络配置 → 上线步骤与 SQL」）。
 
 ---
 
@@ -19,7 +19,7 @@
 | **数据面端口 (`listen_addr`)** | `27310` | 节点间同步、反拨隧道、快照、对账及本机 `/readyz` 探针端口（**集团需能单向访问此端口**） |
 | **控制面端口 (`console_addr`，按需)** | `27320`（默认建议关闭） | 仅在本节点独立部署 Web 控制台或需控制面 REST API 时开启；若开启，首次启动会初始化本机 `admin / Admin@123`，须改密并收口防火墙 |
 | **集群共享密钥 (`cluster_secret`)** | `${TREESYNC_CLUSTER_SECRET}` | 全网 HMAC-SHA256 双向认证密钥（推荐经环境变量注入、≥16 位随机串），不一致返回 `401 Unauthorized` |
-| **分公司业务库连接 (DSN)** | `treesync:${TREESYNC_DB_PASSWORD}@tcp(127.0.0.1:3306)/biz_db?...` | 仅保存在分公司本机 `node.yaml`，**绝不会上传或泄露给其他节点**（若复用已有 `deploy/pilot` 环境文件，保持变量名与 `node.yaml` 一致即可） |
+| **分公司业务库连接 (DSN)** | `treesync:${TREESYNC_DB_PASSWORD}@tcp(127.0.0.1:3306)/biz_db?...` | 仅保存在分公司本机 `node.yaml`，**绝不会上传或泄露给其他节点**（如复用本机已有环境文件，保持变量名与 `node.yaml` 一致即可） |
 | **独立边车库 (`meta_db`)** | `treesync_meta`（推荐） | 将 **13 张** `_sync_*` 边车表隔离到独立库/Schema，保持业务库零新增表 |
 | **数据变更捕获方式 (`capture_mode`)** | `trigger_outbox`（默认）或 `mysql_binlog` | 支持跨节点混用（如集团用 Binlog，分公司用触发器） |
 | **与集团的通信方式 (`transport_mode`)** | `reverse_ws_tunnel`（首选） | 集团主动反拨分公司 `:27310` 建立全双工隧道，**免跳板机、免开集团入站端口** |
@@ -39,8 +39,8 @@
 仓库已提供**单文件一键初始化 SQL**（一次性完成「建独立边车库 `treesync_meta` + 建 **13 张**带注释的 `_sync_*` 表与 32 槽位 + 建 `treesync` 用户并最小授权」），全程幂等，直接执行即可；也可直接打开交互式 [节点上线指南](./website/onboarding.html)（或 `/docs/onboarding.html`）一键下载定制版 `.sql` 与 `node.yaml`：
 
 - **MySQL 5.7+ / 8.0 / 8.4 / 9.x / MariaDB 10.2+**：[deploy/sql/init-sidecar-mysql.sql](../deploy/sql/init-sidecar-mysql.sql)（替换脚本中 `your_biz_db` 与密码后直接 `mysql -uroot -p < init-sidecar-mysql.sql` 执行即可）
-- **MySQL 5.6（`innodb_large_prefix=OFF`）**：执行 `./treesync init-db --driver mysql56 --meta-db treesync_meta --print-sql > init-mysql56.sql` 生成适配 767B 索引长度上限的脚本，避免 `Error 1071`。
-- **PostgreSQL 10 ~ 17+**：[deploy/sql/init-sidecar-postgres.sql](../deploy/sql/init-sidecar-postgres.sql)（替换密码后直接 `psql -U postgres -d your_biz_db -f init-sidecar-postgres.sql` 执行即可）
+- **MySQL 5.6（`innodb_large_prefix=OFF`）**：执行 `./treesync init-db --driver mysql56 --meta-db treesync_meta --print-sql > init-mysql56.sql` 生成适配 767B 索引长度上限的 **13 表 DDL**，避免 `Error 1071`（注：`--print-sql` 仅输出建库/建表 DDL 及注释版 `GRANT` 示例，DBA 仍须手工执行 `CREATE USER`（注意 MySQL 5.6 不支持 `IF NOT EXISTS`）、`GRANT`/`FLUSH PRIVILEGES` 及 `trigger_outbox` 所需的 `log_bin_trust_function_creators = 1`）。
+- **PostgreSQL 10 ~ 17+**：[deploy/sql/init-sidecar-postgres.sql](../deploy/sql/init-sidecar-postgres.sql)（替换密码并按注释授予业务表属主角色后直接 `psql -U postgres -d your_biz_db -f init-sidecar-postgres.sql` 执行即可）
 
 ### （备选）手工分步核对要点
 
@@ -52,18 +52,18 @@ CREATE DATABASE IF NOT EXISTS `treesync_meta` DEFAULT CHARACTER SET utf8mb4 COLL
 
 -- 2. 创建同步专用账号（请替换为强密码与实际业务库名 biz_db）
 CREATE USER IF NOT EXISTS 'treesync'@'127.0.0.1' IDENTIFIED BY '请替换为强密码';
-GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, TRIGGER
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES, TRIGGER
   ON `biz_db`.* TO 'treesync'@'127.0.0.1';
 GRANT ALL PRIVILEGES ON `treesync_meta`.* TO 'treesync'@'127.0.0.1';
 
--- 3A. 使用默认 trigger_outbox 模式且 MySQL 开启 Binlog 时，确保开启：
+-- 3A. 刷新权限后，使用默认 trigger_outbox 模式且 MySQL 开启 Binlog 时确保开启：
+FLUSH PRIVILEGES;
 SET GLOBAL log_bin_trust_function_creators = 1;
--- （建议同步写入 my.cnf [mysqld] 段，防止重启失效）
+-- （建议同步写入 my.cnf [mysqld] 段，防止重启失效；云 RDS 无 SUPER 权限时已在上方先完成 FLUSH PRIVILEGES）
 
 -- 3B. 如选择零触发器的 mysql_binlog 模式，额外授予复制权限：
 -- GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'treesync'@'127.0.0.1';
-
-FLUSH PRIVILEGES;
+-- FLUSH PRIVILEGES;
 ```
 
 > **快速校验**：
@@ -73,17 +73,26 @@ FLUSH PRIVILEGES;
 #### 方式 B：PostgreSQL 10 ~ 17+（异构接入）
 
 ```sql
--- 1. 在目标业务库内创建独立边车 Schema（属主设为 treesync）
+-- 1. 创建同步专用账号与独立边车 Schema（属主设为 treesync）
+CREATE ROLE treesync WITH LOGIN PASSWORD '请替换为强密码';
+GRANT CONNECT ON DATABASE your_biz_db TO treesync;
 CREATE SCHEMA IF NOT EXISTS treesync_meta AUTHORIZATION treesync;
+ALTER SCHEMA treesync_meta OWNER TO treesync;
 
 -- 2. 授予同步账号对业务 Schema（默认 public）与边车 Schema 的读写/触发器/序列权限
 GRANT USAGE, CREATE ON SCHEMA public TO treesync;
-GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON ALL TABLES IN SCHEMA public TO treesync;
+GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA public TO treesync;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO treesync;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE, TRIGGER ON TABLES TO treesync;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES, TRIGGER ON TABLES TO treesync;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO treesync;
--- 注：若业务表由非 postgres 角色创建，请追加 FOR ROLE <app_role>；
---     若开启 sync_ddl 对存量业务表自动 ADD/MODIFY COLUMN，需使 treesync 成为表属主角色成员。
+GRANT ALL PRIVILEGES ON SCHEMA treesync_meta TO treesync;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA treesync_meta TO treesync;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA treesync_meta TO treesync;
+-- 重要（必读）：PostgreSQL 的 trigger_outbox 首次安装触发器即会执行 DROP TRIGGER IF EXISTS
+-- （后续规则变更/下线及 sync_ddl 扩表亦然），在 PG 中要求具备业务表属主角色成员权限；
+-- 若业务表由其他角色（如 postgres 或 app_owner）创建，必须执行：
+-- GRANT <app_owner_role> TO treesync;
+-- （同时为将来新表追加 ALTER DEFAULT PRIVILEGES FOR ROLE <app_owner_role> IN SCHEMA public ...）
 
 -- 3. 若使用超级用户预建了 13 张边车表，必须将 13 张 _sync_* 表属主全部移交 treesync
 --    （否则后续升级自动执行 ALTER TABLE 迁移会报 must be owner of table；一键脚本已内置该步骤）
@@ -94,7 +103,7 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO tr
 ## 三、步骤 2：部署 `treesync` 程序与配置文件
 
 ### 1. 上传二进制程序
-在分公司服务器创建目录并上传 Linux 零 CGO 静态二进制 `treesync`（如在本地打包，执行 `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o treesync ./cmd/treesync`；ARM64 服务器将 `GOARCH` 改为 `arm64`）：
+在分公司服务器创建目录并上传 Linux 零 CGO 静态二进制 `treesync`（如在仓库根目录本地打包，执行 `cd backend && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o treesync ./cmd/treesync`（Go 1.27.5）；ARM64 服务器将 `GOARCH` 改为 `arm64`）：
 
 ```bash
 mkdir -p /opt/treesync
@@ -112,6 +121,9 @@ node_id: "branch-zz"                         # 【必改】新分公司唯一标
 listen_addr: ":27310"                        # 数据面端口（内置 /readyz 与 /healthz 探针）
 # 默认不启独立控制面端口以最小化暴露面；如需在分公司本地部署 Web 前端再取消注释下一行：
 # console_addr: ":27320"                     # 开启后首次启动自动创建 admin / Admin@123（首次强制改密）
+# console_admin_username: "${TREESYNC_ADMIN_USERNAME:-admin}"
+# console_admin_password: "${TREESYNC_ADMIN_PASSWORD:-}"
+# console_session_ttl_hours: 24
 # console_metrics_token: "${TREESYNC_METRICS_TOKEN:-}"
 cluster_secret: "${TREESYNC_CLUSTER_SECRET}" # 【必改】经环境变量注入，必须与集团完全一致
 enforce_firewall: true
@@ -153,10 +165,50 @@ nodes:
 rules: []
 ```
 
+#### （GraphSync 模式）极简启动配置示例（`mode: "graph"`）
+
+若集群运行于 **GraphSync 自由多子图模式**，新接入节点的极简 `node.yaml` 须设置 `mode: "graph"`、声明与控制面完全一致的 `graph.control_plane_node_id`（必须同时存在于 `graph.nodes`，否则接收控制面热下发会 fail-closed 返回 `403 Forbidden: caller is not the authorized graph control plane`），且 `graph.edges: {}` 留空待画布发布下发：
+
+```yaml
+mode: "graph"
+node_id: "branch-zz"
+listen_addr: ":27310"
+cluster_secret: "${TREESYNC_CLUSTER_SECRET}"
+config_version: 1
+sync_interval_ms: 1500
+
+graph:
+  version: 1
+  control_plane_node_id: "group-hq"          # 【核对】必须与控制面节点 ID 一致并存在于下方 graph.nodes
+  nodes:
+    group-hq:
+      id: "group-hq"
+      name: "控制面节点"
+      priority: 100
+      network_zone: "core"
+      endpoint: "http://172.22.18.28:27310"
+      online: true
+      db: { driver: "mysql", dsn: "", capture_mode: "trigger_outbox", meta_db: "treesync_meta" }
+    branch-zz:
+      id: "branch-zz"
+      name: "郑州节点 (41.68.18.100)"
+      priority: 50
+      network_zone: "branch"
+      endpoint: "http://41.68.18.100:27310"
+      online: true
+      db:
+        driver: "mysql"
+        dsn: "treesync:${TREESYNC_DB_PASSWORD}@tcp(127.0.0.1:3306)/biz_db?parseTime=true&charset=utf8mb4"
+        capture_mode: "trigger_outbox"
+        meta_db: "treesync_meta"
+  edges: {}
+```
+
 > **安全与兼容提醒**：
 > - 控制面已全面切换为**边车库账号密码登录**（`_sync_users` / `_sync_sessions`），旧版 `console_token` / `console_readonly_token` 字段已废弃并被自动忽略，无需再配置；
-> - 配置文件中只填写**本机** `dsn`，严禁把集团或其他节点的数据库密码写入此文件；
-> - YAML 仅展开 `${VAR}` / `${VAR:-默认值}`，密码中的普通 `$` 字符不会被误解析；缺失未设默认值的变量会在启动前立即报错拦截。
+> - 配置文件中只填写**本机** `dsn`，严禁把集团或其他节点的数据库密码写入此文件；PostgreSQL 触发器函数默认声明 `SECURITY DEFINER SET search_path = pg_catalog`，支持非表属主业务角色正常触发捕获；
+> - 若通过 Web 控制台/REST API 配置 SSH 跳板机，请填写内联 `private_key_pem` 与 `host_key_fingerprint`（本地密钥/known_hosts 文件路径仅允许配置在节点本机 `node.yaml` 中）；
+> - YAML 仅展开 `${VAR}` / `${VAR:-默认值}`（空值亦按 POSIX 规范使用默认值），密码中的普通 `$` 字符不会被误解析；缺失未设默认值的变量会在启动前立即报错拦截。
 
 ---
 
@@ -166,10 +218,10 @@ rules: []
 
 ```bash
 cat > /etc/treesync.env <<'EOF'
-TREESYNC_DB_PASSWORD=请替换为分公司数据库强密码
-TREESYNC_CLUSTER_SECRET=请替换为与集团一致的集群共享密钥
+TREESYNC_DB_PASSWORD='请替换为分公司数据库强密码'
+TREESYNC_CLUSTER_SECRET='请替换为与集团一致的集群共享密钥'
 # 若开启了本机 console_addr 并接入 Prometheus 采集，按需配置专用最小权限令牌：
-# TREESYNC_METRICS_TOKEN=请替换为专用Metrics令牌
+# TREESYNC_METRICS_TOKEN='请替换为专用Metrics令牌'
 EOF
 chmod 600 /etc/treesync.env
 
@@ -261,6 +313,7 @@ systemctl status treesync-node
 | **节点访问地址** | `http://41.68.18.100:27310` | **必须填数据面端口 `27310`**，不要填 `27320`/`27330`（开启 TLS 时用 `https://`） |
 | **与上级的通信方式** | `上级反拨隧道（推荐·免跳板低延迟）` | 如七层网关不支持 WebSocket，改选「上级定时拉推」 |
 | **数据库类型** | `MySQL（5.6 ~ 9.x）` / `MariaDB` / `PostgreSQL` | 按分公司实际数据库选择 |
+| **PostgreSQL 业务 Schema（选填）** | `public`（仅 PostgreSQL 显示） | 与分公司 `node.yaml` 的 `db.schema` 保持一致 |
 | **数据变更捕获方式** | `触发器实时捕获` 或 `MySQL 日志流捕获` | 与分公司 `node.yaml` 保持一致（后续变更需改启动配置并重启） |
 | **独立边车元数据库** | `treesync_meta` | 与分公司 `node.yaml` 保持一致 |
 | **节点业务归属编码 (`BizCodes`，选填)** | 例如 `3313, 325` | 绑定该分公司的部门/机构/标段编码，全库 `LOOKUP`/`COLUMN` 规则自动共享解析，无需逐表手填映射 |
@@ -272,6 +325,12 @@ systemctl status treesync-node
    - 在分公司查看日志（`journalctl -u treesync-node -n 50`），确认已应用最新配置版本并安装业务表触发器（或接入 Binlog）。
 4. **若个别规则使用显式 `COLUMN` 模式且未走 `BizCodes` 映射**：
    - 进入 **「同步规则与整库管理」** → 编辑对应规则 → 补充映射后点击 **「预览发布影响 → 确认发布」**。
+
+> **GraphSync 模式挂载与初始化流程**：在 Graph 模式下，「节点与网络配置」页隐藏 Tree 专属「+ 新增下级节点」与「接入进度」卡；请进入 **「拓扑与监控大屏」 → 「编排画布」**：
+> 1. 点击 **「+ 新增节点」** 填写 `id`、`endpoint`（`:27310`）、`priority`、`network_zone` 与数据库信息；
+> 2. 从源/目标节点四侧锚点拖线创建 `SyncEdge`，配置流向、`dial_direction`、`transport_mode`、`sync_mode`、`relay_policy`、`init_mode` 及规则模板/表规则；
+> 3. 点击保存草稿 → **静态校验**（Tarjan SCC 零报错）→ **发布预览** → **原子发布**，系统自动向所有在线节点热推送最新图配置；
+> 4. 历史存量初始化与对账改按**同步边**执行：在边抽屉或「一致性对账与修复」→「按同步边对账 (GraphSync)」执行边级快照初始化（`POST /api/v1/graph/edges/{edgeId}/bootstrap`）与边级 Merkle v2 对账/修复（`POST /api/v1/graph/edges/{edgeId}/{compare,repair}`）。
 
 ---
 
@@ -341,11 +400,11 @@ systemctl status treesync-node
 | 故障现象 | 常见原因 | 解决方法 |
 | --- | --- | --- |
 | 集团推送配置 / 初始化报 `401 Unauthorized` | 分公司与集团 `cluster_secret` 不一致，或系统时间偏差超过管理写窗口（**默认 ±5 分钟**，`X-TreeSync-Error: REQUEST_EXPIRED`；日常 `/push`/`/pull` 容忍 ±24 小时） | 核对两侧 `TREESYNC_CLUSTER_SECRET` 并执行 `chronyc sources` / `ntpdate` 校准系统时间 |
-| 集团推送配置 / 隧道报 `403 Forbidden` | 发起方不在分公司本地 `node.yaml` 的祖先拓扑链内（如本地 YAML 的集团 `id` 与真实集团 `node_id` 不一致） | 核对本地 YAML 中从集团根节点到直属上级的完整祖先链后重启 |
+| 集团推送配置 / 隧道报 `403 Forbidden` | Tree 模式：发起方不在本节点本地 `node.yaml` 的祖先拓扑链内；GraphSync 模式：`graph.control_plane_node_id` 未配置、与控制面节点 ID 不一致或未列入 `graph.nodes` | Tree 模式补全从集团根节点到直属上级的完整祖先链后重启；GraphSync 模式核对 `graph.control_plane_node_id` 并将其加入 `graph.nodes` 后重启 |
 | 集团无法连接新分公司（超时 / `connection refused`） | 防火墙未放通 `集团 → 分公司:27310`，或控制台误填了 `:27320` / `:27330` | 核对控制台节点地址端口为 `:27310`，并在集团测试 `curl -i http://<分公司IP>:27310/api/v1/sync/health`（返回 `401` 即连通） |
 | `/readyz` 返回 `503` | 数据库不可达（`db_ok: false`）、HA 备机态（`leader: false`）或 Binlog 采集受阻（`capture.code`） | 读取 `/readyz` 返回 JSON 中的 `db_error` 与 `capture` 字段定位排查 |
 | MySQL 报 `1419` 或 `1071` | `1419`：开启 Binlog 未设 `log_bin_trust_function_creators=1`（或 `mysql_binlog` 因 ROW/FULL 不满足回退到了触发器）；`1071`：MySQL 5.6 索引超 767B | `1419` 执行 `SET GLOBAL log_bin_trust_function_creators = 1;`（并写入 `my.cnf`）或确认启用 `mysql_binlog`；MySQL 5.6 改用 `treesync init-db --driver mysql56 --print-sql` |
-| PostgreSQL 报 `must be owner of table` 或连库解析失败 | 13 张边车表未执行 `ALTER TABLE ... OWNER TO` 移交属主；或 URI 形式 DSN 密码含未编码 `@` 等字符 | 执行 [init-sidecar-postgres.sql](../deploy/sql/init-sidecar-postgres.sql) 末尾的 `OWNER TO` 语句；DSN 改用键值形式 `host=... password='...'` |
+| PostgreSQL 报 `must be owner of table` 或连库解析失败 | ① 13 张边车表未执行 `ALTER TABLE ... OWNER TO treesync` 移交属主；② 业务表属主为其他角色（如 `postgres`/`app_owner`）且未执行 `GRANT <app_owner_role> TO treesync;`（`trigger_outbox` 首次建触发器与 `sync_ddl` 均需表属主角色成员权限）；③ URI 形式 DSN 密码含未编码 `@` 等字符 | 执行 [init-sidecar-postgres.sql](../deploy/sql/init-sidecar-postgres.sql) 末尾的 `OWNER TO` 语句，并对业务表属主角色执行 `GRANT <app_owner_role> TO treesync;`；DSN 改用键值形式 `host=... password='...'` |
 | 分公司本地前端报 `Failed to fetch` / `/metrics` 报 `401` | `config.js` 的 `apiBase` 误填 `:27310` 或跨域受阻；控制面 `:27320/metrics` 强制请求头鉴权 | 推荐 Nginx 同源反代（`apiBase: ''`）或改为 `:27320`；Prometheus 通过 `Authorization: Bearer <console_metrics_token>` 采集 |
 | 刚启动日志提示 `raw_capture` 暂停排空 | 新节点以 `rules: []` 启动时的零丢数保护（避免在集团下发规则前误删触发器写入） | 正常现象：在集团控制台挂载并下发规则后自动恢复捕获，`treesync_raw_capture_paused_no_rules` 归 `0` |
 | 重启分公司进程后，控制台新增的规则会不会丢？ | 担心旧的 `node.yaml` 覆盖控制台配置 | **不会丢**。TreeSync 启动时自动对比版本号，数据库中更高版本的持久化配置会自动胜出，同时完整保留本机 `node.yaml` 中的数据库 `dsn` |

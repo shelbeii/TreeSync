@@ -1,5 +1,7 @@
 # TS-DOC-13 上线风险整改与验收
 
+> **文档性质**：历史阶段整改验收快照（2026-12-06）。后续版本已将静态令牌 `console_token` / `console_readonly_token` 升级替换为边车库账号登录与三角色 RBAC（见 [TS-DOC-04](./04-operations-manual.md) 与 [TS-DOC-07](./07-implementation-guide.md) 第 4.42 节）。
+
 本次整改覆盖安全默认值、数据面授权、依赖漏洞、同步回执、主备任期、配置发布、时态数据、水位轮询和发布证据。现网应使用本轮候选源码与产物重新验收。
 
 | 优先级 | 审查发现 | 整改与放行条件 |
@@ -17,7 +19,7 @@
 
 ## 运维约定
 
-- 开启生产控制面时写入 `console_token` 或 `console_readonly_token`，管理员令牌用于配置发布与修复。镜像默认执行 `serve`，需要挂载节点 YAML。
+- （历史说明，已演进）当时开启生产控制面要求写入 `console_token` 或 `console_readonly_token`；现行 `v1.4.5` 已全面切换为边车库账号密码登录（`_sync_users`/`_sync_sessions`，默认初始管理员 `admin`/`Admin@123` 首次强制改密，旧 `console_token` 字段自动忽略并报废弃提示，仅保留 `console_metrics_token` 专供 `/metrics`）。镜像默认执行 `serve`，需要挂载节点 YAML。
 - 共享 HMAC 密钥用于同一信任域。不同信任域之间按节点签发证书，启用 `tls.client_auth` 和 `tls.verify_peer_identity`，让拓扑授权使用证书绑定的节点身份。
 - MySQL 5.6 等旧版数据库如果已有使用旧时态格式的 TIMESTAMP 触发器，需按运维手册安排停写重建。采集前已产生的无时区事件需要结合源端会话时区核查，整改后的新事件自带时区。
 - 切换采集模式前排空旧采集队列，更新相关节点启动 YAML 的 `db.capture_mode` 与配置版本，按节点重启。水位轮询只能观察扫描时可见的行状态。
@@ -33,18 +35,18 @@
 
 ## 2026-12-06 验收记录
 
-最终发布门禁结果为 **VERIFIED**。测试在本机隔离环境完成，五个阶段均使用同一份冻结源码。下表记录随门禁生成的结果，本节在验收完成后补录。
+最终发布门禁结果为 **VERIFIED**。测试在本机隔离环境完成，五个阶段均使用同一份冻结源码。下表记录随门禁生成的结果（日志归档于本地 `.gitignore` 忽略目录 `backend/bin/doc13-remediation/acceptance-mxbq02lx/`）。
 
-| 阶段 | 结果 | 证据 |
+| 阶段 | 结果 | 本地归档产物路径 |
 | --- | --- | --- |
-| Linux 静态检查与竞态测试 | 通过，218 条测试通过记录，零失败、零跳过 | [linux-race.jsonl](../backend/bin/doc13-remediation/acceptance-mxbq02lx/linux-race.jsonl) |
-| 前端生产构建 | 通过，文档与静态资源已打包 | [frontend-build.log](../backend/bin/doc13-remediation/acceptance-mxbq02lx/frontend-build.log) |
-| 生产候选镜像集群回归 | 22 项必跑用例通过 | [docker-cluster.jsonl](../backend/bin/doc13-remediation/acceptance-mxbq02lx/docker-cluster.jsonl) |
-| 候选镜像漏洞扫描 | govulncheck 未发现已知漏洞 | [candidate-govulncheck.log](../backend/bin/doc13-remediation/acceptance-mxbq02lx/candidate-govulncheck.log) |
-| 七库与 Binlog 清理 | 七库 25 项必跑用例、Binlog 清理 1 项均通过 | [七库日志](../backend/bin/doc13-remediation/acceptance-mxbq02lx/db-matrix.jsonl) · [Binlog 日志](../backend/bin/doc13-remediation/acceptance-mxbq02lx/binlog-purge.jsonl) |
+| Linux 静态检查与竞态测试 | 通过，218 条测试通过记录，零失败、零跳过 | `backend/bin/doc13-remediation/acceptance-mxbq02lx/linux-race.jsonl` |
+| 前端生产构建 | 通过，文档与静态资源已打包 | `backend/bin/doc13-remediation/acceptance-mxbq02lx/frontend-build.log` |
+| 生产候选镜像集群回归 | 22 项必跑用例通过 | `backend/bin/doc13-remediation/acceptance-mxbq02lx/docker-cluster.jsonl` |
+| 候选镜像漏洞扫描 | govulncheck 未发现已知漏洞 | `backend/bin/doc13-remediation/acceptance-mxbq02lx/candidate-govulncheck.log` |
+| 七库与 Binlog 清理 | 七库 25 项必跑用例、Binlog 清理 1 项均通过 | `backend/bin/doc13-remediation/acceptance-mxbq02lx/db-matrix.jsonl` · `binlog-purge.jsonl` |
 
 - 推送回执异常时保留游标，恢复后补齐目标记录。SQLite 端到端回归确认旧主请求返回 HTTP 503 并保留新主写入，MySQL 与 PostgreSQL 真库复核了业务写入、应用记录与检查点均无法在旧任期提交。
 - 真库跨时区同步的源、目标 Unix 时间戳一致，均为 `1796083200.123456`。源端历史零时间的触发器载荷保留零值。
 - 源码归档 SHA-256 为 `7d94a45cb4554fdb1567bc773bd495ab6de608a0602bd9c14352457298c27021`。候选镜像 ID 为 `sha256:ee997b4fded19abd5b7b2c1e586b261242220aa3b8d4036c3e01f22ae10f4b92`，平台为 `linux/amd64`。
-- 报告同时记录源码清单和前端产物摘要。 [发布门禁报告](../backend/bin/doc13-remediation/acceptance-mxbq02lx/release-gate.json) · [源码清单](../backend/bin/doc13-remediation/acceptance-mxbq02lx/source-manifest.json)
+- 报告同时记录源码清单和前端产物摘要：`backend/bin/doc13-remediation/acceptance-mxbq02lx/release-gate.json`、`source-manifest.json`。
 
